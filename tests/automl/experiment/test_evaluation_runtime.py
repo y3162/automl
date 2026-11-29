@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from automl.evaluator import Evaluator
+from automl.model import Model
 from automl.experiment import Components, Experiment, ExperimentError, RunContext
 from automl.experiment.store import Store
 
@@ -46,25 +47,21 @@ def task(store):
     return RunContext(store, run), Components(resolved, root=Path.cwd())
 
 
-def test_unpublished_aggregate_can_be_published_and_success_retried(task):
+@pytest.mark.parametrize("planned", [False, True])
+def test_high_level_return_with_missing_aggregate_fails_immediately(task, planned):
     context, components = task
-    request = {"request_id": "validation-9", "predictions": b"1", "planned": False}
-    with pytest.raises(ExperimentError) as pending:
+    request = {"request_id": "validation-9", "predictions": b"1", "planned": planned}
+    with pytest.raises(ExperimentError) as error:
         context.evaluate(components, **request)
-    evaluation = pending.value.details["evaluation_id"]
-    assert pending.value.details["missing_aggregate_ids"] == ["mean"]
-    assert context.history.get_evaluation(context.run_id, evaluation)["state"] == "running"
-
-    writer = RunContext(context.store, context.run_id, evaluation_id=evaluation)
-    reference = {"kind": "result", "run_id": context.run_id,
-                 "evaluation_id": evaluation, "result_id": "sample"}
-    writer.publish_aggregate("mean", 1, {}, False, [reference])
-    report = {"complete": True, "aggregate_ids": ["mean"]}
-    assert writer.finish_evaluation(report)["state"] == "succeeded"
-
-    replay = context.evaluate_async(components, **request)
-    assert replay.evaluation_id == evaluation
-    assert replay.result(timeout=10) == {**report, "evaluation_id": evaluation}
+    evaluation = error.value.details["evaluation_id"]
+    summary = context.history.get_evaluation(context.run_id, evaluation)
+    assert summary["state"] == "failed" and summary["result_count"] == 1
+    assert summary["missing_aggregate_ids"] == ["mean"]
+    assert summary["reported_result"]["complete"]
+    retry = context.evaluate_async(components, **request)
+    assert retry.evaluation_id == evaluation
+    with pytest.raises(ExperimentError):
+        retry.result(timeout=10)
     context.join_evaluations()
 
 
@@ -167,3 +164,125 @@ class Mean(Evaluator):
         assert summary["source_evaluations"][0]["evaluation_id"] == source_eval
         assert summary["result_count"] == 0
         assert experiment.get_aggregate(run, evaluation["evaluation_id"], "mean")["value"] == 6
+
+
+def test_model_snapshot_does_not_lock_another_branch_and_honors_stop(task, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from automl.experiment import artifacts
+    from automl.experiment.runtime import Interrupted
+
+    context, _ = task
+    with context.store.transaction(write=True) as db:
+        context.store.update_run(db, context.run_id, status="running")
+        branch = context.store.create_branch(db)
+    writing, release = Event(), Event()
+    original = artifacts._copy_content
+
+    def blocked(content, destination):
+        writing.set()
+        assert release.wait(10)
+        return original(content, destination)
+
+    monkeypatch.setattr(artifacts, "_copy_content", blocked)
+    class Model:
+        def state_dict(self):
+            return {"value": 3}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(context._save_evaluation_start, "eid", None, "lease", None,
+                             {"model": Model()}, {}, None, None)
+        try:
+            assert writing.wait(10)
+            def other_writer():
+                with context.store.transaction(write=True) as db:
+                    context.store.create_run(db, branch, {"plan": ["train"]})
+                    context.store.update_run(db, context.run_id, stop_requested=True)
+            pool.submit(other_writer).result(timeout=3)
+        finally:
+            release.set()
+        with pytest.raises(Interrupted):
+            future.result()
+    assert not context.store.history(context.run_id)["artifacts"]
+    assert context.store.status(context.run_id)["stages"]["evaluate"] == "pending"
+
+
+class CurrentDefinition(Model):
+    def __init__(self, multiplier=2):
+        self.weight, self.multiplier = 100, multiplier
+
+    def state_dict(self):
+        return {"weight": self.weight}
+
+    def load_state_dict(self, state):
+        self.weight = state["weight"]
+
+    def score(self):
+        return self.weight * self.multiplier
+
+
+class ReadAndMutate(Evaluator):
+    def evaluate(self, components, context, model, *, predictions=None):
+        score = model.score()
+        model.weight = -1
+        return {"complete": True, "score": score}
+
+
+def test_checkpoint_restores_foreign_source_or_explicit_definition(store, tmp_path):
+    from automl.dataset import usage
+    from automl.experiment import replay
+    from automl.experiment.state import encode_states
+    from automl.model import Model
+
+    source = tmp_path / "project"
+    source.mkdir()
+    (source / "calc.py").write_text("def scale(weight): return 3 * weight\n")
+    path = source / "network.py"
+    path.write_text("""
+from automl.model import Model
+class Network(Model):
+    def __init__(self, offset):
+        self.offset = offset
+    def state_dict(self):
+        return {"weight": self.weight}
+    def load_state_dict(self, state):
+        self.weight = state["weight"]
+    def score(self):
+        from calc import scale
+        from importlib import import_module
+        assert scale is import_module("calc").scale
+        return self.offset + scale(self.weight)
+""")
+    source_id = replay.capture_source(store.root, source)
+    origin_cfg = {"plan": ["train"], "components": {"model": {
+        "implementation": "network.Network", "settings": {"offset": 1}}}}
+    manifest = replay.build_manifest(source_id, origin_cfg)
+    with store.transaction(write=True) as db:
+        origin = store.create_run(db, store.create_branch(db), origin_cfg, source_id=source_id,
+                                  manifest_sha256=replay.manifest_digest(manifest))
+        data = encode_states({"model": {"weight": 4}}, {}, {"step": 1})
+        point = store.artifacts.save(db, origin, "checkpoint", {"states": data}, order=1,
+                                    details={"progress": {"step": 1}, "usage_range": 0, "model_names": ["model"]})
+        usage.commit(db, origin, point, 0)
+        cfg = config(f"{__name__}.ReadAndMutate")
+        cfg["components"]["model"] = {"implementation": f"{__name__}.CurrentDefinition",
+                                      "settings": {"multiplier": 2}}
+        run = store.create_run(db, store.create_branch(db), cfg)
+    replay.write_manifest(store.root, origin, manifest)
+    (store.root / "runs" / origin / "config.yaml").write_text(yaml.safe_dump(origin_cfg))
+    (source / "calc.py").write_text("raise AssertionError('live producer source')\n")
+    path.unlink()
+    context, components = RunContext(store, run), Components(cfg, source)
+    live = components.create("model", Model, mode="new")
+    original = context.evaluate(components, checkpoint=point)
+    assert original["score"] == 13
+    target = context.history.get_evaluation(run, original["evaluation_id"])["target"]
+    assert target["model_source_id"] == source_id and target["source_run"] == origin
+    assert target["model_definitions"]["model"] == origin_cfg["components"]["model"]
+    alternate = context.evaluate(components, live, checkpoint=point)
+    assert alternate["score"] == 8
+    assert context.evaluate(components, checkpoint=point, model_components={"model": "model"})["score"] == 8
+    target = context.history.get_evaluation(run, alternate["evaluation_id"])["target"]
+    assert target["model_definitions"]["model"] == cfg["components"]["model"] and target["checkpoint_id"] == point
+    assert context.evaluate(components, live)["score"] == 200
+    assert live.weight == 100

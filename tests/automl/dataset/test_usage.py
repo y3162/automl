@@ -34,7 +34,11 @@ def test_partial_batch_retries_and_order(db):
     ]
     with pytest.raises(ExperimentError) as err:
         usage.commit(db, "run", "saved", {0: 1, 1: 1})
-    assert err.value.details["missing"] == [dict(process=1, start=1, end=1)]
+    assert dict(process=1, start=1, end=1) in err.value.details["missing"]
+    assert err.value.details["missing"][-1]["missing_processes"] == [1]
+    with pytest.raises(ExperimentError) as omitted:
+        usage.commit(db, "run", "saved", {0: 1})
+    assert omitted.value.details["missing"][0]["missing_processes"] == [1]
     assert usage.read_usage(db, "run")["commits"] == []
 
     for _ in range(2):
@@ -74,7 +78,25 @@ def test_out_of_order_and_sparse_gaps(db):
 def test_search_uses_applied_per_sample_and_batch_conditions(db):
     record(db, 1, 0, ["A", "B"], details={"reproduction": [{"scale": 3}, {"scale": 12}]})
     record(db, 2, 0, ["A", "C"], details={"reproduction": {"scale": 4}})
+    assert not list(usage.search(db, "run", condition="scale"))
+    usage.commit(db, "run", "saved", 2)
     results = list(usage.search(db, "run", condition="scale", minimum=0, maximum=5))
     assert [(r["sample_id"], r["applied_value"], r["position"]) for r in results] == [
         ("A", 3, 1), ("A", 4, 2), ("C", 4, 2),
     ]
+
+
+def test_batch_cut_uses_participant_positions_and_committed_scope(db):
+    record(db, 1, 1, ["unrelated"])
+    record(db, 1, 0, ["a"], batch_id=8, processes=2)
+    record(db, 2, 1, ["b", "c"], batch_id=8)
+    assert usage.missing(db, "run", {0: 1, 1: 1})[0]["missing_processes"] == [1]
+    usage.commit(db, "run", "saved", {0: 1, 1: 2})
+    record(db, 2, 0, ["pending"], batch_id=9, processes=2)
+    assert not usage.missing(db, "run", {0: 1, 1: 2})
+    assert usage.missing(db, "run", {0: 2, 1: 2}, final=True)[0]["missing_processes"] == [1]
+    selected = usage.read_usage(db, "run", checkpoint="saved")
+    assert selected["committed_samples"] == 4
+    assert all(row["committed"] for row in selected["records"])
+    db.execute("DELETE FROM dataset_usage WHERE process=1 AND position=1")
+    assert usage.missing(db, "run", {0: 1, 1: 2}) == [{"process": 1, "start": 1, "end": 1}]

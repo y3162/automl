@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from automl.dataset import usage
 from automl.experiment.errors import ExperimentError
 from automl.experiment.store import Store
 
@@ -21,10 +22,12 @@ def run_store():
 
 def checkpoint(store, run, step, wanted_id=None):
     with store.transaction(write=True) as db:
-        return store.artifacts.save(db, run, "checkpoint",
+        cp = store.artifacts.save(db, run, "checkpoint",
                                     {"model": b"model", "trainer": b"trainer"},
-                                    details={"progress": {"step": step}},
+                                    details={"progress": {"step": step}, "usage_range": 0},
                                     order=step, artifact_id=wanted_id)
+        usage.commit(db, run, cp, 0)
+        return cp
 
 
 def test_latest_uses_training_order_and_skips_corrupt_files(run_store):

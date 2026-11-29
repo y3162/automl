@@ -39,6 +39,15 @@ class Component:
         """Raise ValueError if another selected implementation is incompatible."""
 
     @classmethod
+    def validate_execution(cls, name, components, plan):
+        """Check resolved settings across components for the operations in this plan."""
+
+    @classmethod
+    def dependencies(cls, name, components, plan):
+        """Return required distribution names, including dependencies imported lazily."""
+        return ()
+
+    @classmethod
     def build(cls, settings: dict[str, Any], *, root: Path) -> Self:
         """Construct an instance from settings already resolved by Experiment."""
         return cls(**settings)

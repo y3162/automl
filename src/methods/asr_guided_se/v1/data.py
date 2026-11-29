@@ -11,14 +11,13 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-import duckdb
 import soundfile as sf
 import torch
 from torchaudio.functional import resample
 
 from automl.dataset import DatasetVersion, Sample
-from corpora.index import INDEX
-from examples.xor.components.catalog import CatalogDataset, check_digest, store_path
+from corpora.index import open_corpus
+from automl.dataset.catalog import CatalogDataset, check_digest, matches_json, retain_blob, store_path
 
 from .random import mix_seed
 from .voicebank_recipe import render_pair, source_path, source_roots
@@ -34,8 +33,7 @@ def _digest(path):
 
 
 def prepare_manifest(root):
-    corpus = root / CORPUS
-    with duckdb.connect(str(root / INDEX), read_only=True) as db:
+    with open_corpus(root, "voicebank_demand") as (db, corpus):
         rows = db.execute("""
             SELECT official_subset, utterance_id, clean_relative_path, noisy_relative_path, transcript
             FROM corpora.voicebank_demand WHERE official_subset IN ('trainset_28spk', 'testset')
@@ -94,10 +92,16 @@ def _manifest(root, path, digest):
     return root / path
 
 
+def _bound_version(root, manifest, corpus):
+    if corpus == root / CORPUS:
+        with open_corpus(root, "voicebank_demand", retained=True) as (_, concrete):
+            return PairVersion(manifest, concrete)
+    return PairVersion(manifest, corpus)
+
+
 class PairVersion(DatasetVersion):
     def __init__(self, manifest, corpus):
-        self.corpus = corpus
-        self.source_roots = source_roots(corpus)
+        self.corpus = corpus.resolve()
         self.rows = {}
         self._verified = {}
         with manifest.open(encoding="utf-8") as stream:
@@ -107,6 +111,9 @@ class PairVersion(DatasetVersion):
                 if uid in self.rows:
                     raise ValueError(f"Duplicate audio sample {uid}")
                 self.rows[uid] = row
+        names = {Path(source["asset"]).relative_to("corpora").parts[0]
+                 for row in self.rows.values() for source in row.get("sources", {}).values()}
+        self.source_roots = source_roots(corpus, names)
 
     def sample_ids(self, split):
         return [uid for uid, row in self.rows.items() if row["split"] == split]
@@ -146,6 +153,13 @@ class PairVersion(DatasetVersion):
 
 
 class VoiceBankPairs(CatalogDataset):
+    catalog_reader = "methods.asr_guided_se.v1.catalog.audit_catalog"
+    checks_legacy_environment = True
+
+    @classmethod
+    def dependencies(cls, name, components, plan):
+        return ("soundfile", "duckdb", "torch", "torchaudio")
+
     @classmethod
     def resolve_settings(cls, settings, root):
         if set(settings) - {"manifest", "corpus", "sha256"}:
@@ -176,27 +190,29 @@ class VoiceBankPairs(CatalogDataset):
         self.corpus = (root / corpus).absolute()
         super().__init__(store_path(root) / "datasets/asr_guided_se/catalog.sqlite3", sha256)
         # Direct Dataset API callers also retain the immutable manifest.
-        dest = store_path(root) / "inputs" / sha256
-        if not dest.exists():
-            content = (root / manifest).read_bytes()
-            if hashlib.sha256(content).hexdigest() != sha256:
-                raise ValueError("Audio manifest changed during registration")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
-                tmp.write(content)
-            os.replace(tmp.name, dest)
+        retain_blob(store_path(root), sha256, root / manifest)
+        self.register_fixed()
+
+    def verify_generated(self, sample_id, regenerated):
+        return matches_json(self.get_generated(sample_id), regenerated)
 
     def open_version(self, version_id):
         check_digest(version_id)
         path = _manifest(self.root, self.manifest, version_id)
         if _digest(path) != version_id:
             raise ValueError("Audio manifest version mismatch")
-        return PairVersion(path, self.corpus)
+        return _bound_version(self.root, path, self.corpus)
 
     @classmethod
     def verify_version(cls, settings, root, version_id):
+        from automl.dataset.catalog import connect
+        from .catalog import registered_versions
+
+        with connect(store_path(root) / "datasets/asr_guided_se/catalog.sqlite3", read_only=True) as db:
+            if version_id not in registered_versions(db):
+                raise ValueError(f"Unregistered VoiceBank version: {version_id}")
         checked = cls.resolve_settings({**settings, "sha256": version_id}, root)
-        version = PairVersion(_manifest(root, checked["manifest"], version_id), root / checked["corpus"])
+        version = _bound_version(root, _manifest(root, checked["manifest"], version_id), root / checked["corpus"])
         for row in version.rows.values():
             if "sources" in row:
                 for source in row["sources"].values():

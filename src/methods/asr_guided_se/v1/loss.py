@@ -22,7 +22,7 @@ def mean_tdt(per_sample: torch.Tensor) -> torch.Tensor:
     return per_sample.mean()
 
 
-def guidance_terms(
+def guidance_labels(
     guidance: GuidanceV1,
     audio: torch.Tensor,
     spans: Sequence[tuple[int, int, int, int]],
@@ -30,11 +30,11 @@ def guidance_terms(
     full_references: Iterable[torch.Tensor],
     recognize: Callable[[torch.Tensor, str], Any],
     asr: Any,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
-    """Align enhanced and clean tokens and compute the configured crop-level TDT objective."""
+) -> tuple[torch.Tensor | None, torch.Tensor, list]:
+    """Build only the supervision requested for this crop."""
     content = torch.tensor([span[1] for span in spans], device=audio.device, dtype=torch.long)
     if not guidance.changes_loss:
-        return None, content, None
+        return None, content, []
     masks = []
     targets = []
     hop = int(asr.samples_per_encoder_frame)
@@ -43,16 +43,14 @@ def guidance_terms(
         clean_tokens = recognize(reference, "clean").tokens
         if guidance.tdt_loss_enabled:
             targets.append(centered_token_ids(clean_tokens, start, length, hop))
-        enhanced_tokens = recognize(audio[row, :length], "enhanced").tokens
-        masks.append(crop_error_mask(
-            overlapping_tokens(clean_tokens, start, length, hop), enhanced_tokens, crop_start=start, content_length=length,
-            window=window, hop=hop, full_length=full_length,
-        ))
-    sample_error = torch.tensor(masks, device=audio.device, dtype=torch.bool)
-    tdt = None
-    if guidance.tdt_loss_enabled:
-        tdt = mean_tdt(asr.loss_from_ids(audio, content, targets, deterministic_tdt=False))
-    return sample_error, content, tdt
+        if guidance.error_weight_enabled:
+            enhanced_tokens = recognize(audio[row, :length], "enhanced").tokens
+            masks.append(crop_error_mask(
+                overlapping_tokens(clean_tokens, start, length, hop), enhanced_tokens, crop_start=start, content_length=length,
+                window=window, hop=hop, full_length=full_length,
+            ))
+    sample_error = torch.tensor(masks, device=audio.device, dtype=torch.bool) if masks else None
+    return sample_error, content, targets
 
 
 def frame_weight_and_valid(
@@ -97,6 +95,7 @@ def weighted_mean(
     weight: torch.Tensor,
     valid: torch.Tensor,
     time_dim: int,
+    total_weight=None,
 ) -> torch.Tensor:
     """``sum(valid * w * l) / sum(valid * w)``. Padding is in neither sum."""
 
@@ -112,7 +111,9 @@ def weighted_mean(
     present = broadcast > 0
     masked = torch.where(present, values, torch.zeros_like(values))
     numer = (masked * broadcast).sum()
-    denom = broadcast.sum()
+    # Each frame occurs once per non-time element (frequency, complex axis, etc.).
+    denom = (broadcast.sum() if total_weight is None else
+             values.new_tensor(total_weight * (values.numel() // gate.numel())))
     zero = numer * 0
     return torch.where(denom > 0, numer / denom.clamp_min(torch.finfo(values.dtype).tiny), zero)
 
@@ -146,7 +147,7 @@ def discriminator_loss(cqt, mrd, clean, enhanced):
     return family(cqt) + family(mrd)
 
 
-def _weighted_mel(reference, estimate, sample_error, content, alpha):
+def _weighted_mel(reference, estimate, sample_error, content, alpha, frame_totals):
     total = reference.new_zeros(())
     for bands, window in zip(_MEL_BANDS, _MEL_WINDOWS, strict=True):
         hop = window // 4
@@ -155,16 +156,21 @@ def _weighted_mel(reference, estimate, sample_error, content, alpha):
         frames = min(ref.shape[-1], est.shape[-1])
         difference = (ref[..., :frames] - est[..., :frames]).abs()
         weight, valid = frame_weight_and_valid(sample_error, content, frames, hop, alpha, difference.dtype)
-        total = total + weighted_mean(difference, weight, valid, -1)
+        total = total + weighted_mean(difference, weight, valid, -1, frame_totals.get(hop))
     return total
 
 
-def generator_loss(cqt_outputs, mrd_outputs, clean, parts, *, guidance, sample_error=None, content=None, tdt=None, hop=100):
+def generator_loss(cqt_outputs, mrd_outputs, clean, parts, *, guidance, sample_error=None, content=None, tdt=None, hop=100,
+                   utterance_fraction=1., frame_totals=None):
     """Return the ordered seven SEMamba++ terms and the optional unweighted TDT NLL."""
     _, fake_q, real_qf, fake_qf = cqt_outputs
     _, fake_r, real_rf, fake_rf = mrd_outputs
     adversarial = sum(least_squares_generator(f) for f in fake_q) + sum(least_squares_generator(f) for f in fake_r)
     matching = feature_matching(real_qf, fake_qf, reduction="sum") + feature_matching(real_rf, fake_rf, reduction="sum")
+    # GAN maps have fixed non-batch dimensions at each resolution for this crop
+    # window. Their own element-count ratios are exactly the utterance ratio.
+    adversarial = adversarial * utterance_fraction
+    matching = matching * utterance_fraction
     if content is None:
         mel = summed_slaney_log_mel(clean, parts["audio"], 16000)
         magnitude = F.mse_loss(parts["clean_mag"], parts["mag"])
@@ -172,7 +178,10 @@ def generator_loss(cqt_outputs, mrd_outputs, clean, parts, *, guidance, sample_e
         phase = ip.mean() + gd.mean() + af.mean()
         complex_loss = F.mse_loss(parts["clean_complex"], parts["complex"]) * 2
         consistency = F.mse_loss(parts["complex"], parts["recomputed"]) * 2
+        mel, magnitude, phase, complex_loss, consistency = (
+            value * utterance_fraction for value in (mel, magnitude, phase, complex_loss, consistency))
     else:
+        frame_totals = frame_totals or {}
         alpha = guidance.error_weight_alpha if guidance.error_weight_enabled else 0.0
         if sample_error is None or not guidance.error_weight_enabled:
             if guidance.error_weight_enabled:
@@ -182,9 +191,9 @@ def generator_loss(cqt_outputs, mrd_outputs, clean, parts, *, guidance, sample_e
                                                hop, alpha, clean.dtype)
 
         def reduce(values, time_dim=2):
-            return weighted_mean(values, weight, valid, time_dim)
+            return weighted_mean(values, weight, valid, time_dim, frame_totals.get(hop))
 
-        mel = _weighted_mel(clean, parts["audio"], sample_error, content, alpha)
+        mel = _weighted_mel(clean, parts["audio"], sample_error, content, alpha, frame_totals)
         magnitude = reduce((parts["clean_mag"] - parts["mag"]).square())
         ip, gd, af = _phase_maps(parts["clean_phase"], parts["phase"])
         phase = reduce(ip) + reduce(gd, 1) + reduce(af)
@@ -194,6 +203,22 @@ def generator_loss(cqt_outputs, mrd_outputs, clean, parts, *, guidance, sample_e
     terms = dict(adversarial=adversarial, matching=matching, mel=mel, magnitude=magnitude,
                  phase=phase, complex=complex_loss, consistency=consistency)
     if tdt is not None:
+        tdt = tdt * utterance_fraction
         total = total + tdt
         terms["tdt"] = tdt
     return total, terms
+
+
+def frame_denominators(labels, window, spectral_hop, alpha):
+    """Sum frame weights across devices and microbatches, separately at each resolution."""
+    hops = {spectral_hop, *(width // 4 for width in _MEL_WINDOWS)}
+    totals = dict.fromkeys(hops, 0.)
+    for mask, content, _ in labels:
+        if content is None:
+            continue
+        if mask is None:
+            mask = content.new_zeros((len(content), 1), dtype=torch.bool)
+        for hop in hops:
+            weight, valid = frame_weight_and_valid(mask, content, window // hop + 1, hop, alpha, torch.float64)
+            totals[hop] += (weight * valid).sum().item()
+    return totals

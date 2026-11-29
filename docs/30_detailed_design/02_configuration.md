@@ -65,3 +65,5 @@ Experimentは、継承、上書き、実装の既定値を反映して検証し�
 確定済みconfigは、元の親ファイルを参照せずに読み込める。次の試行で親configとして指定することもできる。別のクローンでは、同じディレクトリ配置のもとで同じデータの版を取得できることを確認する。[履歴と成果物](../20_basic_design/02_history_and_artifacts.md)
 
 同一 YAML マッピングでキーを重複して定義すると、受付前にファイル名・行番号・キー名を含む `invalid_config` を返す。親 YAML の設定は子 YAML から上書きできる。Trainer が検証結果の `selection_metric` を使う場合、検証用 Evaluator は `selection_metrics(settings)` で選択可能な指標名を宣言する。設定検証では指定名をこの一覧と照合する。
+
+部品は `validate_execution(name, components, plan)` で解決済みの他部品設定と処理計画を照合する。`dependencies(name, components, plan)` には実際に必要な配布パッケージ名を返す。受付前の検証は固定コードを別プロセスで読み込む。学習時にだけ使うバックエンド制約は学習を含む計画で検証する。 旧スナップショットに依存宣言がない場合は、検証時に読み込んだ配布パッケージに加え、同じ版名の実装が明示した互換用の環境検査を適用する。

@@ -14,6 +14,7 @@ from pathlib import Path
 from automl.paths import work_directory
 
 
+_EXPORT_VERSION = "2"
 _TERMINAL = {"succeeded": "FINISHED", "failed": "FAILED", "interrupted": "KILLED"}
 
 
@@ -69,6 +70,36 @@ def _metrics(events, after):
                 yield _key(key), float(value), _timestamp(event["created_at"]), step
 
 
+def _lineage(history):
+    record = history["runs"][0]
+    evaluations = {}
+    events = []
+    for event in history["events"]:
+        kind, data = event["kind"], event["payload"]
+        if kind == "evaluation_started":
+            evaluations[data["evaluation_id"]] = {
+                "run_id": record["id"], "evaluation_id": data["evaluation_id"], "target": data["target"],
+                "fixed_versions": data["conditions"].get("versions", {}) if isinstance(data["conditions"], dict) else {},
+                "opened_versions": {}, "dataset_events": [],
+            }
+        elif kind == "evaluation_log" and data.get("message") in ("dataset_opened", "dataset_split"):
+            evaluation = evaluations[data["evaluation_id"]]
+            evaluation["dataset_events"].append(data)
+            if data["message"] == "dataset_opened":
+                evaluation["opened_versions"][data["component"]] = data["version"]
+        elif kind not in ("decision_recorded", "dataset_opened", "dataset_split"):
+            continue
+        events.append(event)
+    return {
+        "export_version": _EXPORT_VERSION, "run_id": record["id"], "stages": record["stages"],
+        "initial_checkpoint": record.get("initial_checkpoint"), "fixed_versions": record.get("versions", {}),
+        "opened_versions": record.get("dataset_versions", {}), "evaluations": evaluations,
+        "prediction_origin": history.get("prediction_origin") or (
+            {"external_path": record["predictions"]} if record.get("predictions") else None),
+        "events": events, "artifacts": history["artifacts"],
+    }
+
+
 def _publish(client, mlrun, history, confirmed):
     run_id = mlrun.info.run_id
     tags = mlrun.data.tags
@@ -77,10 +108,14 @@ def _publish(client, mlrun, history, confirmed):
     confirmed = str(confirmed or record["status"] in _TERMINAL).lower()
     if tags.get("automl.state_confirmed") != confirmed:
         client.set_tag(run_id, "automl.state_confirmed", confirmed)
-    if tags.get("automl.revision") == revision and tags.get("automl.sync_state") == "synced":
+    origin_revision = str(history.get("prediction_origin", {}).get("revision", ""))
+    if (tags.get("automl.revision") == revision and tags.get("automl.sync_state") == "synced"
+            and tags.get("automl.export_version") == _EXPORT_VERSION
+            and tags.get("automl.prediction_revision", "") == origin_revision):
         return
 
-    recovering = tags.get("automl.sync_state") in {"syncing", "error"}
+    recovering = tags.get("automl.sync_state") in {"syncing", "error"} or (
+        tags.get("automl.sync_state") == "synced" and tags.get("automl.export_version") != _EXPORT_VERSION)
     client.set_tag(run_id, "automl.sync_state", "syncing")
     try:
         for name, spec in record["config"]["components"].items():
@@ -100,20 +135,15 @@ def _publish(client, mlrun, history, confirmed):
         client.set_tag(run_id, "automl.branch", record["branch"])
         client.set_tag(run_id, "automl.status", record["status"])
         client.log_dict(run_id, record["config"], "automl/config.json")
-        # Preserve checkpoint choices, dataset versions and later decisions in this
-        # snapshot; per-target measurements remain queryable by AutoML run ID.
-        selected = {"evaluation_started", "decision_recorded", "dataset_opened", "dataset_split"}
-        lineage = {
-            "stages": record["stages"], "initial_checkpoint": record.get("initial_checkpoint"),
-            "events": [event for event in history["events"] if event["kind"] in selected],
-            "artifacts": history["artifacts"],
-        }
-        client.log_dict(run_id, lineage, "automl/lineage.json")
+        client.log_dict(run_id, _lineage(history), "automl/lineage.json")
         if record["status"] in _TERMINAL:
             client.set_terminated(run_id, _TERMINAL[record["status"]], end_time=_timestamp(record["ended_at"]))
         last_event = history["events"][-1]["id"] if history["events"] else 0
         client.set_tag(run_id, "automl.last_event", str(last_event))
         client.set_tag(run_id, "automl.revision", revision)
+        if origin_revision:
+            client.set_tag(run_id, "automl.prediction_revision", origin_revision)
+        client.set_tag(run_id, "automl.export_version", _EXPORT_VERSION)
         client.set_tag(run_id, "automl.sync_state", "synced")
     except Exception:
         client.set_tag(run_id, "automl.sync_state", "error")
@@ -145,23 +175,16 @@ def sync(experiment, client, *, experiment_name="AutoML", artifact_location=None
             if target.tags.get("automl.project_id") != project_id:
                 raise ValueError(f"MLflow experiment {experiment_name!r} is not bound to this AutoML project")
         result = {}
-        for run_id, revision in experiment.tracking_revisions().items():
-            state = experiment.status(run_id, reconcile=True)
+        for run_id in experiment.tracking_revisions():
             matches = client.search_runs([eid], f"tags.`automl.run_id` = '{run_id}'", max_results=2)
             if len(matches) > 1:
                 raise ValueError(f"multiple MLflow runs reference {run_id}")
-            if matches and state["status"] in _TERMINAL:
-                tags = matches[0].data.tags
-                if (tags.get("automl.revision") == str(revision) and tags.get("automl.sync_state") == "synced"
-                        and tags.get("automl.status") == state["status"]):
-                    result[run_id] = matches[0].info.run_id
-                    continue
             history = experiment.tracking_snapshot(run_id)
             mlrun = matches[0] if matches else client.create_run(
                 eid, start_time=_timestamp(history["runs"][0]["created_at"]),
                 tags={"automl.run_id": run_id, "automl.project_id": project_id},
             )
-            _publish(client, mlrun, history, state["state_confirmed"])
+            _publish(client, mlrun, history, history["state_confirmed"])
             result[run_id] = mlrun.info.run_id
         return result
 

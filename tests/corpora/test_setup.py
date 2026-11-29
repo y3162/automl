@@ -148,3 +148,39 @@ def test_independent_make_processes_publish_both_tables(make_project, write_audi
     with duckdb.connect(str(project / INDEX), read_only=True) as db:
         for name in ("babble", "ssn"):
             assert db.execute(f"SELECT relative_path FROM corpora.{name}").fetchall() == [(f"{name}.wav",)]
+
+
+def test_kill_between_link_and_commit_refuses_only_affected_corpus(tmp_path, write_audio):
+    from corpora.index import open_corpus
+    for name in ("old", "new", "healthy"):
+        write_audio(tmp_path / name / "file.wav")
+    setup_audio(tmp_path, {"babble": tmp_path / "old", "ssn": tmp_path / "healthy"}, 2)
+    with open_corpus(tmp_path, "babble") as (db, bound):
+        filename, = db.execute("SELECT relative_path FROM corpora.babble").fetchone()
+    script = """
+import os, sys
+from contextlib import contextmanager
+from pathlib import Path
+from corpora import index
+project = Path(sys.argv[1])
+install = index.installed_corpus_link
+@contextmanager
+def kill_after_install(link, source):
+    with install(link, source):
+        os._exit(72)
+        yield
+index.installed_corpus_link = kill_after_install
+index.setup_audio(project, {"babble": project / "new"}, 1)
+"""
+    child = subprocess.run([sys.executable, "-c", script, str(tmp_path)])
+    assert child.returncode == 72
+    assert (tmp_path / "data/corpora/babble").resolve() == tmp_path / "new"
+    assert bound / filename == tmp_path / "old/file.wav"
+    with pytest.raises(ValueError, match="Incomplete babble"):
+        with open_corpus(tmp_path, "babble"):
+            pass
+    with open_corpus(tmp_path, "ssn") as (_, unaffected):
+        assert unaffected == tmp_path / "healthy"
+    setup_audio(tmp_path, {"babble": tmp_path / "new"}, 1)
+    with open_corpus(tmp_path, "babble") as (_, recovered):
+        assert recovered == tmp_path / "new"

@@ -4,6 +4,7 @@
 !/.venvs/.gitkeep
 /**/__pycache__/
 
+/.codex/sessions/
 /.codegraph/
 /data/*
 !/data/.gitkeep

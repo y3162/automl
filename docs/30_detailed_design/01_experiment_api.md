@@ -11,17 +11,18 @@ XOR の通常実行例も標準の `data/store/` を使う。自動テストで�
 | Python API | CLI | 成功時の戻り値 |
 |---|---|---|
 | `branch(origin_run=None, *, checkpoint=None, request_id=None)` | `branch [--from-run RUN] [--checkpoint REF] [--request-id ID]` | Pythonは枝ID、CLIは `branch_id` を含むJSON |
-| `start(branch=None, config=None, *, initialize=None, evaluate=None, predictions=None, prediction_artifact=None, retain=None, fork=None, current_source=False, request_id=None)` | `start [CONFIG] (--branch BRANCH または --fork REF) [--initialize REF / --evaluate REF / --predictions PATH / --prediction-artifact ID] [--retain NAME]... [--current-source] [--request-id ID]` | Pythonは既存の枝なら実行ID、`fork` を指定した場合は要求IDの有無にかかわらず `branch_id` と `run_id` を持つ辞書。CLIは `run_id`、`branch_id`、`origin_run`、`origin_checkpoint`、`initial_checkpoint` を含むJSON |
-| `resume(branch, *, request_id=None)` | `resume BRANCH [--request-id ID]` | 同じ枝に追加した実行のID。CLIは `run_id` を含むJSON |
+| `start(branch=None, config=None, *, initialize=None, evaluate=None, predictions=None, prediction_artifact=None, retain=None, fork=None, current_source=False, request_id=None)` | `start [CONFIG] (--branch BRANCH または --fork REF) [--initialize REF / --evaluate REF / --predictions PATH / --prediction-artifact ID] [--retain NAME ... / --retain-none] [--current-source] [--request-id ID]` | Pythonは既存の枝なら実行ID、`fork` を指定した場合は要求IDの有無にかかわらず `branch_id` と `run_id` を持つ辞書。CLIは `run_id`、`branch_id`、`origin_run`、`origin_checkpoint`、`initial_checkpoint` を含むJSON |
+| `resume(branch, *, checkpoint=None, request_id=None)` | `resume BRANCH [--checkpoint ID] [--request-id ID]` | 同じ枝に追加した実行のID。CLIは `run_id` を含むJSON |
 | `stop(run)` | `stop RUN` | Pythonは `None`、CLIは `run_id` と `stop_requested: true` を含むJSON |
 | `status(run, *, reconcile=False)` | `status RUN` | 指定実行の状態 |
 | | `wait RUN [--timeout SECONDS]` | 終了または待ち時間の上限に達した時点の状態 |
 | `delete_checkpoint(checkpoint_id)` | `delete-checkpoint CHECKPOINT_ID` | `checkpoint_id` と `result`。使用中は `in_use`、削除完了時と削除済みのIDへの再依頼は `deleted` |
 | `record_decision(run, evaluation, decision, *, aggregate_id=None, followup_run=None, request_id=None)` | `record-decision RUN EVALUATION DECISION [--aggregate-id ID] [--followup-run RUN] [--request-id ID]` | Pythonは判断ID、CLIは `decision_id` を含むJSON |
 | `history(run=None, *, summary=False)` | `history [--run RUN] [--summary]` | 枝、実行、イベント、成果物の記録 |
+| `training_usage(run, *, checkpoint=None, process=None, batch_id=None)` | | 受領した行と確定区分、バッチの参加者、使用済みサンプル数。保存点の指定時はその確定範囲 |
 | `tracking_revisions()` | | 実行IDごとの同期用の変更識別子 |
 | `tracking_snapshot(run)` | | 同一時点の詳細履歴（処理状態、実際に使った保存点IDを含む） |
-| `verify(run=None)` | `verify [--run RUN]` | プロジェクト全体では検証件数、不整合の一覧 `issues`、削除未完了の保存点ID一覧 `pending_deletions`。実行を指定した場合は `ready` と `issues` |
+| `verify(run=None)` | `verify [--run RUN]` | プロジェクト全体では検証件数、不整合の一覧 `issues`、削除未完了の保存点ID一覧 `pending_deletions`。両方に `ready`・`issues`・`warnings` を含む |
 
 実行に属する評価の検索、測定や集計の個別・分割取得には評価履歴の参照APIを使う。`list_uses` は、指定した測定を直接使った集計、または指定した集計を直接使った集計・判断を返す。[評価履歴の参照API](10_evaluation_history_api.md#判断と集計の逆引き)
 
@@ -75,6 +76,10 @@ XOR CSV の版を変えるときは新しい SHA-256 を指定する。新しい
 
 実行を受け付ける前に、Experimentがconfigと起動時の指定の組み合わせを確認する。チェックポイントなど、起動時に選んだ対象は具体的な参照に解決して記録する。`--prediction-artifact ID` では評価履歴から指定した予測成果物IDとその生成元の実行IDをたどれる。`--predictions PATH` では受付時のファイル内容を成果物として保持し、外部入力と記録する。[設定と個別実装](../20_basic_design/03_configuration_and_implementations.md)
 
+`--fork` または `--initialize` を指定した学習では、保持指定を省略すると `retain=None` でModel既定の初期化を使う。反復可能な `--retain NAME` は指定部分を引き継ぐ。`--retain-none` は `retain=[]` を渡し、そのModelの定義と設定に従って初期化する。二つのオプションは排他で、空リストにも初期化元が必要になる。非対応のModelは理由を返す。由来の保存点・分岐・データ版と、Modelが報告した保持・初期化の内訳を履歴から参照できる。
+
+`resume(branch, checkpoint=ID)` は最後に学習を開始した実行に属する保存点を明示する。省略時は同じ実行内の有効な最新候補を選ぶ。新しい保存点を作る前に再開実行が失敗した場合は、検証済みの学習開始状態も回復地点になる。[同じ枝での再開](../20_basic_design/05_checkpoints_and_resume.md#同じ枝での再開)
+
 ## 状態と履歴の戻り値
 
 `record_decision` は、`run` 内の評価 `evaluation` の結果を根拠とした判断内容を一件記録する。特定の集計値を使った場合は、その評価内の `aggregate_id` を任意で指定できる。同じ評価を指定して別の判断も記録できる。指標の計算前に失敗した評価IDも根拠にできる。`request_id` と内容が同じ再送には元の判断IDを返し、同じIDの内容が変われば `invalid_request` を返す。対応する後続の実行がある場合は、その実行IDを `followup_run` に指定できる。指定した実行・評価・集計が見つからない場合は `not_found` を返す。`history(run)` の `events` から、判断ID、内容、評価への参照、指定された集計IDや後続の実行IDを確認できる。
@@ -125,7 +130,7 @@ XORの学習実行 `R1` を更新120で中断し、同じ枝の `R2` で学習�
 
 `verify()` は移行先でも保存点の `checkpoint_state` を照合する。`deleting` の保存点IDは `pending_deletions` に含める。削除途中のファイルだけが残っていても、ほかに不整合がなければ `issues` は空で、CLIの終了コードは `0` となる。`deleted` の記録と実体の削除が一致すれば正常とする。`retained` の保存点や利用側の独立した開始状態に欠落・破損があれば `issues` に含める。CLIは全体の照合結果を返し、`issues` が1件以上あれば終了コードを `1` とする。
 
-`verify(run)`（CLIでは `verify --run RUN`）は保存されたコードの再構築、依存環境、Datasetが公開した入力と使用したデータ版、開始状態と入力保存点を照合する。依存環境の照合項目と一致基準はプロジェクト・タスクが定める。基準を満たさない場合は `ready: false` とし、`issues` に項目名、実行時の値、移行先の値を含める。必要な記録・成果物の不足や破損、旧形式で版の記録がない場合も対象別の理由を返す。CLIは復元可能なら `0`、`ready: false` なら `1` を返す。
+全体の `verify()` は正本の Dataset カタログを読み取り専用で開き、SQLite の整合性、未使用を含む登録済み版・生成レシピ・保持した入力への参照を調べる。`verify(run)` では固定コードによる外部データ・実行環境の照合も行う。DBの確定設定と `config.yaml` の正規化内容が受付時のダイジェストと一致することを検証し、再開には検証済みの設定を使う。版差は `warnings`、実行を妨げる不整合は `issues` に返す。検証操作は実行やデータ版の履歴を書き換えない。
 
 ## エラー
 

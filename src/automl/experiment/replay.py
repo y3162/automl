@@ -21,7 +21,8 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
-from automl.paths import work_directory
+from automl.dataset.catalog import retain_blob
+from automl.paths import sync_path, work_directory
 
 from .errors import ExperimentError
 
@@ -99,11 +100,12 @@ def _project_files(project: Path, store: Path):
             yield from _source_entries(bundled, Path("src") / package, excluded)
 
 
-def capture_source(root: Path | str, source: Path | str) -> str:
+def capture_source(root: Path | str, source: Path | str, *, staging_directory=None) -> str:
     """Publish a deterministic archive and return its content address."""
     directory = Path(root) / "sources"
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temporary:
+    prefix = f".{staging_directory.name}-" if staging_directory else "tmp"
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=prefix, delete=False) as temporary:
         staging = Path(temporary.name)
     try:
         with zipfile.ZipFile(staging, "w") as bundle:
@@ -121,6 +123,8 @@ def capture_source(root: Path | str, source: Path | str) -> str:
             os.replace(staging, final)
         elif _digest(final) != identity:
             raise ValueError(f"Stored source archive is damaged: {identity}")
+        sync_path(final)
+        sync_path(directory)
         return identity
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         raise ExperimentError("invalid_config", f"Could not freeze project source: {error}") from error
@@ -216,9 +220,11 @@ def process_environment(code_project: Path | str, *, root: Path | str | None = N
     return env
 
 
-def _environment() -> dict[str, str | None]:
+def _environment(packages=()) -> dict[str, str | None]:
     versions = {"python": platform.python_version(), "implementation": platform.python_implementation()}
-    for package in ("numpy", "PyYAML"):
+    for package in sorted(set(packages) | {"numpy", "PyYAML"}):
+        if package in ("python", "implementation"):
+            continue
         try:
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -226,29 +232,15 @@ def _environment() -> dict[str, str | None]:
     return versions
 
 
-def _retain_input(directory: Path, record: Mapping, project: Path) -> dict:
+def _retain_input(directory: Path, record: Mapping, project: Path, staging_directory) -> dict:
     fingerprint = _check_digest(record["sha256"])
-    target = directory / fingerprint
-    if target.exists():
-        if _digest(target) != fingerprint:
-            raise ValueError(f"Stored input does not match its SHA-256: {fingerprint}")
-    else:
-        origin = project / Path(record["path"])
-        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temporary:
-            staging = Path(temporary.name)
-        try:
-            with origin.open("rb") as data, staging.open("wb") as copy:
-                shutil.copyfileobj(data, copy)
-            if _digest(staging) != fingerprint:
-                raise ValueError(f"Dataset input changed during acceptance: {origin}")
-            os.replace(staging, target)
-        finally:
-            staging.unlink(missing_ok=True)
+    retain_blob(directory.parent, fingerprint, project / Path(record["path"]), staging_directory=staging_directory)
     return {"component": record["component"], "sha256": fingerprint}
 
 
 def build_manifest(source_id: str, config: Mapping, inputs: Sequence[Mapping] | None = None,
-                   *, root: Path | str | None = None, source: Path | str | None = None) -> dict:
+                   *, root: Path | str | None = None, source: Path | str | None = None, dependencies=(),
+                   staging_directory=None) -> dict:
     """Pin the validated config, input blobs, dependency versions, and exact code."""
     retained = []
     try:
@@ -257,13 +249,16 @@ def build_manifest(source_id: str, config: Mapping, inputs: Sequence[Mapping] | 
                 raise ValueError("A store and project are required to retain dataset input files")
             directory = Path(root) / "inputs"
             directory.mkdir(parents=True, exist_ok=True)
-            retained = [_retain_input(directory, record, Path(source)) for record in inputs]
+            retained = [_retain_input(directory, record, Path(source), staging_directory) for record in inputs]
+        environment = _environment(dependencies)
+        if missing := [name for name, version in environment.items() if version is None]:
+            raise ValueError(f"Missing required dependencies: {missing}")
         return {
             "version": 1,
             "source_id": _check_digest(source_id),
             "config_sha256": hashlib.sha256(_json_bytes(config)).hexdigest(),
             "inputs": retained,
-            "environment": _environment(),
+            "environment": environment,
         }
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ExperimentError("invalid_config", f"Cannot record replay conditions: {error}") from error
@@ -282,7 +277,9 @@ def write_manifest(root: Path | str, run_id: str, manifest: Mapping) -> None:
         path = Path(stream.name)
     try:
         path.write_bytes(_json_bytes(manifest) + b"\n")
+        sync_path(path)
         os.replace(path, directory / "replay.json")
+        sync_path(directory)
     finally:
         path.unlink(missing_ok=True)
 
@@ -315,9 +312,20 @@ def _verify_versions(root, source_id, source, config, versions):
     return json.loads(result.stdout)
 
 
+def accepted_config(root, run_id, manifest, database_config):
+    try:
+        config = yaml.safe_load((_run_directory(root, run_id) / "config.yaml").read_bytes())
+        expected = _check_digest(manifest["config_sha256"])
+        if manifest_digest(config) != expected or manifest_digest(database_config) != expected:
+            raise ValueError("Resolved config differs between accepted digest, database and YAML")
+        return config
+    except (OSError, KeyError, ValueError, TypeError, yaml.YAMLError) as exc:
+        raise ExperimentError("invalid_request", str(exc), run_id=run_id) from exc
+
+
 def verify_replay(root: Path | str, run_id: str, source: Path | str,
                   *, check_environment: bool = True, versions: Mapping | None = None,
-                  expected_manifest: str | None = None) -> list[dict]:
+                  expected_manifest: str | None = None, database_config=None, expected_source=None) -> list[dict]:
     """Verify portable materials and optionally check the run's logical dataset versions."""
     root = Path(root)
     issues = []
@@ -342,6 +350,8 @@ def verify_replay(root: Path | str, run_id: str, source: Path | str,
 
     source_valid = False
     try:
+        if expected_source is not None and manifest["source_id"] != expected_source:
+            raise ValueError("Source differs from the accepted run")
         archive = _archive_path(root, manifest["source_id"])
         with zipfile.ZipFile(archive) as bundle:
             list(_archive_files(bundle))
@@ -356,7 +366,7 @@ def verify_replay(root: Path | str, run_id: str, source: Path | str,
         config = yaml.safe_load((_run_directory(root, run_id) / "config.yaml").read_bytes())
         expected = _check_digest(manifest["config_sha256"])
         actual = hashlib.sha256(_json_bytes(config)).hexdigest()
-        if actual != expected:
+        if actual != expected or (database_config is not None and manifest_digest(database_config) != expected):
             report("config_sha256", "Resolved config differs", recorded=expected, current=actual)
         else:
             config_valid = True
@@ -380,9 +390,12 @@ def verify_replay(root: Path | str, run_id: str, source: Path | str,
     if check_environment:
         saved = manifest.get("environment")
         if isinstance(saved, dict):
-            for name, actual in _environment().items():
-                if name not in saved or saved[name] != actual:
-                    report(name, "Dependency environment differs", recorded=saved.get(name), current=actual)
+            for name, actual in _environment(saved).items():
+                if actual is None:
+                    report(name, "Required dependency is missing", recorded=saved.get(name), current=None)
+                elif saved.get(name) != actual:
+                    report(name, "Dependency environment differs", severity="warning",
+                           recorded=saved.get(name), current=actual)
         else:
             report("environment", "Missing dependency environment")
         if versions and source_valid and config_valid and manifest_valid:

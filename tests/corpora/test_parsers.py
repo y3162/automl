@@ -135,3 +135,14 @@ def test_urgent_manifest_with_and_without_reference(tmp_path, write_audio):
     blind.write_text(header + "b\t../validation/noisy.wav\t\t\t\n")
     with pytest.raises(ValueError, match="Invalid URGENT corpus path"):
         records("urgent_2024", tmp_path)
+
+
+def test_chime_background_room_and_unknown_name(tmp_path, write_audio, caplog):
+    directory = tmp_path / "data/audio/16kHz/backgrounds"
+    for scene in ("CAF", "BUS", "PED", "STR", "XXX"):
+        write_audio(directory / f"BGD_150203_010_{scene}.CH1.wav")
+    rows = records("chime_3", tmp_path)
+    assert {r["environment"] for r in rows} == {"caf", "bus", "ped", "str", None}
+    assert all(r["speaker_label"] is None and r["track"] == "backgrounds" and r["mic_channel"] == "1" for r in rows)
+    assert all(r["utterance_id"] == "150203_010" for r in rows)
+    assert "BGD_150203_010_XXX.CH1.wav" in caplog.text and "environment" in caplog.text

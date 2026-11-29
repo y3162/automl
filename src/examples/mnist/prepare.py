@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import sqlite3
@@ -11,7 +10,7 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from automl.paths import installed_corpus_link
+from automl.paths import corpus_lock, installed_corpus_link, publishing_corpus, sync_path
 
 CORPUS = Path("data/corpora/mnist")
 INDEX = Path("data/work/mnist/metadata.sqlite3")
@@ -56,18 +55,25 @@ def setup_data(project: Path, corpus: Path) -> dict[str, int]:
     corpus = corpus.resolve(strict=True)
     link, index = project / CORPUS, project / INDEX
     index.parent.mkdir(parents=True, exist_ok=True)
-    with (index.parent / ".setup.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        with tempfile.TemporaryDirectory(dir=index.parent) as work:
-            staged_index = Path(work) / index.name
-            with closing(sqlite3.connect(staged_index)) as db, db:
-                db.execute("""CREATE TABLE files (
-                    filename TEXT PRIMARY KEY, partition TEXT, sample_count INTEGER, sha256 TEXT
-                ) WITHOUT ROWID""")
-                db.execute("""CREATE TABLE samples (
-                    partition TEXT, idx INTEGER, label INTEGER, PRIMARY KEY (partition, idx)
-                ) WITHOUT ROWID""")
-                counts = {partition: _index_pair(db, corpus, partition) for partition in FILES}
+    with tempfile.TemporaryDirectory(dir=index.parent) as work:
+        staged_index = Path(work) / index.name
+        with closing(sqlite3.connect(staged_index)) as db, db:
+            db.execute("""CREATE TABLE files (
+                filename TEXT PRIMARY KEY, partition TEXT, sample_count INTEGER, sha256 TEXT
+            ) WITHOUT ROWID""")
+            db.execute("""CREATE TABLE samples (
+                partition TEXT, idx INTEGER, label INTEGER, PRIMARY KEY (partition, idx)
+            ) WITHOUT ROWID""")
+            counts = {partition: _index_pair(db, corpus, partition) for partition in FILES}
+        with corpus_lock(index.parent, "mnist", exclusive=True) as marker, publishing_corpus(marker):
             with installed_corpus_link(link, corpus):
+                with staged_index.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").digest()
                 os.replace(staged_index, index)
-        return counts
+                sync_path(index)
+                sync_path(index.parent)
+                sync_path(link.parent)
+                with index.open("rb") as stream:
+                    if link.resolve(strict=True) != corpus or hashlib.file_digest(stream, "sha256").digest() != digest:
+                        raise ValueError("MNIST publication differs from its prepared pair")
+    return counts

@@ -57,7 +57,9 @@ def test_same_request_and_competing_admissions(store):
 def test_verify_keeps_origin_after_delete_and_checks_copy_and_order(store):
     with store.transaction(write=True) as db:
         parent = store.create_run(db, store.create_branch(db), {"plan": ["train"]})
-        cp = store.artifacts.save(db, parent, "checkpoint", {"model": b"weights"}, order=1)
+        from automl.dataset import usage
+        cp = store.artifacts.save(db, parent, "checkpoint", {"model": b"weights"}, order=1, details={"usage_range": 0})
+        usage.commit(db, parent, cp, 0)
         store.finish(db, parent, "interrupted")
         branch = store.create_branch(db, origin_run=parent, origin_checkpoint=cp)
         child = store.create_run(db, branch, {"plan": ["train"]}, initial_checkpoint=cp)

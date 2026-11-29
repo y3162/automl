@@ -107,3 +107,18 @@ def test_dataset_split_membership_and_pixel_lookup_survive_repartition(mnist_pro
     assert [s.sample_id for s in updated.open_version(next_id).iter_samples(split="validation")] == [
         f"train/{i}" for i in range(16, 24)
     ]
+
+def test_whole_store_checks_unused_mnist_version_without_the_external_idx(mnist_project):
+    from automl.experiment import Experiment
+
+    store = mnist_project / "data/mock/store"
+    dataset = MnistDataset.build({"validation_size": 4}, root=mnist_project)
+    version = dataset.create_version("unused")
+    (mnist_project / CORPUS).unlink()
+    (mnist_project / INDEX).unlink()
+    experiment = Experiment(store, source=mnist_project)
+    assert experiment.verify()["ready"]
+    with sqlite3.connect(dataset.catalog) as db:
+        db.execute("UPDATE versions SET validation_size=5 WHERE id=?", (version,))
+    report = experiment.verify()
+    assert not report["ready"] and any("MNIST dataset version" in i["reason"] for i in report["issues"])

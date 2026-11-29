@@ -49,3 +49,34 @@ def test_source_paths_follow_corpus_links_and_replay_older_configurations(tmp_pa
         source = {"asset": f"corpora/{name}/clip.wav"}
         for root in (corpora, legacy, original.parent):
             assert source_path(source_roots(root), source).resolve() == original / "clip.wav"
+
+def test_audio_catalog_verifies_unused_manifests_and_migrates_legacy_requests(tmp_path, monkeypatch):
+    import hashlib
+    import sqlite3
+    from automl.experiment import Experiment
+    from methods.asr_guided_se.v1.data import VoiceBankPairs
+
+    store = tmp_path / "store"
+    monkeypatch.setenv("AUTOML_STORE", str(store))
+    experiment = Experiment(store)
+    original = tmp_path / "pair.jsonl"
+    row = dict(id="utterance", split="train", clean="clean.wav", noisy="noisy.wav",
+               clean_sha256="0" * 64, noisy_sha256="1" * 64, transcript="example")
+    original.write_text(json.dumps(row) + "\n")
+    dataset = VoiceBankPairs.build({"manifest": str(original), "corpus": "recordings"}, root=tmp_path)
+    version = dataset.create_version("old")
+    with sqlite3.connect(dataset.catalog) as db:
+        db.execute("DROP TABLE versions")
+        db.execute("DROP TABLE catalog_receipts")
+    original.unlink()
+    assert experiment.verify()["ready"]
+    dataset = VoiceBankPairs.build({"manifest": str(original), "corpus": "recordings", "sha256": version}, root=tmp_path)
+    assert dataset.create_version("old") == version
+    other = {**row, "id": "elsewhere"}
+    payload = (json.dumps(other) + "\n").encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    (store / "inputs" / digest).write_bytes(payload)
+    with sqlite3.connect(dataset.catalog) as db:
+        db.execute("UPDATE requests SET version=?", (digest,))
+    report = experiment.verify()
+    assert not report["ready"] and any("Unknown dataset version" in i["reason"] for i in report["issues"])

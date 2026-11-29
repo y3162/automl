@@ -150,6 +150,7 @@ def resolve_config(raw: dict, source: str | Path) -> dict:
             continue
         try:
             cls.validate_components(implementations)
+            cls.validate_execution(name, resolved, plan)
         except Exception as exc:
             raise ExperimentError("invalid_config", f"incompatible components for {name}: {exc}", component=name) from exc
     if "train" in plan and "validation" in implementations:
@@ -186,12 +187,17 @@ class Components:
         cls = load_implementation(spec["implementation"])
         if not issubclass(cls, expected):
             raise ExperimentError("invalid_config", f"{name} must implement {expected.__name__}", component=name)
-        return cls.build(copy.deepcopy(spec["settings"]), root=self.root, **arguments)
+        result = cls.build(copy.deepcopy(spec["settings"]), root=self.root, **arguments)
+        from automl.model import Model
+        if isinstance(result, Model):
+            result._automl_definition = copy.deepcopy(spec)
+        return result
 
 
 def validate_config(raw: dict, source: str | Path, *, code_source: str | Path | None = None,
                     models: dict | None = None, store_root: str | Path | None = None,
-                    evaluation_input: str | None = None, resume_state: dict | None = None) -> tuple[dict, list]:
+                    evaluation_input: str | None = None, resume_state: dict | None = None,
+                    dependencies: set | None = None) -> tuple[dict, list]:
     """Validate inside the fixed code tree, without reusing imports from another run."""
     from .replay import process_environment
 
@@ -208,7 +214,7 @@ def validate_config(raw: dict, source: str | Path, *, code_source: str | Path | 
         if isinstance(training, bytes):
             training = base64.b64encode(training).decode("ascii")
         request["resume"] = {"training": training, "progress": resume_state["progress"]}
-    command = [sys.executable, "-P", "-S", "-m", "automl.experiment.validate"]
+    command = [sys.executable, "-P", "-S", str(Path(__file__).with_name("validate.py").resolve())]
     try:
         result = subprocess.run(command, cwd=project, env=env, input=json.dumps(request, allow_nan=False),
                                 capture_output=True, text=True, encoding="utf-8")
@@ -223,4 +229,27 @@ def validate_config(raw: dict, source: str | Path, *, code_source: str | Path | 
         error = response.get("error", {})
         raise ExperimentError(error.get("code", "invalid_config"), error.get("message", "component validation failed"),
                               **error.get("details", {}))
+    required = set(response.get("dependencies", ()))
+    # Versioned implementations can opt in to checking older snapshots whose
+    # base Component predates the metadata hooks. Only inspect declared policy;
+    # model/trainer construction and state restoration stay in the fixed tree.
+    for name in response.get("legacy", ()):
+        spec = response["config"]["components"][name]
+        try:
+            current = load_implementation(spec["implementation"])
+        except ExperimentError:
+            continue
+        if not getattr(current, "checks_legacy_environment", False):
+            continue
+        try:
+            from importlib.metadata import version
+            args = (name, response["config"]["components"], response["config"]["plan"])
+            current.validate_execution(*args)
+            for package in current.dependencies(*args):
+                version(package)
+                required.add(package)
+        except Exception as exc:
+            raise ExperimentError("invalid_config", f"invalid environment for {name}: {exc}", component=name) from exc
+    if dependencies is not None:
+        dependencies.update(required)
     return response["config"], response["inputs"]

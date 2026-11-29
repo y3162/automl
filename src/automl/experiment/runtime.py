@@ -7,12 +7,15 @@ import time
 import traceback
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from threading import Lock
 
 from automl.evaluator import Evaluator, evaluate
 from automl.model import Model
 
+from . import frozen_import, replay
+from .config import load_implementation
 from .errors import ExperimentError
 from .evaluations import EvaluationHistory
 from .state import decode_states, encode_states
@@ -102,10 +105,10 @@ class RunContext(TrainingContext):
     def _evaluate(self, components, model, *, component="evaluator", predictions=None,
                   progress=None, checkpoint=None, selection=None, metric=None,
                   request_id=None, relation=None, source_evaluations=(), reason=None,
-                  planned=False, asynchronous=False):
+                  planned=False, asynchronous=False, model_components=None):
         if planned and "evaluate" not in self.record["stages"]:
             raise ValueError("Planned evaluation requires an evaluate stage")
-        if model is not None and predictions is not None:
+        if predictions is not None and (model is not None or checkpoint is not None):
             raise ValueError("An evaluation accepts only one model or prediction target")
         progress = deepcopy(progress)
         target = {"component": component, "progress": progress, "selection": selection, "metric": metric}
@@ -113,17 +116,50 @@ class RunContext(TrainingContext):
         if model is not None:
             models = model if isinstance(model, Mapping) else {getattr(self, "_model_name", "model"): model}
             target["models"] = list(sorted(models))
+        if model_components is not None and (not checkpoint or model is not None or not isinstance(model_components, Mapping)):
+            raise ValueError("model_components maps checkpoint model names to configured components")
+        source_id = self.record.get("source_id")
+        definitions = {}
+        if models:
+            for name, instance in models.items():
+                definition = getattr(instance, "_automl_definition", None)
+                if checkpoint and definition is None:
+                    raise ValueError("Use a configured model or model_components with a checkpoint")
+                definitions[name] = definition or {"implementation": type(instance).__module__ + "." +
+                                                   type(instance).__qualname__, "settings": None}
         copy_id = None
         if checkpoint:
-            if checkpoint == self.record.get("initial_checkpoint") and model is None:
+            if checkpoint == self.record.get("initial_checkpoint"):
                 copy_id = self.record.get("input_checkpoint_artifact")
             with self.store.transaction() as db:
                 item = self.store.artifacts.get(db, checkpoint)
+                producer = self.store.run(db, item["run_id"])
+            names = item["details"].get("model_names", ["model"])
+            if model_components is not None:
+                if set(model_components) != set(names):
+                    raise ValueError("model_components must select a definition for every checkpoint model")
+                definitions = {name: components.specs[model_components[name]] for name in names}
+            elif not models:
+                source_id = producer.get("source_id")
+                config = producer["config"]
+                if not source_id and producer["id"] != self.run_id:
+                    raise ValueError("Checkpoint has no recorded model source. Select model_components explicitly.")
+                if source_id:
+                    manifest = replay.read_manifest(self.store.root, producer["id"])
+                    if (not manifest or manifest.get("source_id") != source_id or
+                            producer.get("manifest_sha256", replay.manifest_digest(manifest)) != replay.manifest_digest(manifest)):
+                        raise ValueError("Checkpoint model source disagrees with accepted run")
+                    config = replay.accepted_config(self.store.root, producer["id"], manifest, config)
+                definitions = {name: config["components"][name] for name in names}
+            if set(definitions) != set(names):
+                raise ValueError("Checkpoint states and selected model names differ")
             target.update(checkpoint_id=checkpoint, source_run=item["run_id"])
             if progress is None:
                 progress = target["progress"] = item["details"].get("progress")
             if metric is None:
                 target["metric"] = item["details"].get("metric")
+        if definitions:
+            target.update(model_definitions=definitions, model_source_id=source_id)
         predictions_id = self.record.get("input_predictions_artifact") if planned and not checkpoint else None
         if predictions_id:
             target["input_predictions_artifact"] = predictions_id
@@ -154,10 +190,13 @@ class RunContext(TrainingContext):
         # returning to a trainer that may immediately mutate the live weights.
         snapshot = None
         preparation_error = None
-        if models is not None:
+        independent = {}
+        if models is not None and not checkpoint:
             try:
                 if created or self._has_model_fingerprint(eid):
                     snapshot = encode_states({k: m.state_dict() for k, m in models.items()}, {}, progress or {})
+                    if created:
+                        independent = {k: deepcopy(m) for k, m in models.items() if definitions[k]["settings"] is None}
                     self.history.identify_model(self.run_id, eid, hashlib.sha256(snapshot).hexdigest())
             except Exception as exc:
                 if not created:
@@ -176,9 +215,8 @@ class RunContext(TrainingContext):
                     with self.store.transaction(write=True) as db:
                         self.store.artifacts.release(db, f"{self.run_id}:{eid}")
                 raise preparation_error
-            live_model = None if asynchronous else model
             return self._measure(components, component, eid, progress, planned, checkpoint, copy_id,
-                                 predictions_id, predictions, live_model, snapshot)
+                                 predictions_id, predictions, definitions, source_id, snapshot, independent)
 
         if not asynchronous:
             return action()
@@ -214,16 +252,19 @@ class RunContext(TrainingContext):
 
     def _save_evaluation_start(self, eid, checkpoint, lease, copy_id, named_models, progress,
                                predictions_id, predictions):
-        with self.store.transaction(write=True) as db:
-            artifact_id = predictions_id
-            details = {"stage": "evaluate", "evaluation_id": eid, "checkpoint_id": checkpoint}
-            if named_models:
-                actual = encode_states({k: m.state_dict() for k, m in named_models.items()}, {}, progress or {})
-                artifact_id = self.store.artifacts.save(db, self.run_id, "start_state", {"states": actual},
-                                                        details=details)
-            elif predictions is not None and artifact_id is None:
-                artifact_id = self.store.artifacts.save(db, self.run_id, "input_predictions",
-                                                        {"predictions": predictions}, details=details)
+        details = {"stage": "evaluate", "evaluation_id": eid, "checkpoint_id": checkpoint}
+        staging = nullcontext(None)
+        if named_models:
+            actual = encode_states({k: m.state_dict() for k, m in named_models.items()}, {}, progress or {})
+            staging = self.store.artifacts.stage(self.run_id, "start_state", {"states": actual}, details=details)
+        elif predictions is not None and predictions_id is None:
+            staging = self.store.artifacts.stage(self.run_id, "input_predictions", {"predictions": predictions},
+                                                 details=details)
+        with staging as publish, self.store.transaction(write=True) as db:
+            record = self.store.run(db, self.run_id)
+            if record["stop_requested"] or record["status"] not in ("accepted", "running"):
+                raise Interrupted("Evaluation stopped before publishing its start state")
+            artifact_id = publish(db) if publish else predictions_id
             if artifact_id is not None:
                 self.store.event(db, self.run_id, "start_state_saved", {**details, "artifact_id": artifact_id})
             if self.store.run(db, self.run_id)["stages"]["evaluate"] == "pending":
@@ -233,23 +274,42 @@ class RunContext(TrainingContext):
                 self.store.artifacts.release(db, self.run_id, checkpoint)
 
     def _measure(self, components, component, eid, progress, planned, checkpoint, copy_id,
-                 predictions_id, predictions, live_model, snapshot):
+                 predictions_id, predictions, definitions, source_id, snapshot, independent):
         child = RunContext(self.store, self.run_id, evaluation_id=eid, progress=progress)
         lease = f"{self.run_id}:{eid}"
         try:
             if self.stop_requested():
                 raise Interrupted("Evaluation stopped before measuring")
-            if checkpoint and snapshot is None:
+            if checkpoint:
                 with self.store.transaction() as db:
+                    from automl.dataset.usage import validate_commit
+                    item = self.store.artifacts.get(db, checkpoint)
+                    validate_commit(db, item["run_id"], checkpoint, item["details"])
+                    if copy_id:
+                        copied = self.store.artifacts.get(db, copy_id)
+                        if (copied["run_id"] != self.run_id or copied["kind"] != "input_checkpoint" or
+                                copied["details"].get("checkpoint_id") != checkpoint or
+                                copied["files"]["states"]["sha256"] != item["files"]["states"]["sha256"]):
+                            raise ValueError("Independent evaluation input disagrees with its checkpoint")
                     snapshot = self.store.artifacts.read(db, copy_id or checkpoint, "states")
             named = {}
-            model = live_model
-            if live_model is not None:
-                named = live_model if isinstance(live_model, Mapping) else {getattr(self, "_model_name", "model"): live_model}
-            elif snapshot is not None:
+            model = None
+            if snapshot is not None:
                 states = decode_states(snapshot)
-                named = {k: components.create(k, Model, mode="restore", state=s)
-                         for k, s in states["models"].items()}
+                if checkpoint and set(states["models"]) != set(definitions):
+                    raise ValueError("Checkpoint envelope has different model names")
+                for name, state in states["models"].items():
+                    spec = definitions[name]
+                    if source_id and source_id != self.record.get("source_id"):
+                        tree = replay.restore_source(self.store.root, source_id)
+                        cls = frozen_import.implementation(tree, source_id, spec["implementation"])
+                    elif spec["settings"] is not None:
+                        cls = load_implementation(spec["implementation"])
+                    else:
+                        named[name] = independent[name]
+                        continue
+                    named[name] = cls.build(deepcopy(spec["settings"]), root=components.root,
+                                            mode="restore", state=state)
                 model = next(iter(named.values())) if len(named) == 1 else named
             if predictions_id:
                 with self.store.transaction() as db:
@@ -264,27 +324,17 @@ class RunContext(TrainingContext):
                     self.store.artifacts.release(db, lease)
             evaluator = components.create(component, Evaluator)
             result = evaluate(evaluator, components, child, model, predictions=predictions)
-            while True:
-                try:
-                    report = child.finish_evaluation(result)
-                    break
-                except ExperimentError as exc:
-                    if not planned or not exc.details.get("missing_aggregate_ids"):
-                        raise
-                    # A writer can still be publishing the final aggregate.
-                    # Keep the planned stage running until that receipt exists.
-                    if self.stop_requested():
-                        raise Interrupted("Stopped while waiting for required evaluation aggregates")
-                    time.sleep(0.1)
+            report = child.finish_evaluation(result)
             if planned and not report["complete"]:
                 self._evaluation_failure("failed", report["reason"])
             return {**result, "evaluation_id": eid}
         except Exception as exc:
-            if isinstance(exc, ExperimentError) and exc.details.get("missing_aggregate_ids"):
-                raise
             state = "interrupted" if isinstance(exc, Interrupted) else "failed"
             failure = str(exc) or type(exc).__name__
-            self.history.finish_evaluation(self.run_id, eid, state, reason=failure)
+            details = {}
+            if isinstance(exc, ExperimentError) and exc.details.get("missing_aggregate_ids"):
+                details = {"missing_aggregate_ids": exc.details["missing_aggregate_ids"], "reported_result": result}
+            self.history.finish_evaluation(self.run_id, eid, state, reason=failure, **details)
             if planned:
                 self._evaluation_failure(state, failure)
             raise

@@ -33,6 +33,8 @@ def load_tensors(state):
 class SpeechEnhancementModel(Model):
     """Expose the selected backbone's named modules to the trainer and checkpoint store."""
 
+    checks_legacy_environment = True
+
     def __init__(self, architecture=None, guidance=None, seed=42, *, backbone="semambapp", asr=None):
         implementation = _backbone(backbone)
         self.guidance = GuidanceV1(**(guidance or {}))
@@ -54,6 +56,19 @@ class SpeechEnhancementModel(Model):
         if type(seed) is not int or not 0 <= seed < 2**63:
             raise ValueError("seed must be a nonnegative 63-bit integer")
         return dict(backbone=backbone, architecture=asdict(config), guidance=asdict(guidance), seed=seed)
+
+    @classmethod
+    def dependencies(cls, name, components, plan):
+        settings = components[name]["settings"]
+        packages = ["torch", "torchaudio", "nnAudio", "scipy", "librosa"]
+        devices = [components[k]["settings"].get("device", "cpu") for k in ("trainer", "evaluator", "validation")
+                   if k in components and (k != "trainer" or "train" in plan)]
+        if settings["architecture"]["scan_backend"] == "fused" and any(
+                torch.device(d).type == "cuda" for group in devices for d in (group if isinstance(group, list) else [group])):
+            packages.extend(("mamba-ssm", "causal-conv1d", "triton"))
+        if GuidanceV1(**settings["guidance"]).uses_asr:
+            packages.extend(("nemo_toolkit", "numba"))
+        return packages
 
     def to(self, device):
         for name in self._module_names:

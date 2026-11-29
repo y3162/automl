@@ -94,7 +94,10 @@ def test_fork_with_empty_retain_trains_the_csv_product_model_from_scratch(worksp
     parent = exp.start(exp.branch(), "one-round.yaml")
     assert wait(exp, parent)["status"] == "succeeded"
 
-    child = exp.start(config="configs/examples/xor/product_target.yaml", fork=parent, retain=[])["run_id"]
+    child = cli(root, source, "start", "configs/examples/xor/product_target.yaml", "--fork", parent,
+                "--retain-none")["run_id"]
+    with pytest.raises(ExperimentError, match="retain requires"):
+        exp.start(exp.branch(), "fast.yaml", retain=[])
     status = wait(exp, child)
     assert status["status"] == "succeeded", status["stage_reasons"]
     assert status["origin_run"] == parent
@@ -551,3 +554,212 @@ def test_launch_failure_releases_branch_before_training(workspace, monkeypatch):
     assert experiment.start(branch, "fast.yaml", request_id="first") == run
     retried = experiment.start(branch, "fast.yaml", request_id="next")
     assert experiment.wait(retried, timeout=60)["status"] == "succeeded"
+
+
+def test_dataset_version_after_pretraining_failure(workspace):
+    root, source = workspace
+    (source / "fail.py").write_text("""
+from examples.xor.components.learning import FullBatch
+class Fail(FullBatch):
+    def train(self, components, context, *, start_method):
+        context.open_dataset(components)
+        raise ValueError("failed after opening data")
+""")
+    path = source / "retry.yaml"
+    path.write_text(yaml.safe_dump({"extends": INLINE, "components": {
+        "trainer": {"implementation": "fail.Fail", "settings": {"selection_metric": "error_rate"}}}}))
+    exp = Experiment(root, source=source)
+    branch = exp.branch()
+    failed = exp.start(branch, path, request_id="first")
+    first = exp.wait(failed, timeout=60)
+    assert first["status"] == "failed" and not first["training_started"]
+    path.write_text(yaml.safe_dump({"extends": "fast.yaml", "components": {"dataset": {"settings": {
+        "splits": {"train": [[0, 0, 1], [1, 1, 0]]}}}}}))
+    assert exp.start(branch, path, request_id="first") == failed
+    new = exp.start(branch, path, request_id="second")
+    final = exp.wait(new, timeout=60)
+    assert final["status"] == "succeeded", final
+    assert final["dataset_versions"]["dataset"] != first["dataset_versions"]["dataset"]
+    assert exp.history(failed)["usage"]["committed_samples"] == 0
+    assert exp.start(branch, path, request_id="second") == new
+
+
+def test_failed_resume_recovers_start_only_before_first_commit(workspace):
+    root, source = workspace
+    (source / "recover.py").write_text("""
+from examples.xor.components.learning import FullBatch
+class Recover(FullBatch):
+    def train(self, components, context, *, start_method):
+        if start_method == "resume" and (components.root / "fail").exists():
+            start = context.start_training
+            def fail(*args, **kwargs):
+                start(*args, **kwargs)
+                raise ValueError("failed after restoring")
+            context.start_training = fail
+        return super().train(components, context, start_method=start_method)
+""")
+    (source / "recover.yaml").write_text(yaml.safe_dump({"extends": "fast.yaml", "components": {
+        "trainer": {"implementation": "recover.Recover", "settings": {"rounds": 2, "save_every": 1, "selection_metric": "error_rate"}}}}))
+    exp = Experiment(root, source=source)
+    branch = exp.branch()
+    first = exp.start(branch, "recover.yaml")
+    assert exp.wait(first, timeout=60)["status"] == "succeeded"
+    (source / "fail").touch()
+    failed = exp.resume(branch)
+    assert exp.wait(failed, timeout=60)["status"] == "failed"
+    (source / "fail").unlink()
+    h = exp.history(failed)
+    start, = [a for a in h["artifacts"] if a["kind"] == "start_state"]
+    assert not h["usage"]["commits"] and h["usage"]["committed_samples"] == 0
+    assert exp.training_usage(first, checkpoint=exp.status(failed)["resume_checkpoint"])["committed_samples"] > 0
+    assert exp.delete_checkpoint(exp.status(failed)["resume_checkpoint"])["result"] == "deleted"
+    payload = root / start["files"]["states"]["path"]
+    original = payload.read_bytes()
+    payload.write_bytes(b"broken")
+    with pytest.raises(ExperimentError):
+        exp.resume(branch)
+    payload.write_bytes(original)
+    recovered = exp.resume(branch)
+    status = exp.wait(recovered, timeout=60)
+    assert status["status"] == "succeeded", status
+    assert status["resume_from"] == failed and status["resume_checkpoint"] == start["id"]
+    assert exp.verify(recovered)["ready"]
+    points = [a["id"] for a in exp.history(recovered)["artifacts"] if a["kind"] == "checkpoint"]
+    assert points
+    for point in points:
+        exp.delete_checkpoint(point)
+    with pytest.raises(ExperimentError, match="No usable checkpoint"):
+        exp.resume(branch)
+
+
+def test_resume_checks_ledger_and_accepted_config_without_rewriting_history(workspace, monkeypatch, caplog):
+    from automl.experiment import replay
+
+    root, source = workspace
+    exp = Experiment(root, source=source)
+    branch = exp.branch()
+    run = exp.start(branch, "fast.yaml")
+    original = exp.wait(run, timeout=60)
+    assert original["status"] == "succeeded"
+    points = sorted([a for a in exp.history(run)["artifacts"] if a["kind"] == "checkpoint"], key=lambda a: a["order"])
+    latest = points[-1]["id"]
+    with exp.store.transaction(write=True) as db:
+        db.execute("DELETE FROM dataset_usage_commits WHERE checkpoint_id=?", (latest,))
+        exp.store.update_run(db, run, config={**original["config"], "plan": ["train"]})
+    assert any(i["item"] == "config_sha256" for i in exp.verify(run)["issues"])
+    with pytest.raises(ExperimentError, match="config"):
+        exp.resume(branch)
+    with exp.store.transaction(write=True) as db:
+        exp.store.update_run(db, run, config=original["config"])
+    with pytest.raises(ExperimentError, match="usage commit"):
+        exp.start(exp.branch(), evaluate=latest)
+    with pytest.raises(ExperimentError, match="usage commit"):
+        exp.resume(branch, checkpoint=latest)
+    environment = replay._environment
+    monkeypatch.setattr(replay, "_environment", lambda *p: dict(environment(*p), numpy="different"))
+    revision = exp.tracking_revisions()
+    report = exp.verify(run)
+    assert report["warnings"][0]["item"] == "numpy" and not report["ready"]
+    assert exp.tracking_revisions() == revision
+    resumed = exp.resume(branch)
+    state = exp.wait(resumed, timeout=60)
+    assert state["status"] == "succeeded", state
+    assert state["resume_checkpoint"] == points[-2]["id"]
+    events = exp.history(resumed)["events"]
+    assert any(e["kind"] == "recovery_selected" and e["payload"]["excluded"][0]["checkpoint_id"] == latest for e in events)
+    assert any(e["kind"] == "dependency_warning" and e["payload"]["current"] == "different" for e in events)
+    assert "dependency change" in caplog.text
+    assert replay.read_manifest(root, resumed)["environment"]["numpy"] == "different"
+    monkeypatch.setattr(replay, "_environment", environment)
+    report = exp.verify(resumed)
+    assert report["ready"] and report["warnings"][0]["item"] == "numpy"
+    monkeypatch.setattr(replay, "_environment", lambda *p: dict(environment(*p), numpy=None))
+    assert any(i["item"] == "numpy" for i in exp.verify(resumed)["issues"])
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_killed_submitter_and_receipt_retry(workspace, after_commit):
+    root, source = workspace
+    exp = Experiment(root, source=source)
+    branch = exp.branch()
+    script = """
+import os, sys
+from automl.experiment import Experiment, engine
+from automl.experiment.store import Store
+exp = Experiment(sys.argv[1], source=sys.argv[2])
+def interrupt(*args, **kwargs):
+    os._exit(65)
+if sys.argv[4] == "after":
+    engine.launch = interrupt
+else:
+    Store.receipt = interrupt
+exp.start(sys.argv[3], "fast.yaml", request_id="killed")
+"""
+    proc = subprocess.run([sys.executable, "-c", script, str(root), str(source), branch,
+                           "after" if after_commit else "before"])
+    assert proc.returncode == 65
+    runs = exp.history(summary=True)["runs"]
+    if after_commit:
+        run, = runs
+        assert exp.start(branch, "fast.yaml", request_id="killed") == run["id"]
+        state = exp.status(run["id"], reconcile=True)
+        assert state["error"]["code"] == "launch_failed"
+        assert exp.verify(run["id"])["ready"]
+    else:
+        assert not runs
+        run = exp.start(branch, "fast.yaml", request_id="killed")
+        assert exp.wait(run, timeout=60)["status"] == "succeeded"
+        assert [d.name for d in (root / "runs").iterdir()] == [run]
+
+
+def test_uncertain_admission_commit_preserves_accepted_materials(workspace, monkeypatch):
+    from automl.experiment.store import _Connection
+
+    root, source = workspace
+    exp = Experiment(root, source=source)
+    branch = exp.branch()
+    commit = _Connection.commit
+    def lost_reply(db):
+        accepted = db.execute("SELECT result FROM requests WHERE request_id='ambiguous'").fetchone()
+        commit(db)
+        if accepted and not getattr(lost_reply, "injected", False):
+            lost_reply.injected = True
+            raise OSError("connection lost after commit")
+    with monkeypatch.context() as patch:
+        patch.setattr(_Connection, "commit", lost_reply)
+        accepted = exp.start(branch, "fast.yaml", request_id="ambiguous")
+    run = exp.start(branch, "fast.yaml", request_id="ambiguous")
+    assert run == accepted and wait(exp, run)["status"] == "succeeded"
+    assert exp.verify(run)["ready"] and len(exp.history(summary=True)["runs"]) == 1
+
+def test_latest_skips_unrestorable_training_state_but_explicit_resume_rejects_it(workspace):
+    import hashlib
+    from automl.experiment.state import decode_states, encode_states
+
+    root, source = workspace
+    exp = Experiment(root, source=source)
+    branch = exp.branch()
+    run = exp.start(branch, "fast.yaml")
+    assert wait(exp, run)["status"] == "succeeded"
+    points = sorted((a for a in exp.history(run)["artifacts"] if a["kind"] == "checkpoint"),
+                    key=lambda a: a["order"])
+    point = points[-1]
+    files = point["files"]
+    file = root / files["states"]["path"]
+    state = decode_states(file.read_bytes())
+    invalid = encode_states(state["models"], {**state["training"], "rounds": -1}, state["progress"])
+    file.write_bytes(invalid)
+    files["states"].update(sha256=hashlib.sha256(invalid).hexdigest(), size=len(invalid))
+    with exp.store.transaction(write=True) as db:
+        db.execute("UPDATE artifacts SET files=? WHERE id=?", (json.dumps(files), point["id"]))
+    with pytest.raises(ExperimentError, match="cannot resume trainer"):
+        exp.resume(branch, checkpoint=point["id"])
+    assert not exp.verify(run)["ready"]
+    resumed = exp.resume(branch)
+    assert wait(exp, resumed)["status"] == "succeeded"
+    selected, = (e["payload"] for e in exp.history(resumed)["events"] if e["kind"] == "recovery_selected")
+    assert selected["selected"] == points[-2]["id"] and selected["excluded"][0]["checkpoint_id"] == point["id"]
+    with exp.store.transaction(write=True) as db:
+        db.execute("DELETE FROM dataset_usage_commits WHERE checkpoint_id=?", (points[-2]["id"],))
+    with pytest.raises(ExperimentError, match="usage commit"):
+        exp.resume(branch)

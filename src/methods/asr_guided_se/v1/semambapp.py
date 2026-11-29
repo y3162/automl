@@ -119,11 +119,11 @@ class SelectiveSSM(nn.Module):
         self.out_proj = nn.Linear(inner, d_model, bias=False)
 
     def forward(self, hidden):
-        # Official training calls mamba_inner_fn, which fuses the causal
-        # convolution, softplus, selective scan, SiLU gate, and output
-        # projection. Applying softplus outside selective_scan_fn changes the
-        # backward and drifts away from that update.
+        # Both fused paths apply softplus and the SiLU gate inside the native
+        # selective scan to preserve the reference derivative.
         if self.scan_backend == 'fused' and hidden.is_cuda:
+            if torch.are_deterministic_algorithms_enabled():
+                return _ordered_fused_mixer(self, hidden)
             return _fused_mixer(self, hidden)
         batch, length, _ = hidden.shape
         x, z = self.in_proj(hidden).chunk(2, dim=-1)
@@ -191,6 +191,33 @@ def _fused_mixer(module, hidden):
         delta_bias=module.dt_proj.bias.float(),
         delta_softplus=True,
     )
+
+
+def _ordered_fused_mixer(module, hidden):
+    """Use native CUDA kernels with a fixed reduction of the shared B/C gradients."""
+    from causal_conv1d import causal_conv1d_fn
+    from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
+
+    x, gate = _fused_xz(module, hidden).chunk(2, dim=1)
+    u = causal_conv1d_fn(x, module.conv1d.weight.squeeze(1), module.conv1d.bias, activation="silu")
+    batch, channels, length = u.shape
+    projected = module.x_proj(u.transpose(1, 2).reshape(batch * length, channels))
+    low, b, c = projected.split((module.dt_rank, module.d_state, module.d_state), dim=-1)
+    delta = (module.dt_proj.weight @ low.t()).reshape(channels, batch, length).transpose(0, 1)
+    b, c = (v.reshape(batch, length, -1).transpose(1, 2).contiguous().unsqueeze(1) for v in (b, c))
+    a = -torch.exp(module.A_log.float())
+    parts = []
+    # With one group per channel the scan backward writes distinct dB/dC
+    # partials. ExpandBackward sums them in a fixed order instead of racing
+    # atomic additions across channel blocks. Bound the partials' workspace.
+    for first in range(0, channels, 8):
+        size = min(8, channels - first)
+        chunk = slice(first, first + size)
+        parts.append(selective_scan_fn(
+            u[:, chunk], delta[:, chunk], a[chunk], b.expand(-1, size, -1, -1), c.expand(-1, size, -1, -1),
+            module.D[chunk].float(), gate[:, chunk], delta_bias=module.dt_proj.bias[chunk].float(),
+            delta_softplus=True))
+    return module.out_proj(torch.cat(parts, dim=1).transpose(1, 2))
 
 
 def _selective_scan(u, delta, a_matrix, b_mat, c_mat, skip):
@@ -423,6 +450,27 @@ class SEMambaPP(nn.Module):
             nn.InstanceNorm2d(channels, affine=True), nn.PReLU(channels))
         self.phase_decoder.phase_conv_r = nn.Conv2d(channels, cfg['output_channel'], (1, 1))
         self.phase_decoder.phase_conv_i = nn.Conv2d(channels, cfg['output_channel'], (1, 1))
+
+        self._normalize_bias_gradients()
+
+    def _normalize_bias_gradients(self):
+        # InstanceNorm subtracts each channel's spatial mean. A constant
+        # channel offset has exactly zero derivative, also through a 1x1
+        # affine projection. Keep the bias and its AdamW state for replay,
+        # but do not let floating-point cancellation drive an optimizer step.
+        for block in self.modules():
+            if not isinstance(block, nn.Sequential):
+                continue
+            centered = False
+            for layer in reversed(tuple(block)):
+                if isinstance(layer, nn.InstanceNorm2d):
+                    centered = not layer.track_running_stats
+                elif centered and isinstance(layer, (nn.Conv2d, nn.ConvTranspose2d)):
+                    if layer.bias is not None:
+                        layer.bias.register_hook(torch.zeros_like)
+                    centered = layer.kernel_size == (1, 1) and layer.stride == (1, 1) and layer.padding == (0, 0)
+                else:
+                    centered = False
 
     def _encode(self, magnitude, phase):
         x = torch.cat((magnitude.transpose(1, 2).unsqueeze(1), phase.transpose(1, 2).unsqueeze(1)), dim=1)

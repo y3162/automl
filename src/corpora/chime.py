@@ -1,6 +1,12 @@
+import logging
+import re
 from pathlib import Path
 
 from .audio import HEADER, Parser, audio_paths, recordings
+
+
+_ENVIRONMENTS = {"BUS", "CAF", "PED", "STR"}
+_MICROPHONES = frozenset("123456")
 
 
 def chime_rows(root, readers):
@@ -16,15 +22,38 @@ def chime_rows(root, readers):
             if len(labels) == 3:
                 scene, recording = labels[1:]
         stem, _, mic = path.stem.partition(".CH")
+        if track == "backgrounds":
+            match = re.fullmatch(r"BGD_(\d{6}_\d{3})_([A-Za-z0-9]+)", stem)
+            environment = None
+            session = match[1] if match else None
+            if not match:
+                logging.getLogger(__name__).warning("Unknown CHiME background utterance_id and environment: %s", path)
+            elif match[2] in _ENVIRONMENTS:
+                environment = match[2].lower()
+            else:
+                logging.getLogger(__name__).warning("Unknown CHiME background environment: %s", path)
+            if mic not in _MICROPHONES:
+                logging.getLogger(__name__).warning("Unknown CHiME background mic_channel: %s", path)
+                mic = None
+            return track, condition, split, environment, recording, None, session, mic
         tokens = stem.split("_")
+        speaker = utterance = None
+        if len(tokens) >= 2 and all(token.isalnum() for token in tokens):
+            speaker = tokens[0]
+            utterance = "_".join(tokens[1:-1]) if len(tokens) > 2 else tokens[1]
+        else:
+            logging.getLogger(__name__).warning("Unknown CHiME speaker_label and utterance_id: %s", path)
+        if mic and mic != "0" and mic not in _MICROPHONES:
+            logging.getLogger(__name__).warning("Unknown CHiME microphone: %s", path)
+            mic = None
         return (
             track,
             condition,
             split,
             scene,
             recording,
-            tokens[0] if len(tokens) > 1 else None,
-            ("_".join(tokens[1:-1]) if len(tokens) > 2 else tokens[-1]),
+            speaker,
+            utterance,
             mic or None,
         )
 

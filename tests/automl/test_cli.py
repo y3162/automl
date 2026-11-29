@@ -20,6 +20,7 @@ class CliTests(unittest.TestCase):
         with patch.object(cli, "Experiment") as factory:
             for args in [
                 ["start", "xor.yaml"],
+                ["start", "xor.yaml", "--fork", "R", "--retain", "w", "--retain-none"],
                 ["read-results", "R", "E", "--limit", "3", "--after", "M", "--cursor", "abc"],
                 ["wait", "R", "--timeout", "nan"],
             ]:

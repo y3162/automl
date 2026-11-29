@@ -40,3 +40,36 @@ def installed_corpus_link(link: Path, source: Path):
             else:
                 os.replace(backup, link)
             raise
+
+
+def sync_path(path):
+    """Flush a regular file or directory entry on the local filesystem."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def corpus_lock(directory, name, *, exclusive=False):
+    import fcntl
+
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / f".{name}.lock").open("a+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        marker = directory / f".{name}.incomplete"
+        if not exclusive and marker.exists():
+            raise ValueError(f"Incomplete {name} publication. Rebuild with setup-data")
+        yield marker
+
+
+@contextmanager
+def publishing_corpus(marker):
+    # This intent survives process exit, database rollback, and a failed check.
+    marker.touch()
+    sync_path(marker)
+    sync_path(marker.parent)
+    yield
+    marker.unlink()
+    sync_path(marker.parent)

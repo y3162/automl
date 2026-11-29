@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-import os
-import shutil
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
 
+from automl.paths import corpus_lock
 from automl.dataset import DatasetVersion, Sample
-from examples.xor.components.catalog import CatalogDataset, check_digest, connect, json_bytes, store_path
+from automl.dataset.catalog import CatalogDataset, check_digest, connect, json_bytes, matches_json, retain_blob, store_path
 
 from .prepare import CORPUS, FILES, HEIGHT, IMAGE_HEADER, INDEX, WIDTH
 
@@ -101,8 +99,15 @@ class MnistVersion(DatasetVersion):
 
 
 class MnistDataset(CatalogDataset):
+    catalog_reader = "examples.mnist.data.audit_catalog"
+
     @classmethod
     def resolve_settings(cls, settings: dict, root: Path) -> dict:
+        with corpus_lock((root / INDEX).parent, "mnist"):
+            return cls._settings(settings, root)
+
+    @classmethod
+    def _settings(cls, settings: dict, root: Path) -> dict:
         path = settings.get("path", CORPUS.as_posix())
         if (settings.keys() - {"path", "metadata_sha256", "validation_size"}
                 or not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts):
@@ -129,27 +134,18 @@ class MnistDataset(CatalogDataset):
     def build(cls, settings: dict, *, root: Path) -> MnistDataset:
         settings = cls.resolve_settings(settings, root)
         digest = settings["metadata_sha256"]
-        index = store_path(root) / "inputs" / digest
-        if not index.is_file():
-            # Experiment retains replay_files at acceptance. Support direct Dataset use too.
-            index.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=index.parent) as stage:
-                copy = Path(stage) / "metadata.sqlite3"
-                shutil.copyfile(root / INDEX, copy)
-                if _digest(copy) != digest:
-                    raise ValueError("MNIST metadata changed during dataset creation")
-                os.replace(copy, index)
+        index = retain_blob(store_path(root), digest, root / INDEX)
         size = settings["validation_size"]
         version = _version(_resources(index), size)
         dataset = cls(_catalog(root), version)
-        with connect(dataset.catalog) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS versions (
-                id TEXT PRIMARY KEY, metadata_sha256 TEXT NOT NULL, validation_size INTEGER NOT NULL
-            )""")
-            db.execute("INSERT OR IGNORE INTO versions VALUES (?, ?, ?)", (version, digest, size))
+        dataset.register_fixed("id TEXT PRIMARY KEY, metadata_sha256 TEXT NOT NULL, validation_size INTEGER NOT NULL",
+                               digest, size)
         dataset.root = root
         dataset.corpus = root / settings["path"]
         return dataset
+
+    def verify_generated(self, sample_id, regenerated):
+        return matches_json(self.get_generated(sample_id), regenerated)
 
     @staticmethod
     def _read_version(root: Path, corpus: Path, version_id: str) -> tuple[Path, dict, int]:
@@ -172,10 +168,33 @@ class MnistDataset(CatalogDataset):
 
     def open_version(self, version_id: str) -> MnistVersion:
         # Resolve the link once so moving it during a read cannot mix corpora.
-        corpus = self.corpus.resolve(strict=True)
-        index, resources, size = self._read_version(self.root, corpus, version_id)
+        with corpus_lock((self.root / INDEX).parent, "mnist"):
+            corpus = self.corpus.resolve(strict=True)
+            index, resources, size = self._read_version(self.root, corpus, version_id)
         return MnistVersion(index, corpus, resources, size)
 
     @classmethod
     def verify_version(cls, settings: dict, root: Path, version_id: str) -> None:
-        cls._read_version(root, root / settings.get("path", CORPUS), version_id)
+        with corpus_lock((root / INDEX).parent, "mnist"):
+            cls._read_version(root, (root / settings.get("path", CORPUS)).resolve(strict=True), version_id)
+
+def audit_catalog(store, db):
+    versions = {}
+    for version, digest, size in db.execute("SELECT id,metadata_sha256,validation_size FROM versions"):
+        check_digest(digest)
+        index = store / "inputs" / digest
+        if _digest(index) != digest:
+            raise ValueError(f"MNIST retained metadata checksum mismatch: {version}")
+        resources = _resources(index)
+        if _version(resources, size) != version or not 0 < size < resources[FILES["train"][0]][0]:
+            raise ValueError(f"MNIST dataset version checksum mismatch: {version}")
+        with connect(index, read_only=True) as metadata:
+            for partition, (images, labels) in FILES.items():
+                count = resources[images][0]
+                actual = metadata.execute("SELECT COUNT(*),MIN(idx),MAX(idx),MIN(label),MAX(label) FROM samples "
+                                          "WHERE partition=?", (partition,)).fetchone()
+                if (actual[:3] != (count, 0, count - 1) or not 0 <= actual[3] <= actual[4] <= 9
+                        or resources[labels][0] != count):
+                    raise ValueError(f"Invalid MNIST sample index: {version}/{partition}")
+        versions[version] = None
+    return versions

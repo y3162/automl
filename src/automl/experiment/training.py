@@ -40,8 +40,7 @@ class TrainingContext:
         dataset = components.create(name, Dataset)
         version = components.versions.get(name)
         if version is None:
-            owner = self.run_id if self.record['mode'] == 'evaluate' else self.record['branch']
-            version = dataset.create_version(f'{owner}:{name}')
+            version = dataset.create_version(f'{self.run_id}:{name}')
         opened = dataset.open_version(version)
         with self.store.transaction(write=True) as db:
             record = self.store.run(db, self.run_id)
@@ -94,7 +93,9 @@ class TrainingContext:
                        model_name=None, model_states=None):
         models = self._models(model_state, model_states, model_name)
         data = encode_states(models, training_state, progress)
-        details = {'progress': progress, 'model_names': sorted(models)}
+        details = {'stage': 'train', 'progress': progress, 'model_names': sorted(models),
+                   'source_artifact': self.record.get('input_checkpoint_artifact'),
+                   'states_sha256': hashlib.sha256(data).hexdigest()}
         with self.store.artifacts.stage(self.run_id, 'start_state', {'states': data}, details=details) as publish, \
                 self.store.transaction(write=True) as db:
             record = self.store.run(db, self.run_id)
@@ -110,12 +111,14 @@ class TrainingContext:
         with self.store.transaction(write=True) as db:
             usage.add(db, self.run_id, **record)
 
-    def verify_usage(self, usage_range):
+    def verify_usage(self, usage_range, *, db=None):
         """Confirm all process positions required by the task are durably present."""
         if usage_range is None:
             raise ExperimentError('invalid_request', 'Training result is missing its actual usage range')
-        with self.store.transaction() as db:
-            missing = usage.missing(db, self.run_id, usage_range)
+        if db is None:
+            with self.store.transaction() as connection:
+                return self.verify_usage(usage_range, db=connection)
+        missing = usage.missing(db, self.run_id, usage_range, final=True)
         if missing:
             raise ExperimentError('invalid_request', 'Incomplete training usage', missing=missing, usage_range=usage_range)
 
@@ -145,8 +148,8 @@ class TrainingContext:
         if previous['details'] != details or previous['files']['states']['sha256'] != hashlib.sha256(data).hexdigest():
             return None
         try:
-            self.store.artifacts.path(db, previous['id'], 'states')
-        except ExperimentError:
+            self.store.artifacts.validate(db, previous)
+        except (ExperimentError, ValueError, TypeError):
             return None
         return previous['id']
 
@@ -229,7 +232,7 @@ class TrainingContext:
             ranked.sort(key=lambda item: item['details']['score'], reverse=direction == 'max')
             for candidate in ranked:
                 try:
-                    self.store.artifacts.path(db, candidate['id'], 'states')
+                    self.store.artifacts.resolve(db, candidate['id'])
                 except ExperimentError:
                     continue
                 return candidate['id'], candidate['details']['score']

@@ -6,9 +6,6 @@ import csv
 import hashlib
 import json
 import math
-import os
-import shutil
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -18,7 +15,8 @@ import numpy as np
 from automl.dataset import DatasetVersion, Sample
 from automl.paths import work_directory
 from automl.transform import Transform, TransformResult
-from .catalog import CatalogDataset, check_digest, connect, json_bytes, store_path
+from automl.dataset.catalog import retain_blob
+from .catalog import CatalogDataset, audit_recipes, check_digest, connect, json_bytes, store_path
 
 
 def _sample(line: bytes) -> Sample:
@@ -117,6 +115,8 @@ class CsvVersion(DatasetVersion):
 
 
 class CsvDataset(CatalogDataset):
+    catalog_reader = "examples.xor.components.data.audit_csv"
+
     @classmethod
     def verify_version(cls, settings: dict, root: Path, version_id: str) -> None:
         """Verify authoritative inputs without creating or repairing a work index."""
@@ -155,26 +155,9 @@ class CsvDataset(CatalogDataset):
         resolved = cls.resolve_settings(settings, root)
         digest = resolved["sha256"]
         store = store_path(root)
-        retained = store / "inputs" / digest
-        if not retained.is_file():
-            retained.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=retained.parent, delete=False) as file:
-                temporary = Path(file.name)
-                try:
-                    with (root / resolved["path"]).open("rb") as source:
-                        shutil.copyfileobj(source, file)
-                    file.flush()
-                    file.seek(0)
-                    if hashlib.file_digest(file, "sha256").hexdigest() != digest:
-                        raise ValueError("XOR CSV changed before snapshot creation")
-                    os.fsync(file.fileno())
-                    os.replace(temporary, retained)
-                finally:
-                    temporary.unlink(missing_ok=True)
+        retain_blob(store, digest, root / resolved["path"])
         instance = cls(store / "datasets" / "xor" / "csv.sqlite3", digest)
-        with connect(instance.catalog) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS versions (id TEXT PRIMARY KEY)")
-            db.execute("INSERT OR IGNORE INTO versions VALUES (?)", (digest,))
+        instance.register_fixed()
         instance.store = store
         return instance
 
@@ -213,6 +196,8 @@ class InlineVersion(DatasetVersion):
 
 
 class InlineDataset(CatalogDataset):
+    catalog_reader = "examples.xor.components.data.audit_inline"
+
     @classmethod
     def verify_version(cls, settings: dict, root: Path, version_id: str) -> None:
         check_digest(version_id)
@@ -245,9 +230,7 @@ class InlineDataset(CatalogDataset):
         payload = json_bytes(cls.resolve_settings(settings, root)["splits"])
         version = hashlib.sha256(payload).hexdigest()
         instance = cls(store_path(root) / "datasets" / "xor" / "inline.sqlite3", version)
-        with connect(instance.catalog) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS versions (id TEXT PRIMARY KEY, splits BLOB NOT NULL)")
-            db.execute("INSERT OR IGNORE INTO versions VALUES (?,?)", (version, payload))
+        instance.register_fixed("id TEXT PRIMARY KEY, splits BLOB NOT NULL", payload)
         return instance
 
     def open_version(self, version_id: str) -> InlineVersion:
@@ -275,3 +258,27 @@ class ScaleFeatures(Transform):
         if reproduction is not None and reproduction != applied:
             raise ValueError("scale differs from the recorded reproduction conditions")
         return TransformResult(np.asarray(data, dtype=float) * self.scale, applied)
+
+
+def audit_csv(store, db):
+    versions = {}
+    for (version,) in db.execute("SELECT id FROM versions"):
+        check_digest(version)
+        digest, rows = _scan(store / "inputs" / version)
+        if digest != version:
+            raise ValueError(f"XOR CSV checksum mismatch: {version}")
+        versions[version] = {row[0] for row in rows}
+    audit_recipes(db, versions)
+    return versions
+
+
+def audit_inline(store, db):
+    versions = {}
+    for version, payload in db.execute("SELECT id,splits FROM versions"):
+        splits = json.loads(payload)
+        if hashlib.sha256(payload).hexdigest() != version:
+            raise ValueError(f"Inline dataset checksum mismatch: {version}")
+        InlineDataset.resolve_settings({"splits": splits}, store)
+        versions[version] = {f"{split}/{i}" for split, rows in splits.items() for i in range(len(rows))}
+    audit_recipes(db, versions)
+    return versions

@@ -2,13 +2,14 @@
 
 import fcntl
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import duckdb
 
-from automl.paths import installed_corpus_link
+from automl.paths import corpus_lock, installed_corpus_link, publishing_corpus, sync_path
 from .audio import reader_budget
 from .catalog import CATALOG
 
@@ -44,17 +45,62 @@ def _stage(path, name, source, readers):
 def _publish(database, name, staged, link, source):
     # Independent make invocations can scan concurrently. Only the writer opens
     # the shared database, and holds the lock through commit and link rollback.
-    with (database.parent / ".corpus-index.lock").open("a") as lock:
+    with corpus_lock(database.parent, name, exclusive=True) as marker, (database.parent / ".corpus-index.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with duckdb.connect(str(database)) as db:
-            # DuckDB 1.4 accepts only a string literal in ATTACH.
             filename = str(staged).replace("'", "''")
             db.execute(f"ATTACH '{filename}' AS staged (READ_ONLY)")
-            db.execute("BEGIN")
-            table = _create_table(db, name)
-            db.execute(f"INSERT INTO {table} SELECT * FROM staged.{table}")
-            with installed_corpus_link(link, source):
-                db.commit()
+            with publishing_corpus(marker):
+                db.execute("BEGIN")
+                table = _create_table(db, name)
+                db.execute(f"INSERT INTO {table} SELECT * FROM staged.{table}")
+                db.execute("CREATE TABLE IF NOT EXISTS corpus_locations (name VARCHAR PRIMARY KEY, source VARCHAR)")
+                db.execute("INSERT OR REPLACE INTO corpus_locations VALUES (?, ?)", [name, str(source)])
+                with installed_corpus_link(link, source):
+                    db.commit()
+                    sync_path(link.parent)
+                    if (_location(db, name, link) != source or
+                            db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() !=
+                            db.execute(f"SELECT COUNT(*) FROM staged.{table}").fetchone()):
+                        raise ValueError(f"Published corpus index differs from prepared {name}")
+
+
+def _location(db, name, link, *, retained=False):
+    source = link.resolve(strict=True)
+    if not db.execute("SELECT 1 FROM information_schema.tables WHERE table_name='corpus_locations'").fetchone():
+        if retained:
+            return source
+        raise ValueError(f"Unverified {name} index. Rebuild with setup-data")
+    row = db.execute("SELECT source FROM corpus_locations WHERE name=?", [name]).fetchone()
+    if row is None and retained:
+        return source
+    if row != (str(source),):
+        raise ValueError(f"Corpus link and index disagree for {name}. Rebuild with setup-data")
+    return source
+
+
+@contextmanager
+def open_corpus(project, name, *, retained=False, legacy_name=None):
+    """Read derived rows and bind their concrete source while publication is excluded."""
+    if name not in CATALOG:
+        raise ValueError(f"Unknown audio corpus {name}")
+    database = project / INDEX
+    with corpus_lock(database.parent, name), (database.parent / ".corpus-index.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        link = project / "data/corpora" / name
+        legacy = link.parent / legacy_name if legacy_name else link
+        if retained and not database.exists():
+            yield None, (link if link.exists() else legacy).resolve(strict=not legacy_name)
+        else:
+            with duckdb.connect(str(database), read_only=True) as db:
+                if retained and legacy_name and not link.exists():
+                    # A retained, hash-checked manifest may predate managed links.
+                    metadata = db.execute("SELECT 1 FROM information_schema.tables "
+                                          "WHERE table_name='corpus_locations'").fetchone()
+                    if not metadata or not db.execute("SELECT 1 FROM corpus_locations WHERE name=?", [name]).fetchone():
+                        yield None, legacy.resolve()
+                        return
+                yield db, _location(db, name, link, retained=retained)
 
 
 def _setup_corpus(project, name, directory, readers):

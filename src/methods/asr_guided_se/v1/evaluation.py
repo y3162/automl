@@ -12,8 +12,14 @@ from .wer_normalization.normalizer import EnglishTextNormalizer
 
 
 class WordErrorRate(Evaluator):
+    checks_legacy_environment = True
+
     def __init__(self, split="test", device="cuda", limit=None):
         self.split, self.device, self.limit = split, device, limit
+
+    @classmethod
+    def dependencies(cls, name, components, plan):
+        return ("torch", "nemo_toolkit", "kaldialign")
 
     @classmethod
     def selection_metrics(cls, settings):
@@ -56,5 +62,6 @@ class WordErrorRate(Evaluator):
         wer = errors / words if words else None
         context.publish_aggregate("wer", wer, {"dataset_version": version, "split": self.split},
                                   not complete, inputs)
-        return {"complete": complete, "wer": wer, "utterances": count, "reference_words": words,
+        return {"complete": complete, "wer": wer, "split": self.split, "dataset_version": version,
+                "utterances": count, "reference_words": words,
                 "aggregate_ids": ["wer"]}

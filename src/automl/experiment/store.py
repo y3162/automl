@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from automl.dataset import usage
 from automl.dataset.usage import USAGE_SCHEMA, read_usage, verify_commits
 from .artifacts import ARTIFACT_SCHEMA, Artifacts
 from .errors import ExperimentError
@@ -135,7 +136,14 @@ class Store:
                 db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
-            db.commit()
+            try:
+                db.commit()
+            except BaseException:
+                # A driver may report an error after SQLite durably committed.
+                # Only a still-open transaction can safely discard its files.
+                if not db.in_transaction:
+                    db.rollback_callbacks.clear()
+                raise
         except BaseException:
             db.rollback()
             for callback in reversed(db.rollback_callbacks):
@@ -166,9 +174,10 @@ class Store:
             db.execute("INSERT INTO requests(scope,request_id,operation,args,result) VALUES(?,?,?,?,?)",
                        (scope, request_id, operation, _json(args), _json(result)))
 
-    def create_branch(self, db, *, origin_run=None, origin_checkpoint=None):
+    def create_branch(self, db, *, origin_run=None, origin_checkpoint=None, resolved=False):
         if origin_checkpoint is not None:
-            checkpoint = self.artifacts.resolve(db, origin_checkpoint)
+            checkpoint = (self.artifacts.get(db, origin_checkpoint) if resolved else
+                          self.artifacts.resolve(db, origin_checkpoint))
             if origin_run is not None and checkpoint["run_id"] != origin_run:
                 raise ExperimentError("invalid_request", "Checkpoint belongs to a different run",
                                       origin_run=origin_run, checkpoint_id=checkpoint["id"])
@@ -292,7 +301,8 @@ class Store:
             fields["resume_reason"] = "The trainer does not support resuming training"
         elif record["stages"].get("train") == "interrupted":
             try:
-                checkpoint = self.artifacts.resolve(db, run_id)
+                from .recovery import recovery_point
+                checkpoint = recovery_point(self, db, {**record, "status": status})
             except ExperimentError as exc:
                 fields["resume_reason"] = exc.message
             else:
@@ -305,10 +315,13 @@ class Store:
             return self.run(db, run_id)
 
     @staticmethod
-    def _events(db, run_id=None):
+    def _events(db, run_id=None, *, kinds=()):
         where = "" if run_id is None else " WHERE run_id=?"
-        rows = db.execute("SELECT * FROM events" + where + " ORDER BY id",
-                          () if run_id is None else (run_id,))
+        args = () if run_id is None else (run_id,)
+        if kinds:
+            where += (" AND " if where else " WHERE ") + "kind IN (" + ",".join("?" for _ in kinds) + ")"
+            args += tuple(kinds)
+        rows = db.execute("SELECT * FROM events" + where + " ORDER BY id", args)
         return [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
 
     def _history(self, db, run_id, summary):
@@ -344,6 +357,23 @@ class Store:
     def tracking_snapshot(self, run):
         with self.transaction() as db:
             history = self._history(db, run, False)
+            record = history["runs"][0]
+            if record.get("prediction_artifact"):
+                origin = self.artifacts.get(db, record["prediction_artifact"])
+                eid = origin["details"].get("evaluation_id")
+                events = self._events(db, origin["run_id"], kinds=("evaluation_started", "evaluation_log",
+                                                                   "dataset_opened", "dataset_split"))
+                history["prediction_origin"] = {
+                    "run_id": origin["run_id"], "artifact_id": origin["id"], "evaluation_id": eid,
+                    "revision": db.execute("SELECT revision FROM runs WHERE id=?", (origin["run_id"],)).fetchone()[0],
+                    "events": [e for e in events if e["kind"] in ("dataset_opened", "dataset_split") or
+                               (eid and e["payload"].get("evaluation_id") == eid and
+                                (e["kind"] == "evaluation_started" or e["kind"] == "evaluation_log" and
+                                 e["payload"].get("message") in ("dataset_opened", "dataset_split")))],
+                }
+            from .engine import _observed
+            observed = _observed(self, record)
+            history["state_confirmed"] = observed["state_confirmed"] and observed["status"] == record["status"]
             history["revision"] = db.execute("SELECT revision FROM runs WHERE id=?", (run,)).fetchone()[0]
             return history
 
@@ -379,12 +409,18 @@ class Store:
                 issue("Source run has no record", item=key, source_run=target)
         artifact_reference("origin_checkpoint", record.get("origin_checkpoint"), kind="checkpoint",
                            owner=record.get("origin_run"))
-        artifact_reference("initial_checkpoint", record.get("initial_checkpoint"), kind="checkpoint",
+        artifact_reference("initial_checkpoint", record.get("initial_checkpoint"),
+                           kind=record.get("initial_state_kind", "checkpoint"),
                            owner=record.get("resume_from"))
         artifact_reference("prediction_artifact", record.get("prediction_artifact"),
                            owner=record.get("prediction_run"))
-        for field in ("input_checkpoint_artifact", "input_predictions_artifact"):
-            artifact_reference(field, record.get(field), owner=run_id)
+        for field, kind, required in (
+            ("input_checkpoint_artifact", "input_checkpoint", record.get("initial_checkpoint")),
+            ("input_predictions_artifact", "input_predictions", record.get("prediction_artifact") or record.get("predictions")),
+        ):
+            if required and record.get("admission_version") == 2 and not record.get(field):
+                issue("Accepted run has no independent input copy", item=field)
+            artifact_reference(field, record.get(field), kind=kind, owner=run_id)
 
         # Source files may have been intentionally deleted. The independent
         # start state and the order of its publication are what this run needs.
@@ -416,6 +452,14 @@ class Store:
                                  or record.get("input_predictions_artifact"))
                 if requires_copy and stage not in saved:
                     issue("Stage started before publication of its start state", stage=stage)
+        for row in db.execute("SELECT payload FROM events WHERE run_id=? AND kind='training_succeeded'", (run_id,)):
+            result = json.loads(row[0])["result"]
+            try:
+                gaps = usage.missing(db, run_id, result.get("usage_range"), final=True)
+                if gaps:
+                    issue("Incomplete final training usage", missing=gaps)
+            except ExperimentError as exc:
+                issue(exc.message, **exc.details)
         if record.get("training_started") != ("train" in started):
             issue("Training start flag disagrees with history", item="training_started")
         if (record["status"] == "succeeded" and record["stages"].get("train") == "succeeded"
@@ -437,6 +481,8 @@ class Store:
                     for key in ("id", "branch", "sequence", "status"):
                         if record[key] != row[key]:
                             raise ValueError(f"{key} disagrees with the indexed run")
+                    if not isinstance(record["config"], dict):
+                        raise ValueError("Invalid run configuration")
                     if not isinstance(record["stages"], dict):
                         raise ValueError("Invalid stages")
                     self._verify_run(db, record, report)

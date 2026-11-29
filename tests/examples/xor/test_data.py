@@ -120,3 +120,27 @@ def test_generated_registration_retry_provenance_and_replay(tmp_path, monkeypatc
         db.execute("UPDATE versions SET splits=? WHERE id=?", (b"{}", version))
     with pytest.raises(ValueError, match="checksum"):
         InlineDataset.verify_version({}, tmp_path, version)
+
+
+def test_global_verification_audits_unused_catalogs_without_external_inputs(tmp_path, monkeypatch):
+    from automl.experiment import Experiment
+
+    root = tmp_path / "data/mock/store"
+    exp = Experiment(root, source=tmp_path)
+    monkeypatch.setenv("AUTOML_STORE", str(root))
+    csv = tmp_path / "xor.csv"
+    shutil.copyfile(FIXTURE, csv)
+    dataset = CsvDataset.build({"path": "xor.csv"}, root=tmp_path)
+    version = dataset.create_version("no-run")
+    csv.unlink()
+    inline = InlineDataset.build({"splits": {"train": [[1, 0, 1]]}}, root=tmp_path)
+    inline.register_generated("derived", recipe={"input": [inline.version, "train/0"]}, content=[1])
+    assert exp.verify()["issues"] == []
+    with sqlite3.connect(inline.catalog) as db:
+        db.execute("UPDATE generated SET recipe=?", (b'{"input":["missing","train/0"]}',))
+    (root / "inputs" / version).unlink()
+    issues = exp.verify()["issues"]
+    assert {i["path"] for i in issues} == {"datasets/xor/inline.sqlite3", "datasets/xor/csv.sqlite3"}
+    inline.catalog.unlink()
+    assert any(i["path"] == "datasets/xor/inline.sqlite3" for i in exp.verify()["issues"])
+    assert not inline.catalog.exists()

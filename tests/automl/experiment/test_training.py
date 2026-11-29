@@ -111,3 +111,26 @@ def test_new_usage_can_arrive_during_checkpoint_write(training, monkeypatch):
         checkpoint = save.result()
     with training.store.transaction() as db:
         assert training.store.artifacts.get(db, checkpoint)['details']['usage_range'] == 1
+
+def test_rank_omitted_from_final_report_fails_without_advancing_committed_usage(training):
+    from automl.experiment.worker import _train
+    from types import SimpleNamespace
+
+    training.add(position=1, process=0, batch_id=1, processes=[0], usage_id="first", sample_ids=["a"],
+                 dataset_version="v")
+    checkpoint = training.save_checkpoint(model_state={}, training_state={}, progress={"step": 1}, usage_range=1)
+    training.add(position=2, process=0, batch_id=2, processes=[0, 1], usage_id="tail", sample_ids=["b"],
+                 dataset_version="v")
+    incomplete = {"usage_range": {"0": 2}, "checkpoint": checkpoint}
+    with pytest.raises(ExperimentError) as rejected:
+        training.save_checkpoint(model_state={}, training_state={}, progress={"step": 2},
+                                 usage_range=incomplete["usage_range"])
+    assert rejected.value.details["missing"][0]["missing_processes"] == [1]
+    fake = SimpleNamespace(create=lambda *_: SimpleNamespace(train=lambda *a, **kw: incomplete))
+    assert _train(training, fake) is None
+    history = training.store.history(training.run_id)
+    assert history["runs"][0]["stages"]["train"] == "failed"
+    assert history["usage"]["committed_samples"] == 1
+    assert any(e["kind"] == "training_usage_incomplete" for e in history["events"])
+    with training.store.transaction() as db:
+        assert training.store.artifacts.resolve(db, training.run_id)["id"] == checkpoint

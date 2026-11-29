@@ -52,12 +52,16 @@ def _parser() -> argparse.ArgumentParser:
     inputs.add_argument("--evaluate", metavar="REF")
     inputs.add_argument("--predictions", metavar="PATH")
     inputs.add_argument("--prediction-artifact", metavar="ID")
-    start.add_argument("--retain", action="append", metavar="NAME", help="retain a named part of the model (repeatable)")
+    retention = start.add_mutually_exclusive_group()
+    retention.add_argument("--retain-none", dest="retain", action="store_const", const=[],
+                           help="initialize without retaining any model state")
+    retention.add_argument("--retain", action="append", metavar="NAME", help="retain a named part of the model (repeatable)")
     start.add_argument("--current-source", action="store_true")
     start.add_argument("--request-id")
 
     resume = command("resume", "Resume training on a branch.")
     resume.add_argument("branch", metavar="BRANCH")
+    resume.add_argument("--checkpoint", metavar="ID", help="resume from this checkpoint of the last training run")
     resume.add_argument("--request-id")
 
     command("stop", "Request a safe stop.").add_argument("run", metavar="RUN")

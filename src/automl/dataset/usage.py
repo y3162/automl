@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
+from itertools import groupby
 
 
 USAGE_SCHEMA = """
@@ -200,27 +201,81 @@ def _ranges(usage_range):
     return result
 
 
-def missing(db, run_id, usage_range):
-    """Return inclusive gaps per process without expanding them to individual IDs."""
+def missing(db, run_id, usage_range, *, final=False):
+    """Check actual positions and every participant of each batch in this cut."""
+    ranges = _ranges(usage_range)
     gaps = []
-    for process, end in sorted(_ranges(usage_range).items()):
-        record = db.execute(
-            "SELECT position FROM dataset_usage_prefixes WHERE run_id=? AND process=?", (run_id, process)
-        ).fetchone()
-        next_position = record[0] + 1 if record else 1
-        if next_position > end:
+    for process, end in sorted(ranges.items()):
+        counts = db.execute("SELECT COUNT(*) FROM dataset_usage WHERE run_id=? AND process=? AND position<=?",
+                            (run_id, process, end)).fetchone()[0]
+        if counts == end:
             continue
-        rows = db.execute(
-            """SELECT position FROM dataset_usage WHERE run_id=? AND process=?
-               AND position BETWEEN ? AND ? ORDER BY position""", (run_id, process, next_position, end)
-        )
-        for (position,) in rows:
+        next_position = 1
+        for (position,) in db.execute(
+            "SELECT position FROM dataset_usage WHERE run_id=? AND process=? AND position<=? ORDER BY position",
+            (run_id, process, end),
+        ):
             if position > next_position:
                 gaps.append(dict(process=process, start=next_position, end=position - 1))
             next_position = position + 1
         if next_position <= end:
             gaps.append(dict(process=process, start=next_position, end=end))
+    bounds = _json({str(p): end for p, end in ranges.items()})
+    invalid = db.execute("""
+        SELECT u.usage_id FROM dataset_usage u JOIN json_each(?) b
+          ON CAST(b.key AS INTEGER)=u.process AND u.position<=b.value
+        WHERE u.run_id=? AND (u.usage_id='' OR u.dataset_version='' OR u.split=''
+          OR CASE WHEN json_valid(u.sample_ids) THEN json_type(u.sample_ids)!='array'
+                   OR EXISTS (SELECT 1 FROM json_each(u.sample_ids) s WHERE s.type!='text' OR s.value='')
+                  ELSE 1 END
+          OR CASE WHEN json_valid(u.details) THEN json_type(u.details)!='object' ELSE 1 END)
+    """, (bounds, run_id))
+    gaps.extend({"usage_id": row[0], "reason": "invalid persisted usage record"} for row in invalid)
+    rows = db.execute("""
+        WITH bounds AS (SELECT CAST(key AS INTEGER) AS process,value AS last FROM json_each(?)),
+        included AS (SELECT u.batch_id,u.process FROM dataset_usage u JOIN bounds USING(process)
+                     WHERE u.run_id=? AND u.position<=bounds.last AND u.batch_id IS NOT NULL)
+        SELECT i.batch_id,b.processes,i.process FROM included i
+          LEFT JOIN dataset_usage_batches b ON b.run_id=? AND b.batch_id=i.batch_id
+         ORDER BY i.batch_id,i.process
+    """, (bounds, run_id, run_id))
+    for (key, declaration), participants in groupby(rows, key=lambda row: (row[0], row[1])):
+        if declaration is None:
+            _invalid("Missing distributed batch declaration", batch_id=json.loads(key))
+        received = {row[2] for row in participants}
+        declared = json.loads(declaration)
+        expected = set(_members(declared, min(received)))
+        if expected != received:
+            gaps.append(dict(batch_id=json.loads(key), missing_processes=sorted(expected - received),
+                             unexpected_processes=sorted(received - expected)))
+    if final:
+        for key, declared in db.execute(
+            "SELECT batch_id,processes FROM dataset_usage_batches b WHERE run_id=? AND NOT EXISTS "
+            "(SELECT 1 FROM dataset_usage u WHERE u.run_id=b.run_id AND u.batch_id=b.batch_id)", (run_id,)
+        ):
+            gaps.append(dict(batch_id=json.loads(key), missing_processes=json.loads(declared)))
+        for process, last in db.execute("SELECT process,MAX(position) FROM dataset_usage WHERE run_id=? "
+                                        "GROUP BY process", (run_id,)):
+            if last > ranges.get(process, 0):
+                gaps.append(dict(process=process, unreported_position=last))
     return gaps
+
+
+def validate_commit(db, run_id, checkpoint_id, details):
+    row = db.execute("SELECT run_id,usage_range FROM dataset_usage_commits WHERE checkpoint_id=?",
+                     (checkpoint_id,)).fetchone()
+    if row is None or row[0] != run_id:
+        _invalid("Missing matching usage commit", checkpoint_id=checkpoint_id)
+    try:
+        ranges = _ranges(json.loads(row[1]))
+    except (ValueError, TypeError) as exc:
+        _invalid(f"Unreadable usage commit: {exc}", checkpoint_id=checkpoint_id)
+    if "usage_range" not in details or _ranges(details["usage_range"]) != ranges:
+        _invalid("Committed usage range disagrees with the checkpoint", checkpoint_id=checkpoint_id)
+    gaps = missing(db, run_id, ranges)
+    if gaps:
+        _invalid("Missing use in committed range", checkpoint_id=checkpoint_id, missing=gaps)
+    return ranges
 
 
 def commit(db, run_id, checkpoint_id, usage_range):
@@ -245,7 +300,7 @@ def commit(db, run_id, checkpoint_id, usage_range):
     db.execute("INSERT INTO dataset_usage_commits VALUES (?,?,?)", (checkpoint_id, run_id, record))
 
 
-def read_usage(db, run_id, *, batch_id=None, process=None):
+def read_usage(db, run_id, *, batch_id=None, process=None, checkpoint=None):
     """Read received records and the confirmation status of each declared batch."""
     filters = ["run_id=?"]
     arguments = [run_id]
@@ -260,15 +315,33 @@ def read_usage(db, run_id, *, batch_id=None, process=None):
     ):
         batches[key] = {"batch_id": json.loads(key), "processes": json.loads(members), "received": set()}
 
+    commits = [
+        {"checkpoint_id": checkpoint, "usage_range": json.loads(usage_range)}
+        for checkpoint, usage_range in db.execute(
+            "SELECT checkpoint_id,usage_range FROM dataset_usage_commits WHERE run_id=? ORDER BY rowid",
+            (run_id,),
+        )
+    ]
+    if checkpoint is not None:
+        commits = [c for c in commits if c["checkpoint_id"] == checkpoint]
+        if not commits:
+            _invalid("No usage commit for this run and checkpoint", checkpoint_id=checkpoint)
+    ends = {}
+    for commit_record in commits:
+        for rank, end in _ranges(commit_record["usage_range"]).items():
+            ends[rank] = max(end, ends.get(rank, 0))
     if process is not None:
         _number(process, "process")
     # Batch completion always refers to all participants, including when the
     # caller requests only one process's inputs.
-    for key, rank in db.execute(
-        f"SELECT batch_id,process FROM dataset_usage WHERE {where_batch} AND batch_id IS NOT NULL",
+    for key, rank, position in db.execute(
+        f"SELECT batch_id,process,position FROM dataset_usage WHERE {where_batch} AND batch_id IS NOT NULL",
         arguments,
     ):
-        batches[key]["received"].add(rank)
+        if checkpoint is None or position <= ends.get(rank, 0):
+            batches[key]["received"].add(rank)
+    if checkpoint is not None:
+        batches = {key: batch for key, batch in batches.items() if batch["received"]}
     for batch in batches.values():
         absent = sorted(set(batch["processes"]) - batch.pop("received"))
         batch.update(missing_processes=absent, complete=not absent)
@@ -286,17 +359,15 @@ def read_usage(db, run_id, *, batch_id=None, process=None):
             if entry[name] is not None:
                 entry[name] = json.loads(entry[name])
         records.append(entry)
-    commits = [
-        {"checkpoint_id": checkpoint, "usage_range": json.loads(usage_range)}
-        for checkpoint, usage_range in db.execute(
-            "SELECT checkpoint_id,usage_range FROM dataset_usage_commits WHERE run_id=? ORDER BY rowid",
-            (run_id,),
-        )
-    ]
-    return {"records": records, "batches": list(batches.values()), "commits": commits}
+    for record in records:
+        record["committed"] = record["position"] <= ends.get(record["process"], 0)
+    if checkpoint is not None:
+        records = [r for r in records if r["committed"]]
+    return {"records": records, "batches": list(batches.values()), "commits": commits,
+            "committed_samples": sum(len(r["sample_ids"]) for r in records if r["committed"])}
 
 
-def search(db, run_id, *, condition, minimum=None, maximum=None):
+def search(db, run_id, *, condition, minimum=None, maximum=None, checkpoint=None, include_provisional=False):
     """Stream individual uses whose recorded transform condition is in range.
 
     Put numeric conditions in details["reproduction"] when recording use. A
@@ -306,6 +377,13 @@ def search(db, run_id, *, condition, minimum=None, maximum=None):
     _id(condition, "condition")
     predicates = ["u.run_id=?", "c.key=?", "c.type IN ('integer','real')"]
     params = [run_id, condition]
+    if checkpoint is not None or not include_provisional:
+        clause = " AND cmt.checkpoint_id=?" if checkpoint is not None else ""
+        predicates.append("EXISTS (SELECT 1 FROM dataset_usage_commits cmt, json_each(cmt.usage_range) b "
+                          "WHERE cmt.run_id=u.run_id AND CAST(b.key AS INTEGER)=u.process "
+                          "AND u.position<=b.value" + clause + ")")
+        if checkpoint is not None:
+            params.append(checkpoint)
     for comparison, bound in ((">=", minimum), ("<=", maximum)):
         if bound is not None:
             if type(bound) not in (float, int) or not math.isfinite(bound):
@@ -335,44 +413,18 @@ def search(db, run_id, *, condition, minimum=None, maximum=None):
 def verify_commits(db, run_id):
     """Check saved ranges against the actual ledger, including deleted checkpoints.
 
-    The incremental prefix index drives normal writes. Verify recomputes it from
-    the records so a missing use in a copied database is independently detected.
+    Recompute each claimed cut from persisted rows, including declared participants.
     An unfinished suffix with gaps is valid if no checkpoint claimed that suffix.
     """
-    prefixes = dict(db.execute(
-        """SELECT process,
-                  COALESCE(MIN(CASE WHEN position != expected THEN expected - 1 END),MAX(expected))
-             FROM (SELECT process,position,
-                          ROW_NUMBER() OVER (PARTITION BY process ORDER BY position) AS expected
-                     FROM dataset_usage WHERE run_id=?)
-            GROUP BY process""", (run_id,)
-    ))
-    rows = db.execute(
-        """SELECT a.id,a.details,c.run_id AS owner,c.usage_range
-             FROM artifacts a LEFT JOIN dataset_usage_commits c ON c.checkpoint_id=a.id
-            WHERE a.run_id=? AND a.kind='checkpoint'""", (run_id,)
-    )
     from automl.experiment.errors import ExperimentError
 
     issues = []
-    for row in rows:
+    for checkpoint, details in db.execute(
+        "SELECT id,details FROM artifacts WHERE run_id=? AND kind='checkpoint'", (run_id,)
+    ):
         try:
-            details = json.loads(row["details"])
-            if not isinstance(details, dict) or "usage_range" not in details:
-                # Older, opaque artifact records can predate the usage ledger.
-                if row["usage_range"] is None:
-                    continue
-                raise ValueError("Missing declared usage range")
-            declared = _ranges(details["usage_range"])
-            if row["owner"] != run_id or row["usage_range"] is None:
-                raise ValueError("Missing matching usage commit")
-            committed = _ranges(json.loads(row["usage_range"]))
-            if committed != declared:
-                raise ValueError("Committed usage range disagrees with the checkpoint")
-            for process, end in committed.items():
-                if prefixes.get(process, 0) < end:
-                    raise ValueError(f"Missing use in process {process} at or before position {end}")
+            validate_commit(db, run_id, checkpoint, json.loads(details))
         except (ValueError, TypeError, ExperimentError) as exc:
-            issues.append({"run_id": run_id, "artifact_id": row["id"], "item": "usage_range",
+            issues.append({"run_id": run_id, "artifact_id": checkpoint, "item": "usage_range",
                            "reason": str(exc)})
     return issues

@@ -55,3 +55,9 @@ ORDER BY official_subset;
 - `tools/` には、入力を指定して単独で使う道具を置く。たとえば、二つの公式分割表から追加・除外されたサンプルを調べる道具が該当する。
 
 両方のディレクトリのコードを Git で管理する。
+
+索引を更新する処理は、公開前にコーパス別の未完了印を永続化する。中断後は対象コーパスの新規利用が失敗する。`make setup-data CORPUS=<corpus_id>` で再構築し、索引とリンク先の照合が成功すると印を解除する。既に開いたDatasetは解決済みの実体パスを使う。従来の派生索引から新たにマニフェストを作る場合も一度再構築して参照先を登録する。
+
+CHiME-3 は `make setup-data CORPUS=chime_3` で既存の派生索引を更新できる。例えば `BGD_150203_010_CAF.CH1.wav` は背景雑音、環境 `caf`、マイク1で話者はNULLとなる。通常発話 `F01_051C0104_BUS` は話者 `F01` と環境 `bus` を記録する。[CHiME-3 の配布データ](https://www.chimechallenge.org/challenges/chime3/data)・[公式背景雑音ファイル一覧](https://huggingface.co/datasets/chimechallenge/chime3-background-noise/tree/main)
+
+MLflow同期は各実行の履歴を同一スナップショットから出力する。`automl/lineage.json` に固定・継承した版と評価ごとの実使用Dataset・分割を保存する。予測の生成元実行・評価と、再採点時に開いた正解データ版を追跡できる。`automl.export_version` または元履歴の版が変われば、旧形式で同期済みの同じ MLflow run も更新対象になる。必要なファイルと指標の反映後に同期成功を記録し、再送時の重複指標は既存の記録と突き合わせる。

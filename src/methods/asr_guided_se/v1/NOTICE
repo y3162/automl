@@ -8,5 +8,7 @@ This package is an independent reconstruction of the published configuration
 compression 0.3) and of the checkpoint's module names. The selective state-space
 step follows the Mamba recurrence (Apache-2.0, state-spaces/mamba), implemented
 in PyTorch. The optional fused backend calls that library's `mamba_inner_fn`
-and Triton RMSNorm on CUDA; the default does not require it. The independent
+and Triton RMSNorm on CUDA. Deterministic training invokes the native causal
+convolution and selective scan with per-channel groups to order their gradient
+reduction. The default CPU reference scan needs neither extension. The independent
 network is not copied from the official SEMamba++ implementation.

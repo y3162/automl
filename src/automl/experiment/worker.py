@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 import traceback
 from collections.abc import Mapping
 
@@ -11,20 +10,6 @@ from automl.trainer import Trainer
 from .config import Components, load_implementation
 from .errors import ExperimentError
 from .runtime import Interrupted, RunContext
-
-
-def _verify_usage(context, usage_range):
-    """Late usage reports may still arrive from a distributed training process."""
-    while True:
-        try:
-            context.verify_usage(usage_range)
-            return
-        except ExperimentError as exc:
-            if not exc.details.get("missing"):
-                raise
-        if context.stop_requested():
-            raise Interrupted("Stopped while waiting for training data usage")
-        time.sleep(0.1)
 
 
 def _train(context, components):
@@ -44,8 +29,8 @@ def _train(context, components):
             raise Interrupted(result.get("reason") or "Trainer reported a safe stop")
         if result.get("status") == "failed" or result.get("succeeded") is False:
             raise ValueError(result.get("reason") or "Trainer reported failure")
-        _verify_usage(context, result.get("usage_range"))
         with context.store.transaction(write=True) as db:
+            context.verify_usage(result.get("usage_range"), db=db)
             context.store.event(db, context.run_id, "training_succeeded", {"result": dict(result)})
             context.store.stage(db, context.run_id, "train", "succeeded", reason=result.get("reason"))
         return result
@@ -53,6 +38,8 @@ def _train(context, components):
         context.stage("train", "interrupted", str(exc) or "Trainer reached a safe stopping point")
     except Exception as exc:
         traceback.print_exc()
+        if isinstance(exc, ExperimentError) and "missing" in exc.details:
+            context.log("training_usage_incomplete", **exc.details)
         context.stage("train", "failed", str(exc) or type(exc).__name__)
     return None
 
@@ -87,6 +74,15 @@ def _evaluate_stage(context, components, train_result, parallel):
         spec = components.specs["evaluator"]
         evaluator = load_implementation(spec["implementation"])
         lineage = evaluator.evaluation_lineage(spec["settings"])
+        if checkpoint and record.get("mode") == "evaluate":
+            # Admission resolved any requested overrides against the producer.
+            with context.store.transaction() as db:
+                item = context.store.artifacts.get(db, checkpoint)
+                producer = context.store.run(db, item["run_id"])
+            names = item["details"].get("model_names", ["model"])
+            if (producer.get("source_id") != record.get("source_id") or
+                    any(producer["config"]["components"][k] != components.specs[k] for k in names)):
+                lineage = {**lineage, "model_components": {name: name for name in names}}
         result = context.evaluate(components, checkpoint=checkpoint, selection=selection, planned=True, **lineage)
         if result["complete"]:
             context.stage("evaluate", "succeeded")

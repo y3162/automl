@@ -11,7 +11,11 @@ from pathlib import Path
 from tempfile import mkdtemp
 from uuid import uuid4
 
+from automl.dataset.usage import validate_commit
+from automl.paths import sync_path
+
 from .errors import ExperimentError
+from .state import decode_states
 
 
 ARTIFACT_SCHEMA = """
@@ -139,6 +143,9 @@ class Artifacts:
                 entry = _copy_content(content, path)
                 entry["path"] = path.relative_to(self.root).as_posix()
                 index[name] = entry
+            sync_path(directory)
+            sync_path(base)
+            sync_path(base.parent)
             yield publish
         finally:
             if not published:
@@ -175,31 +182,51 @@ class Artifacts:
             raise ExperimentError("invalid_request", "Checkpoint is unavailable",
                                   checkpoint_id=item["id"], checkpoint_state=item["checkpoint_state"])
 
-    def resolve(self, db, ref):
+    def validate(self, db, item):
+        self._retained(item)
+        validate_commit(db, item["run_id"], item["id"], item["details"])
+        if "model_names" in item["details"] and "states" not in item["files"]:
+            raise ExperimentError("invalid_request", "Checkpoint has no state envelope", artifact_id=item["id"])
+        for name in item["files"]:
+            if name == "states":
+                self.check_envelope(item)
+            else:
+                self._checked_file(item, name)
+
+    def check_envelope(self, item):
+        try:
+            states = decode_states(self._checked_file(item, "states", load=True))
+            details = item["details"]
+            if states["progress"] != details.get("progress") or sorted(states["models"]) != details.get("model_names"):
+                raise ValueError("Checkpoint envelope disagrees with recorded progress or model names")
+        except ValueError as exc:
+            raise ExperimentError("invalid_request", str(exc), artifact_id=item["id"]) from exc
+
+    def resolve(self, db, ref, *, excluded=None):
         """Resolve a checkpoint ID, run ID, or RUN:latest to a usable checkpoint."""
         if not isinstance(ref, str) or not ref:
             raise ExperimentError("invalid_request", "Expected a checkpoint reference", ref=ref)
         row = db.execute("SELECT * FROM artifacts WHERE id = ?", (ref,)).fetchone()
         if row is not None:
             item = _record(row)
-            self._retained(item)
-            for name in item["files"]:
-                self._checked_file(item, name)
+            self.validate(db, item)
             return item
         run = ref.removesuffix(":latest")
         if db.execute("SELECT 1 FROM runs WHERE id = ?", (run,)).fetchone() is None:
             raise ExperimentError("not_found", "Checkpoint reference not found", ref=ref)
         candidates = db.execute(
             "SELECT * FROM artifacts WHERE run_id = ? AND kind = 'checkpoint'"
-            " AND checkpoint_state = 'retained' ORDER BY training_order DESC, rowid DESC", (run,),
+            " ORDER BY training_order DESC, rowid DESC", (run,),
         )
-        issues = []
+        issues = [] if excluded is None else excluded
+        skipped = {entry["checkpoint_id"] for entry in issues}
         for row in candidates:
+            if row["id"] in skipped:
+                continue
             try:
                 item = _record(row)
-                for name in item["files"]:
-                    self._checked_file(item, name)
-            except ExperimentError as exc:
+                self.validate(db, item)
+            except (ExperimentError, ValueError, TypeError) as exc:
                 issues.append({"checkpoint_id": row["id"], "reason": str(exc)})
             else:
                 return item
@@ -325,6 +352,10 @@ class Artifacts:
                 continue
             if item["checkpoint_state"] == "deleting":
                 continue
+            if (item["kind"] == "checkpoint" and "model_names" in item["details"]
+                    and "states" not in item["files"]):
+                report["issues"].append({"run_id": item["run_id"], "artifact_id": item["id"],
+                                         "reason": "Checkpoint has no state envelope"})
             for name in item["files"]:
                 report["checked"] += 1
                 try:
@@ -332,6 +363,8 @@ class Artifacts:
                         path = self._location(item, name)
                         if path.exists():
                             raise ValueError("Deleted checkpoint file still exists")
+                    elif name == "states" and item["kind"] == "checkpoint":
+                        self.check_envelope(item)
                     else:
                         self._checked_file(item, name)
                 except (ExperimentError, OSError, ValueError, KeyError) as exc:
