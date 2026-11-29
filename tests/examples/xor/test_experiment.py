@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import json
 import os
@@ -18,33 +17,18 @@ from automl.experiment import Experiment, ExperimentError, engine
 
 
 PROJECT = Path(__file__).resolve().parents[3]
-MOCK = PROJECT / "data" / "mock"
 INLINE = "configs/examples/xor/inline.yaml"
 TERMINAL = {"succeeded", "failed", "interrupted"}
-
-
-@pytest.fixture
-def workspace():
-    store_parent = MOCK / "store"
-    store_parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="xor-api-", dir=store_parent) as scratch:
-        work = MOCK / "work" / Path(scratch).name
-        source = work / "project"
-        shutil.copytree(PROJECT / "configs" / "examples" / "xor", source / "configs" / "examples" / "xor")
-        fast = {"extends": INLINE, "components": {"trainer": {"settings": {"rounds": 2, "save_every": 1}}}}
-        (source / "fast.yaml").write_text(yaml.safe_dump(fast))
-        try:
-            yield Path(scratch) / "original", source
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
 
 
 def wait(experiment, run, *, until=None, timeout=60):
     deadline = time.monotonic() + timeout
     while True:
         state = experiment.status(run, reconcile=True)
-        if state["status"] in TERMINAL or (until and until()):
+        if state["status"] in TERMINAL:
             return state
+        if until and until():
+            return experiment.status(run, reconcile=True)
         assert time.monotonic() < deadline, f"Run {run} did not reach the expected state: {state}"
         time.sleep(0.05)
 
@@ -111,7 +95,8 @@ def test_fork_with_empty_retain_trains_the_csv_product_model_from_scratch(worksp
     assert exp.verify(child)["ready"]
 
 
-def test_stop_then_resume_from_the_saved_training_state(workspace):
+@pytest.fixture
+def paused_xor_training(workspace):
     root, source = workspace
     # Gate only the first training process after a durable checkpoint. This
     # exercises the real stop request without racing a short XOR experiment.
@@ -128,6 +113,8 @@ class PauseAfterSave:
 
     def save_checkpoint(self, **kwargs):
         saved = self.context.save_checkpoint(**kwargs)
+        if kwargs["order"] < 2:
+            return saved
         deadline = time.monotonic() + 60
         while not self.context.stop_requested():
             if time.monotonic() > deadline:
@@ -153,29 +140,68 @@ class GatedTrainer(MiniBatch):
     def checkpoints():
         return [a for a in exp.history(run)["artifacts"] if a["kind"] == "checkpoint"]
 
-    state = wait(exp, run, until=checkpoints)
-    assert state["status"] == "running", state
     try:
-        with pytest.raises(ExperimentError) as busy:
-            exp.resume(branch)
-        assert busy.value.code == "branch_busy"
-        assert busy.value.details["active_run_id"] == run
+        state = wait(exp, run, until=lambda: len(checkpoints()) == 2)
+        assert state["status"] == "running", state
+        earlier, latest = sorted(checkpoints(), key=lambda a: a["order"])
+        yield exp, branch, run, earlier, latest
     finally:
-        exp.stop(run)
+        if exp.status(run, reconcile=True)["status"] not in TERMINAL:
+            exp.stop(run)
+            wait(exp, run)
+
+
+def test_stop_then_resume_from_the_saved_training_state(paused_xor_training):
+    exp, branch, run, earlier, latest = paused_xor_training
+    with pytest.raises(ExperimentError) as busy:
+        exp.resume(branch)
+    assert busy.value.code == "branch_busy"
+    assert busy.value.details["active_run_id"] == run
+    exp.stop(run)
     stopped = wait(exp, run)
     assert stopped["status"] == "interrupted", stopped
     assert stopped["stages"] == {"train": "interrupted", "evaluate": "skipped"}
-    checkpoint = max(checkpoints(), key=lambda a: a["order"])["id"]
+    checkpoints = {a["id"] for a in exp.history(run)["artifacts"] if a["kind"] == "checkpoint"}
+    assert checkpoints == {earlier["id"], latest["id"]}
+    assert stopped["resume_checkpoint_available"] == latest["id"]
+    for _ in range(2):
+        evaluation_run = exp.start(branch, evaluate=earlier["id"])
+        evaluated = wait(exp, evaluation_run)
+        assert evaluated["stages"] == {"evaluate": "succeeded"}, evaluated
+        assert evaluated["initial_checkpoint"] == earlier["id"]
 
     # The worker and preflight for resume must use the saved project code.
-    (source / "gated.py").write_text("raise RuntimeError('live file must not be imported on resume')")
+    (exp.source / "gated.py").write_text("raise RuntimeError('live file must not be imported on resume')")
     resumed = exp.resume(branch, request_id="resume-request")
     final = wait(exp, resumed)
     assert final["status"] == "succeeded", final.get("worker_error") or final.get("error")
     assert final["resume_from"] == run
-    assert final["resume_checkpoint"] == checkpoint
+    assert final["resume_checkpoint"] == latest["id"]
     assert exp.resume(branch, request_id="resume-request") == resumed
     assert exp.verify(resumed)["ready"]
+
+
+@pytest.mark.parametrize("damage", ["missing", "same-size-corruption"])
+def test_stop_replaces_an_unusable_xor_checkpoint_at_the_same_round(paused_xor_training, damage):
+    exp, branch, run, _, saved = paused_xor_training
+    path = exp.root / saved["files"]["states"]["path"]
+    original = path.read_bytes()
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+
+    exp.stop(run)
+    stopped = wait(exp, run)
+    assert stopped["stages"] == {"train": "interrupted", "evaluate": "skipped"}, stopped
+    replacement_id = stopped["resume_checkpoint_available"]
+    assert replacement_id != saved["id"]
+    replacement, = (a for a in exp.history(run)["artifacts"] if a["id"] == replacement_id)
+    assert replacement["kind"] == "checkpoint" and replacement["details"] == saved["details"]
+    assert (exp.root / replacement["files"]["states"]["path"]).read_bytes() == original
+    resumed = exp.resume(branch)
+    outcome = wait(exp, resumed)
+    assert outcome["status"] == "succeeded" and outcome["resume_checkpoint"] == replacement_id, outcome
 
 
 def test_cli_fork_backup_cursor_and_checkpoint_deletion(workspace):
@@ -267,39 +293,99 @@ def test_replayed_prediction_request_uses_accepted_file_contents(workspace):
     assert len(exp.history(summary=True)["runs"]) == 1
 
 
-def test_stop_during_final_evaluation_keeps_successful_training(workspace):
-    root, source = workspace
-    (source / "slow_eval.py").write_text("""
-import time
-from examples.xor.components.scoring import ErrorRate
-
-class WaitForStop(ErrorRate):
-    def evaluate(self, components, context, model, *, predictions=None):
-        deadline = time.monotonic() + 60
-        while not context.stop_requested():
-            if time.monotonic() > deadline:
-                raise TimeoutError("test did not request stop")
-            time.sleep(0.03)
-        return super().evaluate(components, context, model, predictions=predictions)
-""")
+def test_stop_during_final_evaluation_keeps_successful_training(worker_workspace):
+    root, source = worker_workspace
     (source / "training.yaml").write_text(yaml.safe_dump({
         "extends": "fast.yaml",
-        "components": {"evaluator": {"implementation": "slow_eval.WaitForStop"}},
+        "components": {"evaluator": {"implementation": "worker_cases.StopAfterTwoResults"}},
     }))
     exp = Experiment(root, source=source)
     run = exp.start(exp.branch(), "training.yaml")
 
-    def evaluating():
-        return exp.status(run)["stages"] == {"train": "succeeded", "evaluate": "running"}
+    def two_test_results():
+        for evaluation in exp.list_evaluations(run, limit=3)["evaluations"]:
+            if evaluation["conditions"]["split"] == "test":
+                return exp.get_evaluation(run, evaluation["evaluation_id"])["result_count"] == 2
+        return False
 
-    state = wait(exp, run, until=evaluating)
+    state = wait(exp, run, until=two_test_results)
     assert state["status"] == "running", state.get("error")
+    assert state["stages"] == {"train": "succeeded", "evaluate": "running"}
+    last = exp.list_evaluations(run, limit=3)["evaluations"][-1]["evaluation_id"]
+    first = exp.read_results(run, last, limit=1)
+    assert [r["result_id"] for r in first["results"]] == ["test/0"]
+    assert first["evaluation_state"] == "running" and first["next_cursor"]
+    assert exp.read_results(run, last, limit=1, after="test/1") == {
+        "results": [], "next_cursor": None, "evaluation_state": "running",
+    }
     assert cli(root, source, "stop", run) == {"run_id": run, "stop_requested": True}
     outcome = cli(root, source, "wait", run, "--timeout", "60")
     assert outcome["status"] == "interrupted"
     assert outcome["stages"] == {"train": "succeeded", "evaluate": "interrupted"}
     assert any(a["kind"] == "checkpoint" and a["checkpoint_state"] == "retained"
                for a in exp.history(run)["artifacts"])
+    stopped = exp.get_evaluation(run, last)
+    assert (stopped["state"], stopped["complete"], stopped["result_count"]) == ("interrupted", None, 2)
+    continuation = exp.read_results(run, last, limit=3, cursor=first["next_cursor"])
+    assert continuation["evaluation_state"] == "running" and continuation["next_cursor"] is None
+    assert [r["result_id"] for r in continuation["results"]] == ["test/1"]
+    assert exp.read_results(run, last, limit=1, after="test/1") == {
+        "results": [], "next_cursor": None, "evaluation_state": "interrupted",
+    }
+
+
+@pytest.mark.parametrize("failed_stage", ["train", "evaluate"])
+def test_stop_after_a_parallel_stage_failure_keeps_both_outcomes(worker_workspace, failed_stage):
+    root, source = worker_workspace
+    if failed_stage == "train":
+        trainer = "worker_cases.FailingParallelMiniBatch"
+        evaluator = {"implementation": "worker_cases.StopAfterTwoResults"}
+        reason = "trainer failed after saving its XOR checkpoint"
+        stopped_reason = "XOR evaluation interrupted"
+        other = "evaluate"
+    else:
+        trainer = "worker_cases.ParallelMiniBatch"
+        evaluator = {"settings": {"min_count": 5}}
+        reason = "test: required 5 evaluated samples, got 4"
+        stopped_reason = "trainer stopped after its last round"
+        other = "train"
+    (source / "parallel.yaml").write_text(yaml.safe_dump({
+        "extends": "fast.yaml", "components": {
+            "trainer": {"implementation": trainer, "settings": {
+                "rounds": 1, "save_every": 1, "selection_metric": "error_rate"}},
+            "evaluator": evaluator,
+        },
+    }))
+    exp = Experiment(root, source=source)
+    run = exp.start(exp.branch(), "parallel.yaml")
+    ongoing = {failed_stage: "failed", other: "running"}
+
+    def ready_to_stop():
+        if exp.status(run)["stages"] != ongoing:
+            return False
+        evaluation = exp.list_evaluations(run, limit=2)["evaluations"][-1]
+        return exp.get_evaluation(run, evaluation["evaluation_id"])["result_count"] >= 2
+
+    try:
+        state = wait(exp, run, until=ready_to_stop)
+        assert state["status"] == "running" and state["stages"] == ongoing, state
+        assert state["stage_reasons"][failed_stage] == reason
+    finally:
+        if exp.status(run)["status"] not in TERMINAL:
+            exp.stop(run)
+    final = wait(exp, run)
+    assert final["status"] == "failed" and final["error"]["code"] == "execution_failed", final
+    assert final["stages"] == {failed_stage: "failed", other: "interrupted"}
+    assert final["stage_reasons"][failed_stage] == state["stage_reasons"][failed_stage]
+    assert final["stage_reasons"][other] == stopped_reason
+    history = exp.history(run)
+    endings = {e["payload"]["stage"]: e["payload"]["reason"] for e in history["events"]
+               if e["kind"] == "stage_changed" and e["payload"]["status"] in {"failed", "interrupted"}}
+    assert endings == final["stage_reasons"]
+    checkpoint, = (a for a in history["artifacts"] if a["kind"] == "checkpoint")
+    evaluation = exp.list_evaluations(run, limit=2)["evaluations"][-1]
+    assert evaluation["target"]["checkpoint_id"] == checkpoint["id"]
+    assert evaluation["state"] == final["stages"]["evaluate"]
 
 
 def test_sequential_updates_restore_both_named_xor_models(workspace):
@@ -476,31 +562,75 @@ class ExportPredictions(Accuracy):
     assert exp.verify(scored)["ready"]
 
 
-@pytest.mark.parametrize("minimum", [4, 5])
-def test_best_checkpoint_only_uses_complete_validation(workspace, minimum):
-    root, source = workspace
+@pytest.mark.parametrize(("minimum", "required", "outcome"), [
+    (4, False, "succeeded"), (5, False, "skipped"), (5, True, "failed"),
+])
+def test_best_checkpoint_only_uses_complete_validation(worker_workspace, minimum, required, outcome):
+    root, source = worker_workspace
+    trainer = {"settings": {"final_checkpoint": "best"}}
+    if required:
+        trainer = {"implementation": "worker_cases.RequireBest", "settings": {
+            "rounds": 2, "save_every": 1, "final_checkpoint": "best", "selection_metric": "error_rate",
+        }}
     (source / "best.yaml").write_text(yaml.safe_dump({
         "extends": "fast.yaml",
         "components": {
-            "trainer": {"settings": {"final_checkpoint": "best"}},
+            "trainer": trainer,
             "validation": {"settings": {"min_count": minimum}},
         },
     }))
     exp = Experiment(root, source=source)
     run = exp.start(exp.branch(), "best.yaml")
     state = wait(exp, run)
-    assert state["status"] == "succeeded" and state["stages"]["train"] == "succeeded"
+    assert state["status"] == ("failed" if required else "succeeded"), state
+    assert state["stages"] == {"train": "succeeded", "evaluate": outcome}
     evaluations = exp.list_evaluations(run, limit=20)["evaluations"]
     if minimum == 4:
         checkpoints = [a for a in exp.history(run)["artifacts"] if a["kind"] == "checkpoint"]
         # Validation error is tied at zero: pick the first trained checkpoint.
         assert [e["result"]["error_rate"] for e in evaluations] == [0, 0, 0]
         assert evaluations[-1]["target"]["checkpoint_id"] == checkpoints[0]["id"]
-        assert state["stages"]["evaluate"] == "succeeded"
     else:
         assert len(evaluations) == 2 and all(e["result"]["provisional"] for e in evaluations)
-        assert state["stages"]["evaluate"] == "skipped"
-        assert "no complete validation" in state["stage_reasons"]["evaluate"]
+        reason = "XOR test needs a validated checkpoint" if required else "no complete validation result"
+        assert state["stage_reasons"]["evaluate"] == reason
+        changes = [e["payload"] for e in exp.history(run)["events"] if e["kind"] == "stage_changed"]
+        assert {"stage": "evaluate", "status": outcome, "reason": reason} in changes
+
+
+@pytest.mark.parametrize("partial_round", [1, 2], ids=["provisional-first", "provisional-last"])
+@pytest.mark.parametrize(("metric", "minimize", "provisional", "eligible"), [
+    ("accuracy", False, 1.0, 0.75), ("error_rate", True, 0.0, 0.25),
+], ids=["maximize-accuracy", "minimize-error"])
+def test_best_checkpoint_excludes_a_better_provisional_score(
+        worker_workspace, metric, minimize, partial_round, provisional, eligible):
+    root, source = worker_workspace
+    (source / "mixed.yaml").write_text(yaml.safe_dump({
+        "extends": "fast.yaml", "components": {
+            "trainer": {"settings": {"final_checkpoint": "best", "selection_metric": metric, "minimize": minimize}},
+            "validation": {"implementation": "worker_cases.MixedValidation",
+                           "settings": {"metric": metric, "partial_round": partial_round}},
+        },
+    }))
+    experiment = Experiment(root, source=source)
+    run = experiment.start(experiment.branch(), "mixed.yaml")
+    status = wait(experiment, run)
+    assert status["stages"] == {"train": "succeeded", "evaluate": "succeeded"}, status
+    first, second, final = experiment.list_evaluations(run, limit=3)["evaluations"]
+    points = {a["order"]: a for a in experiment.history(run)["artifacts"] if a["kind"] == "checkpoint"}
+    for round_number, validation in enumerate((first, second), 1):
+        complete = round_number != partial_round
+        expected = eligible if complete else provisional
+        result = validation["result"]
+        assert (result["complete"], result[metric], result["count"]) == (complete, expected, 4 if complete else 3)
+        aggregate = experiment.get_aggregate(run, validation["evaluation_id"], metric)
+        assert (aggregate["value"], aggregate["provisional"]) == (expected, not complete)
+        if complete:
+            assert points[round_number]["details"]["score"] == expected
+            assert final["target"]["checkpoint_id"] == points[round_number]["id"]
+            assert final["target"]["metric"]["evaluation_id"] == validation["evaluation_id"]
+        else:
+            assert points[round_number]["details"]["score"] is None
 
 
 def test_delete_during_evaluation_input_copy(workspace, monkeypatch):

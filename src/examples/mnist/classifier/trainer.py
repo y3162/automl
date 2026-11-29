@@ -52,7 +52,7 @@ class MiniBatchSGD(Trainer):
             raise ValueError("MNIST classification training requires a model with update()")
 
     def validate_resume(self, training_state, progress):
-        epoch = progress.get("epoch")
+        epoch = progress.get("epoch") if isinstance(progress, dict) else None
         if (type(epoch) is not int or not 0 <= epoch <= self.epochs
                 or type(training_state) is not dict or type(training_state.get("pending_validation")) is not bool
                 or (epoch == 0 and training_state["pending_validation"])):
@@ -119,7 +119,10 @@ class MiniBatchSGD(Trainer):
                 })
         except Interrupted:
             if pending or latest is None:
-                checkpoint()
+                try:
+                    checkpoint()
+                except Exception as exc:
+                    context.log("interruption_checkpoint_failed", epoch=epoch, reason=str(exc))
             raise
 
         best, score = context.best_checkpoint(direction="max")

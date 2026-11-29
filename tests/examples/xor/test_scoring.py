@@ -1,10 +1,14 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from automl.dataset import Sample
+from automl.evaluator import evaluate
+from automl.experiment.runtime import Interrupted
+from examples.xor.components.model import ProductLogistic
 from examples.xor.components.scoring import Accuracy, ErrorRate
 
 
@@ -45,27 +49,57 @@ def sample(i):
     return Sample(str(i), [1, -1], {"label": i % 2})
 
 
-@pytest.mark.parametrize("minimum,complete", [(None, False), (95, True)])
-def test_missing_prediction_uses_actual_denominator_and_attempts(minimum, complete):
+@pytest.mark.parametrize(("model", "predictions", "reason"), [
+    (ProductLogistic(), b'{"1": 1}', "together"),
+    (None, None, "requires a model or saved predictions"),
+])
+def test_xor_requires_one_target_before_scoring(model, predictions, reason):
+    scorer = Accuracy()
+    scorer.evaluate = Mock(wraps=scorer.evaluate)
+    with pytest.raises(ValueError, match=reason):
+        evaluate(scorer, {}, Context([sample(1)]), model, predictions=predictions)
+    scorer.evaluate.assert_not_called()
+
+
+@pytest.mark.parametrize("report", [{}, {"complete": 0}])
+def test_xor_evaluation_requires_an_explicit_boolean_completion(report):
+    scorer = Accuracy()
+    scorer.evaluate = Mock(return_value=report)
+    with pytest.raises(ValueError, match="complete"):
+        evaluate(scorer, {}, Context([sample(1)]), predictions=b'{"1": 1}')
+
+
+@pytest.mark.parametrize(("missing", "minimum", "complete"), [
+    ("104", None, False), ("104", 95, True), ("105", 95, True), (None, None, True),
+], ids=["incomplete", "95-without-104", "95-without-105", "corrected"])
+def test_xor_prediction_coverage_uses_the_measured_ids_and_required_count(missing, minimum, complete):
     samples = [sample(i) for i in range(100, 196)]
     context = Context(samples)
     predictions = {s.sample_id: s.metadata["label"] for s in samples}
-    del predictions["104"]
+    if missing is not None:
+        del predictions[missing]
     predictions["other"] = 0
-    result = Accuracy(on_error="retry", max_retries=7, min_count=minimum).evaluate(
-        {}, context, None, predictions=json.dumps(predictions).encode()
+    result = evaluate(
+        Accuracy(on_error="retry", max_retries=7, min_count=minimum), {}, context,
+        predictions=json.dumps(predictions).encode(),
     )
+    expected_ids = [s.sample_id for s in samples if s.sample_id != missing]
     assert result["planned_count"] == 96
-    assert result["correct"] == result["count"] == 95
-    assert result["failed_count"] == result["extra_prediction_count"] == 1
+    assert result["correct"] == result["count"] == len(expected_ids)
+    assert result["accuracy"] == 1.0 and result["provisional"] is (not complete)
+    assert result["extra_prediction_count"] == 1
     assert result["excluded_count"] == 0
-    assert result["failed"][0]["sample_id"] == "104"
-    assert result["failed"][0]["reason"]
-    assert result["failed"][0]["attempts"] == 1
+    if missing is None:
+        assert result["failed"] == [] and result["failed_count"] == 0
+    else:
+        assert result["failed_count"] == 1
+        failure, = result["failed"]
+        assert (failure["sample_id"], failure["attempts"]) == (missing, 1)
+        assert missing in failure["reason"]
     assert result["complete"] is complete
     assert result["min_count"] == (96 if minimum is None else 95)
-    assert context.aggregates["accuracy"] == (1.0, not complete, result["sample_ids"])
-    assert set(result["sample_ids"]) == set(predictions) - {"other"}
+    assert result["sample_ids"] == list(context.results) == expected_ids
+    assert context.aggregates["accuracy"] == (1.0, not complete, expected_ids)
 
 
 @pytest.mark.parametrize("content", [b"invalid", b'{"1": 0,"1": 1}', b"[]", b'{"extra":NaN}'])
@@ -88,7 +122,7 @@ def test_retry_model_but_propagate_result_storage_failure():
 
     context = Context([sample(0), sample(1)])
     model = Model()
-    result = ErrorRate(on_error="retry", max_retries=2).evaluate({}, context, model)
+    result = evaluate(ErrorRate(on_error="retry", max_retries=2), {}, context, model)
     assert model.calls == 3
     assert result["complete"] and result["error_rate"] == 0.5
     assert context.results["0"][1]["attempts"] == 2
@@ -104,7 +138,47 @@ def test_retry_model_but_propagate_result_storage_failure():
     assert model.calls == 4
 
 
-def test_abort_and_empty_split_retain_their_completion_state():
+def test_stop_after_a_prediction_error_prevents_retry_and_preserves_the_first_result():
+    context = Context([sample(0), sample(1)])
+    model = Mock()
+    model.predict.side_effect = [np.array([0]), RuntimeError("transient read failure")]
+    context.stop_requested = lambda: model.predict.call_count == 2
+    with pytest.raises(Interrupted, match="XOR evaluation interrupted"):
+        evaluate(Accuracy(on_error="retry", max_retries=2), {}, context, model)
+    assert model.predict.call_count == 2
+    assert list(context.results) == ["0"] and context.results["0"][1]["correct"]
+    assert context.aggregates == {}
+
+
+@pytest.mark.parametrize(("policy", "attempts", "included", "excluded"), [
+    ("abort", 1, ["a"], ["c"]),
+    ("continue", 1, ["a", "c"], []),
+    ("retry", 3, ["a", "c"], []),
+])
+def test_scoring_policy_for_a_persistent_prediction_failure(policy, attempts, included, excluded):
+    samples = [Sample("a", [1, 1], {"label": 0}), Sample("b", [1, -1], {"label": 1}),
+               Sample("c", [-1, 1], {"label": 1})]
+    context = Context(samples)
+    calls = []
+
+    class FailsOnSecondPoint(ProductLogistic):
+        def predict(self, features):
+            point = tuple(features[0])
+            calls.append(point)
+            if point == (1, -1):
+                raise ValueError("unreadable XOR point")
+            return super().predict(features)
+
+    scorer = Accuracy(on_error=policy, max_retries=2)
+    result = evaluate(scorer, {}, context, FailsOnSecondPoint(weight=-1))
+    assert calls == [(1, 1)] + [(1, -1)] * attempts + ([] if excluded else [(-1, 1)])
+    assert result["failed"] == [{"sample_id": "b", "reason": "unreadable XOR point", "attempts": attempts}]
+    assert [row["sample_id"] for row in result["excluded"]] == excluded
+    assert result["sample_ids"] == list(context.results) == included
+    assert result["complete"] is False and context.aggregates["accuracy"] == (1.0, True, included)
+
+
+def test_abort_excludes_unattempted_samples_from_the_score():
     context = Context([sample(0), sample(1), sample(2)])
     result = Accuracy(on_error="abort").evaluate({}, context, None, predictions=b'{"0":1,"2":0}')
     assert result["sample_ids"] == ["0"]
@@ -113,7 +187,15 @@ def test_abort_and_empty_split_retain_their_completion_state():
     assert result["excluded"][0]["sample_id"] == "2"
     assert result["extra_prediction_count"] == 0
 
-    empty = Context([])
-    result = ErrorRate().evaluate({}, empty, None, predictions=b"{}")
-    assert result["error_rate"] is None and result["complete"] is False
-    assert empty.aggregates["error_rate"] == (None, True, [])
+
+@pytest.mark.parametrize("scorer_type", [Accuracy, ErrorRate])
+@pytest.mark.parametrize("size", [0, 2], ids=["empty-split", "all-predictions-missing"])
+def test_no_measured_xor_samples_produce_a_null_provisional_metric(scorer_type, size):
+    context = Context([sample(i) for i in range(size)])
+    scorer = scorer_type(on_error="continue")
+    result = evaluate(scorer, {}, context, predictions=b"{}")
+    assert result["planned_count"] == result["failed_count"] == size
+    assert result["count"] == result["correct"] == 0
+    assert result["sample_ids"] == [] and context.results == {}
+    assert (result[scorer.metric], result["complete"], result["provisional"]) == (None, False, True)
+    assert context.aggregates[scorer.metric] == (None, True, [])

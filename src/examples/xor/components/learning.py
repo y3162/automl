@@ -163,6 +163,8 @@ class FullBatch(Trainer):
             if "validation" in components and validation_status != "reached":
                 # A scheduled score can select the best checkpoint even without an early-stop target.
                 validation_status = "pending"
+            if context.stop_requested():
+                raise Interrupted("XOR training stopped at a round boundary")
             score, metric = self._validate(components, context, model, completed)
             if validation_status == "pending":
                 reached = self.target_score is not None and score is not None and (

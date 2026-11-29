@@ -54,7 +54,8 @@ class AdversarialTrainer(Trainer):
         if not isinstance(training_state, dict) or not isinstance(progress, dict):
             raise ValueError("GAN requires a training state and progress mapping")
         step = training_state.get("step")
-        if type(step) is not int or not 0 <= step <= self.steps or progress != {"step": step}:
+        if (type(step) is not int or not 0 <= step <= self.steps
+                or type(progress.get("step")) is not int or progress != {"step": step}):
             raise ValueError("invalid step in GAN checkpoint")
         try:
             np.random.default_rng(self.seed).bit_generator.state = training_state["rng"]
@@ -81,13 +82,18 @@ class AdversarialTrainer(Trainer):
             return dict(model_states={"generator": generator.state_dict(), "discriminator": discriminator.state_dict()},
                         training_state={"step": step, "rng": rng.bit_generator.state}, progress={"step": step})
 
+        def stop_if_requested():
+            if context.stop_requested():
+                try:
+                    context.save_checkpoint(**states(), usage_range=position, reuse_identical=True)
+                except Exception as exc:
+                    context.log("interruption_checkpoint_failed", step=step, reason=str(exc))
+                raise Interrupted("GAN stopped between updates")
+
         context.start_training(**states())
         context.log("dataset_split", component="dataset", version=version, split="train")
-        checkpoint = None
         while step < self.steps:
-            if context.stop_requested():
-                context.save_checkpoint(**states(), usage_range=position, reuse_identical=True)
-                raise Interrupted("GAN stopped between updates")
+            stop_if_requested()
             indices = rng.integers(len(samples), size=self.batch_size)
             noise_seed = int(rng.integers(2**63, dtype=np.uint64))
             noise = np.random.default_rng(noise_seed).standard_normal((self.batch_size, generator.latent_dim),
@@ -103,10 +109,11 @@ class AdversarialTrainer(Trainer):
                         split="train", details={"noise_seed": noise_seed})
             context.log("training_progress", step=step, discriminator_loss=discriminator_loss,
                         generator_loss=generator_loss)
-            if step % self.save_every == 0 or step == self.steps:
-                checkpoint = context.save_checkpoint(**states(), usage_range=position)
-        if checkpoint is None:  # Resumed from the last update.
-            checkpoint = context.save_checkpoint(**states(), usage_range=position)
+            if step < self.steps and step % self.save_every == 0:
+                stop_if_requested()
+                context.save_checkpoint(**states(), usage_range=position)
+        stop_if_requested()
+        checkpoint = context.save_checkpoint(**states(), usage_range=position)
         if "validation" in components:
             report = context.evaluate(components, checkpoint=checkpoint, component="validation")
             if not report["complete"]:

@@ -4,7 +4,54 @@ import pytest
 from automl.experiment.runtime import Interrupted
 from examples.xor.components.data import InlineVersion
 from examples.xor.components.learning import FullBatch, MiniBatch
-from examples.xor.components.model import TinyMLP
+from examples.xor.components.model import ProductLogistic, TinyMLP
+
+
+class CenteredProduct(ProductLogistic):
+    """XOR model with a feature statistic that is updated independently of the weights."""
+
+    def __init__(self, weight=1.0, bias=-1.0):
+        super().__init__(weight, bias)
+        self.parameters["product_mean"] = np.array(0.0)
+
+    def _forward(self, inputs):
+        centered = inputs[:, 0] * inputs[:, 1] - self.parameters["product_mean"]
+        return centered * self.parameters["weight"] + self.parameters["bias"], centered
+
+    def update(self, features, labels, rate):
+        self.parameters["product_mean"][...] = np.mean(features[:, 0] * features[:, 1])
+        return super().update(features, labels, rate)
+
+
+@pytest.mark.parametrize("keep_mean", [False, True])
+def test_model_build_restores_or_reinitializes_the_xor_feature_statistic(tmp_path, keep_mean):
+    model = CenteredProduct.build({"weight": 2.0}, root=tmp_path, mode="new")
+    initial = model.state_dict()
+    assert initial == {"weight": 2.0, "bias": -1.0, "product_mean": 0.0}
+    model.update(np.array([[1, 2], [1, 4]]), [0, 0], 0.1)
+    saved = model.state_dict()
+    assert saved["product_mean"] == 3.0 and saved["weight"] != initial["weight"]
+    restored = CenteredProduct.build({}, root=tmp_path, mode="restore", state=saved)
+    assert restored.state_dict() == saved
+
+    retain = ["weight", "product_mean"] if keep_mean else ["weight"]
+    child = CenteredProduct.build({}, root=tmp_path, mode="initialize", state=saved, retain=retain)
+    assert child.state_dict() == {"weight": saved["weight"], "bias": initial["bias"],
+                                  "product_mean": saved["product_mean"] if keep_mean else initial["product_mean"]}
+    assert child.initialization_report == {"retained": sorted(retain), "initialized": sorted(initial.keys() - retain)}
+
+
+@pytest.mark.parametrize(("mode", "state", "retain", "reason"), [
+    ("new", {"weight": 7, "bias": 3}, None, "no checkpoint"),
+    ("restore", None, None, "requires a checkpoint"),
+    ("initialize", None, [], "requires a checkpoint"),
+    ("restore", {"weight": 7, "bias": 3}, [], "retain"),
+    ("restore", {"weight": 7}, None, "bias"),
+    ("initialize", {"weight": 7}, ["weight", "bias"], "bias"),
+])
+def test_model_build_rejects_incompatible_checkpoint_requests(tmp_path, mode, state, retain, reason):
+    with pytest.raises(ValueError, match=reason):
+        ProductLogistic.build({}, root=tmp_path, mode=mode, state=state, retain=retain)
 
 
 def test_mlp_learning_freezes_checkpoints_and_respects_partial_initialization(tmp_path):
@@ -84,6 +131,23 @@ def test_resumed_minibatches_match_uninterrupted_order_rng_and_weights():
         trainer.validate_resume(resumed.latest["training_state"], {"rounds": 0})
     with pytest.raises(ValueError, match="shuffle generator"):
         trainer.validate_resume({"rounds": 1, "rng": {}}, {"rounds": 1})
+
+
+def test_stop_on_a_save_round_without_validation_preserves_the_previous_checkpoint():
+    class FullDiskAtRoundTwo(RoundBoundaryContext):
+        def stop_requested(self):
+            return len(self.batches) == 2
+
+        def save_checkpoint(self, **snapshot):
+            if snapshot["order"] == 2:
+                raise OSError("checkpoint device is full")
+            return super().save_checkpoint(**snapshot)
+
+    context = FullDiskAtRoundTwo()
+    with pytest.raises(Interrupted, match="stopped at a round boundary"):
+        FullBatch(rounds=3, save_every=1).train({}, context, start_method="new")
+    assert len(context.batches) == 2
+    assert context.latest["progress"] == {"rounds": 1} and context.latest["usage_range"] == 1
 
 
 class ValidationContext(RoundBoundaryContext):
