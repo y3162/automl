@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from automl.contracts import Component
@@ -51,6 +51,10 @@ class Evaluator(Component, ABC):
         can use those measurements through its context. Publish aggregates
         with their inputs before returning. Include the boolean ``complete`` in
         the result to report whether the task's completion criterion was met.
+
+        When applying a Transform, use its output and stage record from the
+        same occurrence. Attach the ordered stages to the affected results with
+        ``context.record_result(..., transform_stages=...)``.
         """
 
 
@@ -61,12 +65,15 @@ def evaluate(
     model: Model | Mapping[str, Model] | None = None,
     *,
     predictions: bytes | None = None,
+    on_start: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run the selected procedure on one evaluation target and validate its report."""
     if model is not None and predictions is not None:
         raise ValueError("model and predictions cannot be supplied together")
     if model is None and predictions is None and not evaluator.uses_saved_measurements:
         raise ValueError("evaluator requires a model or saved predictions")
+    if on_start is not None:
+        on_start()
     result = evaluator.evaluate(components, context, model, predictions=predictions)
     if not isinstance(result, dict) or not isinstance(result.get("complete"), bool):
         raise ValueError("evaluator must return a dict with a boolean 'complete' decision")

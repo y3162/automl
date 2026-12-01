@@ -80,17 +80,18 @@ def test_tracking_exports_new_xor_loss_and_distinguishes_provisional_scores(work
     }))
     experiment = Experiment(root, source=source)
     run = experiment.start(experiment.branch(), "provisional.yaml")
-    assert experiment.wait(run, timeout=60)["status"] == "succeeded"
+    status = experiment.wait(run, timeout=60)
+    assert status["status"] == "succeeded", status.get("worker_error") or status.get("error") or status
     events = experiment.tracking_snapshot(run)["events"]
     first, second = (e for e in events if e["kind"] == "training_progress")
     second["payload"]["split"] = "train"  # Optional, nonnumeric progress metadata.
     points = [(name, value, step) for name, value, _, step in _metrics(events, after=first["id"])]
     assert [(value, step) for name, value, step in points if name == "train.loss"] == [
         (second["payload"]["loss"], 2)]
-    assert [(value, step) for name, value, step in points if name == "eval.validation.error_rate"] == [
+    assert [(value, step) for name, value, step in points if name == "eval.validation.error_rate.validation"] == [
         (0.0, 1), (0.0, 2)]
-    assert [value for name, value, _ in points if name == "provisional.test.first_error_rate"] == [0.0]
-    assert [value for name, value, _ in points if name == "eval.test.error_rate"] == [0.0]
+    assert [value for name, value, _ in points if name == "provisional.test.first_error_rate.evaluator"] == [0.0]
+    assert [value for name, value, _ in points if name == "eval.test.error_rate.evaluator"] == [0.0]
     assert len(points) == 5
 
 

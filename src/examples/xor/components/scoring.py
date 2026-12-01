@@ -11,7 +11,7 @@ import numpy as np
 from automl.evaluator import Evaluator
 from automl.transform import Transform
 
-from .features import require_components, sample_label, transform_features
+from .features import feature_array, require_components, sample_label
 
 
 def _read_predictions(content: bytes) -> dict[str, Any]:
@@ -87,13 +87,23 @@ class Accuracy(Evaluator):
             def predict(sample):
                 if sample.sample_id not in by_id:
                     raise ValueError(f"prediction file has no prediction for ID {sample.sample_id}")
-                return by_id[sample.sample_id]
+                return by_id[sample.sample_id], []
         else:
             transform = components.create("transform", Transform) if "transform" in components else None
 
             def predict(sample):
-                features = transform_features(transform, [sample.data])
-                return np.asarray(model.predict(features)).item()
+                rows = [sample.data]
+                stages = []
+                if transform is not None:
+                    rows, stage = transform.apply_stage(rows, input={
+                        "kind": "dataset_batch", "component": "dataset", "dataset_version": version_id,
+                        "sample_ids": [sample.sample_id],
+                    })
+                    stages.append(stage)
+                features = feature_array(rows)
+                if len(features) != 1:
+                    raise ValueError("XOR transform changed the number of samples")
+                return np.asarray(model.predict(features)).item(), stages
 
             if self.on_error == "retry":
                 max_attempts += self.max_retries
@@ -119,7 +129,7 @@ class Accuracy(Evaluator):
             for attempt in range(1, max_attempts + 1):
                 try:
                     label = sample_label(sample)
-                    predicted = predict(sample)
+                    predicted, stages = predict(sample)
                     if not isinstance(predicted, (int, float)) or predicted not in (0, 1):
                         raise ValueError("expected a binary prediction")
                 except Exception as exc:
@@ -135,7 +145,7 @@ class Accuracy(Evaluator):
                     context.record_result(sample_id, target, {
                         "label": int(label), "prediction": int(predicted),
                         "correct": matched, "attempts": attempt,
-                    })
+                    }, **({"transform_stages": stages} if stages else {}))
                     included.append(sample_id)
                     correct += matched
                     break

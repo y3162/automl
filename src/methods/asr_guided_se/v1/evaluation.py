@@ -1,7 +1,5 @@
 """Full-utterance VoiceBank evaluation and corpus WER checkpoint selection."""
 
-from itertools import islice
-
 import kaldialign
 import torch
 
@@ -12,10 +10,22 @@ from .wer_normalization.normalizer import EnglishTextNormalizer
 
 
 class WordErrorRate(Evaluator):
-    checks_legacy_environment = True
 
-    def __init__(self, split="test", device="cuda", limit=None):
+    def __init__(self, split="test", device="cuda", limit=None, test_material=None):
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("limit must be a positive integer or null")
+        if not isinstance(split, str) or not split.strip():
+            raise ValueError("split must be a nonempty name")
+        if test_material is not None and type(test_material) is not bool:
+            raise ValueError("test_material must be a boolean or null")
         self.split, self.device, self.limit = split, device, limit
+        self.test_material = test_material
+
+    @classmethod
+    def resolve_settings(cls, settings, root):
+        values = super().resolve_settings(settings, root)
+        cls(**values)
+        return values
 
     @classmethod
     def dependencies(cls, name, components, plan):
@@ -27,26 +37,33 @@ class WordErrorRate(Evaluator):
 
     @torch.no_grad()
     def evaluate(self, components, context, model, *, predictions=None):
+        if model is None or predictions is not None:
+            raise ValueError("WER evaluation requires the speech enhancement model")
         version, pairs = context.open_dataset(components)
-        generator = model.generator.to(self.device)
-        training = generator.training
-        generator.eval()
-        asr = generator.recognizer()
+        target_ids = pairs.sample_ids(self.split)[:self.limit]
+        conditions = {"dataset_version": version, "split": self.split, "test_material": self.test_material,
+                      "limit": self.limit, "target_count": len(target_ids), "inference_mode": "enhance"}
+        context.log("evaluation_targets", **conditions, sample_ids=target_ids)
         normalize = EnglishTextNormalizer()
         apostrophes = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "`": "'"})
-        errors = words = count = 0
+        errors = words = 0
         inputs = []
         try:
-            for sample in islice(pairs.iter_samples(split=self.split), self.limit):
+            if target_ids:
+                asr = model.recognizer(device=self.device)
+            for uid in target_ids:
                 if context.stop_requested():
                     raise Interrupted("WER evaluation stopped between utterances")
-                clean, noisy = (v.unsqueeze(0).to(self.device) for v in sample.data)
-                lengths = clean.new_tensor([clean.shape[-1]], dtype=torch.long)
-                enhanced = generator(clean, noisy, lengths)["audio"]
-                text = asr.recognize(enhanced, lengths)[0].text
-                reference = normalize((sample.metadata["transcript"] or "").translate(apostrophes)).split()
+                sample = pairs.get_sample(uid)
+                if sample.sample_id != uid:
+                    raise ValueError(f"Requested WER target {uid}, received {sample.sample_id}")
+                reference = normalize((sample.metadata.get("transcript") or "").translate(apostrophes)).split()
                 if not reference:
-                    raise ValueError(f"Missing reference words for {sample.sample_id}")
+                    raise ValueError(f"Missing reference words for {uid}")
+                _, noisy = sample.data
+                enhanced = model.enhance(noisy.to(self.device))
+                lengths = enhanced.new_tensor([enhanced.numel()], dtype=torch.long)
+                text = asr.recognize(enhanced.unsqueeze(0), lengths)[0].text
                 counts = kaldialign.edit_distance(reference, normalize(text.translate(apostrophes)).split())
                 edits = counts["total"]
                 context.record_result(sample.sample_id, {"dataset_version": version, "split": self.split},
@@ -55,13 +72,10 @@ class WordErrorRate(Evaluator):
                                    evaluation_id=context.evaluation_id))
                 errors += edits
                 words += len(reference)
-                count += 1
         finally:
-            generator.train(training)
-        complete = words > 0 and (self.limit is None or count == self.limit)
+            context.log("wer_processed", utterances=len(inputs))
+        complete = bool(target_ids) and len(inputs) == len(target_ids)
         wer = errors / words if words else None
-        context.publish_aggregate("wer", wer, {"dataset_version": version, "split": self.split},
-                                  not complete, inputs)
-        return {"complete": complete, "wer": wer, "split": self.split, "dataset_version": version,
-                "utterances": count, "reference_words": words,
-                "aggregate_ids": ["wer"]}
+        context.publish_aggregate("wer", wer, conditions, not complete, inputs)
+        return {**conditions, "complete": complete, "wer": wer, "errors": errors,
+                "utterances": len(inputs), "reference_words": words, "aggregate_ids": ["wer"]}

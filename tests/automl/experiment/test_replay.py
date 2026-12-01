@@ -72,11 +72,16 @@ def test_archived_sources_run_after_transfer_without_original_project(workspace,
         capture_output=True, text=True, check=True,
     )
     assert result.stdout.strip() == "42"
+    (tree / "runner.py").chmod(0o644)
     (tree / "runner.py").write_text("damaged")
     (tree / "late.py").touch()
-    assert restore_source(restored_store, first) == tree
-    assert (tree / "runner.py").read_text() == "from ns.nested.util import value\n"
-    assert not (tree / "late.py").exists()
+    replacement = restore_source(restored_store, first)
+    assert replacement != tree
+    assert restore_source(restored_store, first) == replacement
+    assert (replacement / "runner.py").read_text() == "from ns.nested.util import value\n"
+    assert not (replacement / "late.py").exists()
+    assert (tree / "runner.py").read_text() == "damaged"
+    assert (tree / "late.py").exists()
 
 
 def test_replay_pins_input_and_reports_all_integrity_and_environment_issues(workspace):
@@ -116,6 +121,19 @@ def test_replay_pins_input_and_reports_all_integrity_and_environment_issues(work
     assert "source_id" in {issue["item"] for issue in verify_replay(stores, run, project)}
 
 
+@pytest.mark.parametrize("invalid", [
+    {"version": True}, {"version": 2}, {"inputs": [{}]}, {"environment": {}},
+])
+def test_verify_rejects_incomplete_or_unsupported_replay_manifest(workspace, invalid):
+    store, project = workspace
+    manifest = build_manifest(capture_source(store, project), {})
+    write_manifest(store, "R1", {**manifest, **invalid})
+    with pytest.raises(ExperimentError, match="replay manifest"):
+        read_manifest(store, "R1")
+    issues = verify_replay(store, "R1", project, check_environment=False)
+    assert [issue["item"] for issue in issues] == ["replay"]
+
+
 def test_first_capture_rejects_changed_input_without_publishing(workspace):
     stores, project = workspace
     csv = project / "sample.csv"
@@ -150,7 +168,9 @@ def test_logical_version_check_uses_dataset_from_original_source(workspace):
     manifest = build_manifest(source_id, config)
     write_manifest(store, "R1", manifest)
     (store / "runs" / "R1" / "config.yaml").write_text(yaml.safe_dump(config))
-    assert verify_replay(store, "R1", project, versions={"dataset": "fixed-id", "other": "fixed"}) == []
+    assert verify_replay(store, "R1", project, versions={"dataset": "fixed-id"}) == []
+    issue, = verify_replay(store, "R1", project, versions={"other": "fixed"})
+    assert issue["component"] == "other" and "cannot verify" in issue["reason"]
     assert verify_replay(store, "R1", project, versions={"dataset": "lost-id"}) == [
         {"run_id": "R1", "item": "dataset_version", "reason": "unknown fixed version",
          "component": "dataset", "recorded": "lost-id"}

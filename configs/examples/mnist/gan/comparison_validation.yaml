@@ -1,0 +1,3 @@
+components:
+  evaluator:
+    settings: {split: validation, count: 16, seed: 11}

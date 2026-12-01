@@ -4,9 +4,11 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import yaml
 
 from automl.dataset import Sample
 from automl.evaluator import evaluate
+from automl.experiment import Experiment
 from automl.experiment.runtime import Interrupted
 from examples.xor.components.model import ProductLogistic
 from examples.xor.components.scoring import Accuracy, ErrorRate
@@ -108,6 +110,78 @@ def test_malformed_prediction_file_fails_before_scoring(content):
     with pytest.raises(ValueError):
         Accuracy().evaluate({}, context, None, predictions=content)
     assert not context.results and not context.aggregates
+
+
+def test_frozen_evaluation_records_conditions_from_the_actual_transform_call(workspace):
+    root, source = workspace
+    (source / "measurement_fixture.py").write_text('''
+import random
+import numpy as np
+from automl.model import Model
+from automl.transform import Transform, TransformResult
+
+class Jitter(Transform):
+    reproduction_schema = "offset-and-call"
+
+    def __init__(self):
+        self.calls = 0
+
+    def apply(self, data, *, reproduction=None):
+        if reproduction is None:
+            self.calls += 1
+            sign = 1 if self.calls % 2 else -1
+            reproduction = {"offset": sign * random.randint(2, 9), "call": self.calls}
+        offset = reproduction["offset"]
+        return TransformResult([[first + offset, second] for first, second in data], reproduction)
+
+class Sign(Model):
+    def state_dict(self):
+        return {"threshold": 0}
+
+    def load_state_dict(self, state):
+        if state != {"threshold": 0}:
+            raise ValueError("invalid threshold state")
+
+    def update(self, features, labels, rate):
+        return 0.5
+
+    def predict(self, features):
+        return (np.asarray(features)[:, 0] > 0).astype(int)
+''')
+    (source / "measured.yaml").write_text(yaml.safe_dump({
+        "extends": "fast.yaml", "components": {
+            "model": {"implementation": "measurement_fixture.Sign", "settings": {}},
+            "transform": {"implementation": "measurement_fixture.Jitter", "settings": {}},
+            "trainer": {"settings": {"rounds": 1}},
+        },
+    }))
+    experiment = Experiment(root, source=source)
+    run = experiment.start(experiment.branch(), "measured.yaml")
+    status = experiment.wait(run, timeout=60)
+    assert status["status"] == "succeeded", status
+
+    reopened = Experiment(root, source=source, read_only=True)
+    evaluation, = [item for item in reopened.list_evaluations(run, limit=10)["evaluations"]
+                   if item["conditions"]["component"] == "evaluator"]
+    version = evaluation["opened_versions"]["dataset"]
+    eid = evaluation["evaluation_id"]
+    rows = reopened.read_results(run, eid, limit=10)["results"]
+    assert [row["result_id"] for row in rows] == ["test/0", "test/1", "test/2", "test/3"]
+    correct = 0
+    for index, (row, first, label) in enumerate(zip(rows, [1.1, 1, -1.1, -1], [0, 1, 1, 0]), 1):
+        stage, = row["transform_stages"]
+        assert stage["component"] == {"name": "transform", "implementation": "measurement_fixture.Jitter",
+                                      "settings": {}, "source_id": status["source_id"],
+                                      "reproduction_schema": "offset-and-call"}
+        assert stage["input"] == {"kind": "dataset_batch", "component": "dataset", "dataset_version": version,
+                                  "sample_ids": [row["result_id"]]}
+        assert stage["applied"] is True and stage["reproduction"]["call"] == index
+        offset = stage["reproduction"]["offset"]
+        assert 2 <= abs(offset) <= 9
+        predicted = int(first + offset > 0)
+        assert row["value"] == {"label": label, "prediction": predicted, "correct": predicted == label, "attempts": 1}
+        correct += predicted == label
+    assert reopened.get_aggregate(run, eid, "error_rate")["value"] == (4 - correct) / 4
 
 
 def test_retry_model_but_propagate_result_storage_failure():

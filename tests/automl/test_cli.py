@@ -57,6 +57,14 @@ class CliTests(unittest.TestCase):
                     else:
                         experiment.status.assert_called_with("R", reconcile=True)
 
+    def test_status_passes_explicit_restore_verification(self):
+        with patch.object(cli, "Experiment") as factory:
+            method = factory.return_value.status
+            method.return_value = {"id": "R", "resume_availability": {"state": "restore_verified"}}
+            code, stdout, stderr = invoke("status", "R", "--verify-resume")
+            self.assertEqual((code, json.loads(stdout), stderr), (0, method.return_value, ""))
+            method.assert_called_once_with("R", reconcile=True, verify_resume=True)
+
     def test_read_aggregate_inputs_passes_page_options(self):
         with patch.object(cli, "Experiment") as factory:
             method = factory.return_value.read_aggregate_inputs

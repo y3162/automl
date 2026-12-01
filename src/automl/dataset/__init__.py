@@ -21,7 +21,13 @@ class Sample:
 
 
 class DatasetVersion(ABC):
-    """A view bound to a single version, including its labels and splits."""
+    """A fixed mapping from IDs to inputs, labels, and dataset-defined splits.
+
+    A version and sample ID determine the logical sample, including any
+    decoding or reconstruction fixed by the version. Transform owns any
+    choices that vary across uses. Index rebuilds and store relocation
+    preserve the Dataset's fixed mapping.
+    """
 
     @abstractmethod
     def get_sample(self, sample_id: str) -> Sample:
@@ -42,7 +48,12 @@ class Dataset(Component, ABC):
 
     @classmethod
     def verify_version(cls, settings: dict[str, Any], root: Path, version_id: str) -> None:
-        """Check that a recorded version can be reproduced, without writing data."""
+        """Verify the registered version can be read in the current environment.
+
+        Check the identity, format, and readability of required inputs under
+        the Dataset's contract using read-only access. Catalog verification can
+        independently check the registration's integrity from retained records.
+        """
         raise NotImplementedError(f"{cls.__name__} does not provide read-only version verification")
 
     @abstractmethod
@@ -51,13 +62,18 @@ class Dataset(Component, ABC):
 
     @abstractmethod
     def open_version(self, version_id: str) -> DatasetVersion:
-        """Open the named version independently of subsequent changes."""
+        """Open a registered version, independently of subsequent changes."""
 
     @abstractmethod
     def register_generated(
         self, request_id: str, *, recipe: Any = None, content: Any = None
     ) -> str:
-        """Atomically register a recipe, content, or both, returning its sample ID."""
+        """Publish a recipe, content or both with the task's comparison reference.
+
+        An exact replay of a successful request returns its sample ID. An
+        identical pending request can share its attempt. A retry after failure
+        records a new pending attempt and preserves previous failures.
+        """
 
     @abstractmethod
     def registration_status(self, request_id: str) -> Mapping[str, Any]:
@@ -65,7 +81,10 @@ class Dataset(Component, ABC):
 
     @abstractmethod
     def get_generated(self, sample_id: str) -> Mapping[str, Any]:
-        """Return recipe and content, with None for an unregistered item."""
+        """Read a verified registration or raise KeyError for an unknown ID.
+
+        Omitted recipe and content fields are represented with None.
+        """
 
     @abstractmethod
     def verify_generated(self, sample_id: str, regenerated: Any) -> bool:

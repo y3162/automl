@@ -6,10 +6,22 @@ import numpy as np
 import pytest
 import yaml
 
+from automl.experiment import ExperimentError
 from automl.experiment.state import decode_states
 from examples.mnist.data import MnistDataset
-from examples.mnist.gan.experiment import AdversarialTrainer
+from examples.mnist.gan.experiment import AdversarialTrainer, mean_image_mae
 from examples.mnist.gan.model import Discriminator, Generator
+
+
+def test_mean_image_mae_uses_only_occupied_quantized_tiles():
+    left = np.zeros((28, 28), dtype=np.uint8)
+    left[:, :14] = 255
+    right = 255 - left
+    sheet = np.block([[left, right], [left, np.full_like(left, 255)]])
+    pgm = b"P5\n56 56\n255\n" + sheet.tobytes()
+    real_mean = np.where(left > 0, 0.25, 0.75)
+    # Generated mean is 2/3 on the left and 1/3 on the right.
+    assert mean_image_mae(real_mean, pgm, 3) == pytest.approx(5 / 12)
 
 
 @pytest.mark.parametrize(("step", "progress"), [
@@ -39,6 +51,37 @@ def test_adversarial_updates_change_both_models():
     updated = generator.generate(noise)
     assert np.all((0 <= updated) & (updated <= 1))
     assert discriminator.generator_gradient(updated)[1] < loss
+
+
+def test_divergent_generator_state_cannot_become_a_required_checkpoint(mnist_experiment):
+    exp = mnist_experiment
+    config = {
+        "plan": ["train"],
+        "components": {
+            "dataset": {"implementation": "examples.mnist.data.MnistDataset", "settings": {"validation_size": 1}},
+            "generator": {"implementation": "examples.mnist.gan.model.Generator", "settings": {"latent_dim": 2}},
+            "discriminator": {"implementation": "examples.mnist.gan.model.Discriminator"},
+            "trainer": {"implementation": "examples.mnist.gan.experiment.AdversarialTrainer", "settings": {
+                "steps": 1, "batch_size": 2, "train_limit": 1, "rate": 1e22, "seed": 3,
+            }},
+        },
+    }
+    (exp.source / "divergent.yaml").write_text(yaml.safe_dump(config))
+    run = exp.start(exp.branch(), "divergent.yaml")
+    status = exp.wait(run, timeout=60)
+    assert status["status"] == "failed" and status["stages"] == {"train": "failed"}, status
+    assert "non-finite value" in status["stage_reasons"]["train"]
+
+    history = exp.history(run)
+    assert [a["kind"] for a in history["artifacts"] if a["kind"] in {"start_state", "checkpoint"}] == ["start_state"]
+    failed, = (e["payload"] for e in history["events"] if e["kind"] == "checkpoint_failed")
+    assert failed["progress"] == {"step": 1}
+    assert failed["state_error"]["details"]["component"] == "generator"
+    progress, = (e["payload"] for e in history["events"] if e["kind"] == "training_progress")
+    assert np.isfinite([progress["discriminator_loss"], progress["generator_loss"]]).all()
+    usage = exp.training_usage(run)
+    assert usage["commits"] == []
+    assert [record["committed"] for record in usage["records"]] == [False]
 
 
 @pytest.fixture
@@ -86,6 +129,23 @@ def test_gan_resume_restores_both_models_and_noise_sequence(gan_experiment, trai
     assert validation["target"]["checkpoint_id"] == test["target"]["checkpoint_id"] == last["id"]
     grid_id = test["result"]["sample_grid"]
     grid = next(a["files"]["generated.pgm"] for a in history["artifacts"] if a["id"] == grid_id)
+
+    # Both states are healthy. Replaying the last two updates belongs to a new branch.
+    branch = status["branch"]
+    with pytest.raises(ExperimentError, match="new branch"):
+        experiment.resume(branch, checkpoint=first["id"])
+    child = experiment.resume(branch, checkpoint=first["id"], new_branch=True, request_id="replay-steps")
+    assert child == experiment.resume(branch, checkpoint=first["id"], new_branch=True, request_id="replay-steps")
+    assert child["branch_id"] != branch
+    continued = experiment.wait(child["run_id"], timeout=60)
+    assert continued["status"] == "succeeded", continued
+    assert (continued["resume_from"], continued["resume_checkpoint"]) == (run, first["id"])
+    assert continued["dataset_versions"] == status["dataset_versions"]
+    assert experiment.verify(child["run_id"])["ready"]
+    replay = experiment.history(child["run_id"])
+    assert [r["batch_id"] for r in replay["usage"]["records"]] == [4, 5]
+    end, = [a for a in replay["artifacts"] if a["kind"] == "checkpoint"]
+    assert end["files"]["states"]["sha256"] == last["files"]["states"]["sha256"]
 
     # Retain only the intermediate checkpoint in this isolated test store.
     # The next run must repeat the final two updates, including their random draws.
@@ -167,7 +227,7 @@ def test_gan_evaluation_measures_the_real_split_and_the_generated_grid(gan_exper
         eid = evaluation["evaluation_id"]
         records = experiment.read_results(run, eid, limit=count)["results"]
         samples = islice(dataset.iter_samples(split=split), count)
-        losses = []
+        losses, real_images, saved_tiles = [], [], []
         for index, (sample, record) in enumerate(zip(samples, records, strict=True)):
             noise = rng.standard_normal((1, generator.latent_dim), dtype=np.float32)
             fake = generator.generate(noise)
@@ -175,6 +235,8 @@ def test_gan_evaluation_measures_the_real_split_and_the_generated_grid(gan_exper
             row, col = divmod(index, 2)
             tile = sheet[28 * row:28 * (row + 1), 28 * col:28 * (col + 1)]
             np.testing.assert_array_equal(tile, expected)
+            saved_tiles.append(tile.astype(np.float64) / 255)
+            real_images.append(sample.data.reshape(28, 28))
             assert record["result_id"] == sample.sample_id
             assert record["target"] == {"sample_id": sample.sample_id, "dataset_version": version, "split": split,
                                         "generation_seed": seed, "generation_index": index}
@@ -188,6 +250,12 @@ def test_gan_evaluation_measures_the_real_split_and_the_generated_grid(gan_exper
         aggregate = experiment.get_aggregate(run, eid, "discriminator_loss")
         assert evaluation["complete"] is True and aggregate["provisional"] is False
         assert aggregate["value"] == evaluation["result"]["discriminator_loss"] == pytest.approx(np.mean(losses))
+
+        mae = experiment.get_aggregate(run, eid, "mean_image_mae")
+        assert mae["conditions"]["sample_grid"] == evaluation["result"]["sample_grid"]
+        assert not mae["provisional"] and mae["conditions"]["actual_count"] == count
+        expected_mae = np.abs(np.mean(real_images, axis=0, dtype=np.float64) - np.mean(saved_tiles, axis=0)).mean()
+        assert mae["value"] == evaluation["result"]["mean_image_mae"] == pytest.approx(expected_mae)
 
 
 @pytest.mark.parametrize(("component", "split", "sample_ids", "stages"), [

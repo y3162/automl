@@ -1,9 +1,7 @@
 """Exercise transactions and verify provenance independently of worker timing."""
 
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
 
 import pytest
 
@@ -19,66 +17,60 @@ def store():
         yield Store(directory)
 
 
-def test_same_request_and_competing_admissions(store):
-    with store.transaction(write=True) as db:
-        branch = store.create_branch(db)
-    config = {"plan": ["train"]}
-    barrier = Barrier(3)
-
-    def admit(request):
-        barrier.wait()
-        try:
-            with store.transaction(write=True) as db:
-                previous = store.request(db, request, "start", {"branch": branch})
-                if previous:
-                    return previous
-                run = store.create_run(db, branch, config)
-                store.receipt(db, request, "start", {"branch": branch}, run)
-                return run
-        except ExperimentError as exc:
-            assert exc.code == "branch_busy"
-            return exc.details["active_run_id"]
-
-    with ThreadPoolExecutor(3) as pool:
-        results = list(pool.map(admit, ["same", "same", "different"]))
-    assert len(set(results)) == 1
-    run = results[0]
-    with store.transaction(write=True) as db:
-        assert store.active_run(db, branch) == run
-        # A process that never began training leaves the branch reusable.
-        store.finish(db, run, "failed", error={"code": "launch_failed", "message": "no process"})
-        assert store.active_run(db, branch) is None
-        assert store.last_training(db, branch) is None
-        assert sum(store.request(db, req, "start", {"branch": branch}) == run
-                   for req in ("same", "different")) == 1
-    assert len(store.history()["runs"]) == 1
-
-
 def test_verify_keeps_origin_after_delete_and_checks_copy_and_order(store):
+    from automl.dataset import usage
+    from automl.experiment.runtime import RunContext
+    from automl.experiment.state import encode_states
+
+    states = encode_states({"model": {"trained": True}}, {}, {"step": 1})
+    files = store.artifacts
     with store.transaction(write=True) as db:
+        # The branch and the consumed input have different (legitimate) origins.
         parent = store.create_run(db, store.create_branch(db), {"plan": ["train"]})
-        from automl.dataset import usage
-        cp = store.artifacts.save(db, parent, "checkpoint", {"model": b"weights"}, order=1, details={"usage_range": 0})
-        usage.commit(db, parent, cp, 0)
-        store.finish(db, parent, "interrupted")
-        branch = store.create_branch(db, origin_run=parent, origin_checkpoint=cp)
-        child = store.create_run(db, branch, {"plan": ["train"]}, initial_checkpoint=cp)
-        copied = store.artifacts.save(db, child, "start_state",
-                                      {"model": store.artifacts.path(db, cp, "model")})
-        data = {"artifact_id": copied}
-        store.event(db, child, "start_state_saved", data)
-        store.stage(db, child, "train", "running")
+        producer = store.create_run(db, store.create_branch(db), {"plan": ["train"]},
+                                    source_id="a" * 64, manifest_sha256="b" * 64)
+        points = []
+        for _ in range(2):
+            point = files.save(db, producer, "checkpoint", {"states": states}, order=1,
+                               details={"progress": {"step": 1}, "model_names": ["model"], "usage_range": 0,
+                                        "dataset_versions": {}})
+            usage.commit(db, producer, point, 0)
+            points.append(point)
+        cp, identical_sibling = points
+        branch = store.create_branch(db, origin_run=parent)
+        child = store.create_run(db, branch, {"plan": ["train"]}, mode="train",
+                                 initial_checkpoint=cp, checkpoint_reference=cp, initial_state_kind="checkpoint",
+                                 initial_checkpoint_run=producer)
+        copied = files.save(db, child, "input_checkpoint", {"states": files.path(db, cp, "states")},
+                            details=files.input_identity(files.get(db, cp), cp, store.run(db, producer)))
+        store.update_run(db, child, input_checkpoint_artifact=copied)
+
+    # Initialization can reconstruct a model with a different state layout.
+    RunContext(store, child).start_training({"retained": True}, {"optimizer": "new"}, {"step": 0})
+    with store.transaction(write=True) as db:
         store.stage(db, child, "train", "succeeded")
         store.finish(db, child, "succeeded")
-    assert store.artifacts.delete(cp)["result"] == "deleted"
-    assert store.verify()["issues"] == []
-
+    with store.transaction() as db:
+        source = files.path(db, cp, "states")
+    source.write_bytes(b"damaged source")
+    assert any(issue.get("item") == "input_checkpoint_artifact" for issue in store.verify(child)["issues"])
+    source.write_bytes(states)
+    assert files.delete(cp)["result"] == "deleted"
+    assert store.verify()["issues"] == store.verify(child)["issues"] == []
     with store.transaction(write=True) as db:
-        copy = store.artifacts.path(db, copied, "model")
-        copy.write_bytes(b"wrong")
-        # The copied bytes and the save-before-start record must each be checked.
+        store.update_run(db, child, initial_checkpoint=identical_sibling)
+    for scope in (None, child):
+        assert any(issue.get("artifact_id") == copied for issue in store.verify(scope)["issues"])
+    with store.transaction(write=True) as db:
+        store.update_run(db, child, initial_checkpoint=cp)
+        store.update_run(db, producer, source_id="c" * 64)
+    assert any(issue.get("artifact_id") == copied for issue in store.verify(child)["issues"])
+    with store.transaction(write=True) as db:
+        store.update_run(db, producer, source_id="a" * 64)
+        payload = store._events(db, child, kinds=("start_state_saved",))[0]["payload"]
+        files.path(db, copied, "states").write_bytes(b"wrong")
         db.execute("DELETE FROM events WHERE run_id=? AND kind='start_state_saved'", (child,))
-        store.event(db, child, "start_state_saved", data)
+        store.event(db, child, "start_state_saved", payload)
     issues = store.verify(child)["issues"]
     assert {issue["run_id"] for issue in issues} == {child}
     assert any(issue.get("artifact_id") == copied for issue in issues)
@@ -109,8 +101,11 @@ def test_verify_detects_missing_committed_use_alongside_damaged_run(store):
         first = store.create_run(db, store.create_branch(db), {"plan": ["train"]})
         second = store.create_run(db, store.create_branch(db), {"plan": ["evaluate"]})
         usage.add(db, first, usage_id="sample-1", position=1, sample_ids=["s"], dataset_version="v1")
-        checkpoint = store.artifacts.save(db, first, "checkpoint", {"model": b"content"},
-                                          order=1, details={"usage_range": 1})
+        from automl.experiment.state import encode_states
+        states = encode_states({"model": b"content"}, {}, {"step": 1})
+        checkpoint = store.artifacts.save(db, first, "checkpoint", {"states": states}, order=1,
+                                          details={"usage_range": 1, "progress": {"step": 1},
+                                                   "model_names": ["model"], "dataset_versions": {}})
         usage.commit(db, first, checkpoint, 1)
     assert not store.verify()["issues"]
     with store.transaction(write=True) as db:

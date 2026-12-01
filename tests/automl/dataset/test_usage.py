@@ -86,6 +86,31 @@ def test_search_uses_applied_per_sample_and_batch_conditions(db):
     ]
 
 
+def test_integer_condition_bounds_preserve_every_signed_bit(db):
+    lower, upper = -(2**63), 2**63 - 1
+    first = 2**53
+    samples = ["lower", "first", "next", "upper", "float", "boolean"]
+    record(db, 1, 0, samples, details={"reproduction": [
+        {"offset": value} for value in (lower, first, first + 1, upper, 3.25, True)
+    ]})
+    usage.commit(db, "run", "saved", 1)
+
+    def select(minimum, maximum):
+        return [(row["sample_id"], row["applied_value"]) for row in usage.search(
+            db, "run", condition="offset", minimum=minimum, maximum=maximum,
+        )]
+
+    assert select(first + 1, first + 1) == [("next", first + 1)]
+    assert select(lower, lower) == [("lower", lower)]
+    assert select(upper, upper) == [("upper", upper)]
+    assert select(3.25, 3.25) == [("float", 3.25)]
+    assert select(0, 1) == []
+    for invalid in (True, float("nan"), float("inf"), lower - 1, upper + 1):
+        with pytest.raises(ExperimentError) as exc:
+            select(invalid, None)
+        assert exc.value.details["field"] == "minimum"
+
+
 def test_batch_cut_uses_participant_positions_and_committed_scope(db):
     record(db, 1, 1, ["unrelated"])
     record(db, 1, 0, ["a"], batch_id=8, processes=2)

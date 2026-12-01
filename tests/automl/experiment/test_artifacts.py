@@ -5,6 +5,7 @@ import pytest
 
 from automl.dataset import usage
 from automl.experiment.errors import ExperimentError
+from automl.experiment.state import encode_states
 from automl.experiment.store import Store
 
 
@@ -22,24 +23,32 @@ def run_store():
 
 def checkpoint(store, run, step, wanted_id=None):
     with store.transaction(write=True) as db:
-        cp = store.artifacts.save(db, run, "checkpoint",
-                                    {"model": b"model", "trainer": b"trainer"},
-                                    details={"progress": {"step": step}, "usage_range": 0},
-                                    order=step, artifact_id=wanted_id)
+        progress = {"step": step}
+        states = encode_states({"model": b"model"}, b"trainer", progress)
+        cp = store.artifacts.save(db, run, "checkpoint", {"model": b"model", "states": states},
+                                 details={"progress": progress, "model_names": ["model"], "usage_range": 0,
+                                          "dataset_versions": {}}, order=step, artifact_id=wanted_id)
         usage.commit(db, run, cp, 0)
         return cp
 
 
-def test_latest_uses_training_order_and_skips_corrupt_files(run_store):
+def test_run_selection_uses_training_order_and_labels_stay_on_their_assigned_points(run_store):
     store, run = run_store
     newer = checkpoint(store, run, 301)
     older = checkpoint(store, run, 300)
-    with store.transaction() as db:
+    assert (newer, older) == (f"{run}-C000001", f"{run}-C000002")
+    with store.transaction(write=True) as db:
+        store.artifacts.set_label(db, run, "latest", older)
+        store.artifacts.set_label(db, run, "best", newer)
+        assert store.artifacts.resolve(db, run + ":latest")["id"] == older
+        assert store.artifacts.resolve(db, run + ":best")["id"] == newer
         assert store.artifacts.resolve(db, run)["id"] == newer
         path = store.artifacts.path(db, newer, "model")
     path.write_bytes(b"changed")
     with store.transaction() as db:
-        assert store.artifacts.resolve(db, run + ":latest")["id"] == older
+        assert store.artifacts.resolve(db, run)["id"] == older
+        with pytest.raises(ExperimentError, match="SHA-256"):
+            store.artifacts.resolve(db, run + ":best")
         with pytest.raises(ExperimentError) as error:
             store.artifacts.resolve(db, newer)
         assert error.value.details["artifact_id"] == newer
@@ -76,7 +85,7 @@ def test_deletion_waits_for_every_user_and_preserves_copies(run_store, monkeypat
     with store.transaction(write=True) as db:
         assert files.get(db, saved)["checkpoint_state"] == "retained"
         files.release_run(db, run)
-        trainer_file = files.path(db, saved, "trainer")
+        trainer_file = files.path(db, saved, "states")
         model_file = files.path(db, saved, "model")
 
     unlink = Path.unlink
@@ -111,7 +120,7 @@ def test_verify_accumulates_invalid_indexes_and_missing_files(run_store):
     empty = checkpoint(store, run, 2)
     undecodable = checkpoint(store, run, 3)
     with store.transaction(write=True) as db:
-        store.artifacts.path(db, missing, "trainer").unlink()
+        store.artifacts.path(db, missing, "states").unlink()
         db.execute("UPDATE artifacts SET files='{}' WHERE id=?", (empty,))
         db.execute("UPDATE artifacts SET files='bad JSON' WHERE id=?", (undecodable,))
     with store.transaction() as db:

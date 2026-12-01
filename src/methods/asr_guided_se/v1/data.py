@@ -6,21 +6,27 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-import soundfile as sf
 import torch
 from torchaudio.functional import resample
 
 from automl.dataset import DatasetVersion, Sample
+from automl.dataset.catalog import (
+    CatalogDataset, check_digest, check_json_registration, matches_json,
+    registered_version, retain_blob, store_path,
+)
+from automl.dataset.lookup import VerifiedFile
+from automl.transform import Transform, TransformResult
 from corpora.index import open_corpus
-from automl.dataset.catalog import CatalogDataset, check_digest, matches_json, retain_blob, store_path
 
+from .catalog import decode_manifest_row, manifest_rows, relative_asset_path, validate_manifest
+from .pair_index import index_path, open_pair_index
 from .random import mix_seed
-from .voicebank_recipe import render_pair, source_path, source_roots
+from .voicebank_recipe import open_audio, read_source, render_pair
 
 CORPUS = "data/corpora/voicebank_demand"
 MANIFEST = "data/work/asr_guided_se/voicebank28.jsonl"
@@ -39,18 +45,21 @@ def prepare_manifest(root):
             FROM corpora.voicebank_demand WHERE official_subset IN ('trainset_28spk', 'testset')
             ORDER BY official_subset, utterance_id
         """).fetchall()
-    if not rows:
-        raise ValueError("The VoiceBank index contains no 28-speaker training or test pairs")
+        if not rows:
+            raise ValueError("The VoiceBank index contains no 28-speaker training or test pairs")
 
-    def record(row):
-        subset, uid, clean, noisy, transcript = row
-        return json.dumps(dict(id=uid, split="train" if subset == "trainset_28spk" else "test",
-                               clean=clean, noisy=noisy, transcript=transcript,
-                               clean_sha256=_digest(corpus / clean), noisy_sha256=_digest(corpus / noisy)),
-                          ensure_ascii=False, sort_keys=True)
+        def record(row):
+            subset, uid, clean, noisy, transcript = row
+            return json.dumps(
+                dict(id=uid, split="train" if subset == "trainset_28spk" else "test",
+                     clean=clean, noisy=noisy, transcript=transcript,
+                     clean_sha256=_digest(corpus / relative_asset_path(clean)),
+                     noisy_sha256=_digest(corpus / relative_asset_path(noisy))),
+                ensure_ascii=False, sort_keys=True,
+            )
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        return _write_manifest(root / MANIFEST, pool.map(record, rows))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return _write_manifest(root / MANIFEST, pool.map(record, rows))
 
 
 def prepare_snr_manifest(root, shift_db, recipe=SNR_RECIPE):
@@ -63,7 +72,7 @@ def prepare_snr_manifest(root, shift_db, recipe=SNR_RECIPE):
     with (root / recipe).open(encoding="utf-8") as stream:
         rows = (
             json.dumps(row | {"snr_shift_db": shift_db}, sort_keys=True)
-            for row in map(json.loads, stream)
+            for row in map(decode_manifest_row, stream)
         )
         return _write_manifest(path, rows)
 
@@ -74,10 +83,10 @@ def _write_manifest(path, lines):
         try:
             for line in lines:
                 tmp.write(line + "\n")
-            if not tmp.tell():
-                raise ValueError("The VoiceBank manifest has no samples")
             tmp.flush()
-            os.replace(tmp.name, path)
+            candidate = Path(tmp.name)
+            validate_manifest(candidate, _digest(candidate))
+            os.replace(candidate, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
     return path
@@ -92,60 +101,102 @@ def _manifest(root, path, digest):
     return root / path
 
 
-def _bound_version(root, manifest, corpus):
-    if corpus == root / CORPUS:
-        with open_corpus(root, "voicebank_demand", retained=True) as (_, concrete):
-            return PairVersion(manifest, concrete)
-    return PairVersion(manifest, corpus)
+def _catalog(root):
+    return store_path(root) / "datasets/asr_guided_se/catalog.sqlite3"
 
 
-class PairVersion(DatasetVersion):
-    def __init__(self, manifest, corpus):
-        self.corpus = corpus.resolve()
-        self.rows = {}
-        self._verified = {}
-        with manifest.open(encoding="utf-8") as stream:
-            for line in stream:
-                row = json.loads(line)
-                uid = row["id"]
-                if uid in self.rows:
-                    raise ValueError(f"Duplicate audio sample {uid}")
-                self.rows[uid] = row
-        names = {Path(source["asset"]).relative_to("corpora").parts[0]
-                 for row in self.rows.values() for source in row.get("sources", {}).values()}
-        self.source_roots = source_roots(corpus, names)
+def _registered_manifest(root, version):
+    check_digest(version)
+    (lookup_digest,) = registered_version(_catalog(root), version, "index_sha256")
+    check_digest(lookup_digest)
+    path = store_path(root) / "inputs" / version
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing registered VoiceBank manifest: {path}")
+    return path, lookup_digest
 
-    def sample_ids(self, split):
-        return [uid for uid, row in self.rows.items() if row["split"] == split]
 
-    def _audio(self, row, field):
-        path = self.corpus / row[field]
-        content = path.read_bytes()
-        if hashlib.sha256(content).hexdigest() != row[field + "_sha256"]:
-            raise ValueError(f"Audio checksum mismatch for {path}")
-        values, rate = sf.read(BytesIO(content), dtype="float32", always_2d=True)
-        if values.shape[1] != 1 or not len(values):
-            raise ValueError(f"Expected nonempty mono audio in {path}")
-        return resample(torch.from_numpy(values[:, 0]), rate, 16000)
+class _Recordings:
+    def __init__(self, root, corpus):
+        self.root = root.absolute()
+        self.corpus = self.root / corpus
 
-    def verify_asset(self, path, digest):
-        stat = path.stat()
-        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, digest)
-        if self._verified.get(path) != identity:
-            if _digest(path) != digest:
-                raise ValueError(f"Audio checksum mismatch for {path}")
-            self._verified[path] = identity
-
-    def get_sample(self, sample_id):
-        row = self.rows[sample_id]
-        if "sources" in row:
-            clean, noisy = render_pair(self.source_roots, row, self.verify_asset)
+    @contextmanager
+    def _pair_directory(self):
+        if self.corpus == self.root / CORPUS:
+            with open_corpus(self.root, "voicebank_demand", retained=True) as (_, directory):
+                yield directory
         else:
-            clean, noisy = self._audio(row, "clean"), self._audio(row, "noisy")
+            try:
+                source = self.corpus.resolve(strict=True)
+            except FileNotFoundError:
+                raise FileNotFoundError(f"Missing audio corpus {self.corpus.relative_to(self.root)}") from None
+            yield source
+
+    def _read_pair(self, row):
+        tracks = []
+        with self._pair_directory() as directory:
+            for field in ("clean", "noisy"):
+                path = directory / row[field]
+                reference = self.corpus.relative_to(self.root) / row[field]
+                with open_audio(path, row[field + "_sha256"], reference) as audio:
+                    if not audio.frames or audio.channels != 1 or audio.samplerate <= 0:
+                        raise ValueError(f"Expected nonempty mono audio in {reference}")
+                    values = audio.read(dtype="float32")
+                    if len(values) != audio.frames:
+                        raise ValueError(f"Incomplete audio in {reference}")
+                    tracks.append((values, audio.samplerate))
+        lengths = [(len(values) * 16000 + rate - 1) // rate for values, rate in tracks]
+        if lengths[0] != lengths[1]:
+            raise ValueError(f"Waveform lengths differ for {row['id']}")
+        return tracks
+
+    def sample(self, row):
+        sample_id = row["id"]
+        if "sources" in row:
+            clean, noisy = render_pair(self.corpus, row)
+        else:
+            clean, noisy = (resample(torch.from_numpy(values), rate, 16000)
+                            for values, rate in self._read_pair(row))
         if clean.shape != noisy.shape:
             raise ValueError(f"Waveform lengths differ for {sample_id}")
         scale = noisy.abs().max() + 1e-9
         return Sample(sample_id, (clean / scale, noisy / scale), {"transcript": row["transcript"]})
+
+    def verify(self, row):
+        if "sources" in row:
+            for source in row["sources"].values():
+                read_source(self.corpus, source)
+        else:
+            self._read_pair(row)
+
+
+class PairVersion(DatasetVersion):
+    def __init__(self, manifest, index, version, lookup_digest, recordings):
+        self.manifest, self.version = manifest, version
+        self.index, self.lookup_digest = index, lookup_digest
+        self.recordings = recordings
+        self._source = VerifiedFile(manifest, version, "VoiceBank manifest")
+        with self._source.open():
+            self._lookup = open_pair_index(index, manifest, version, lookup_digest)
+
+    def sample_ids(self, split):
+        with self._source.open():
+            ids = [uid for (uid,) in self._lookup.db.execute(
+                "SELECT id FROM samples WHERE split=? ORDER BY ordinal", (split,))]
+        if not ids:
+            raise ValueError(f"Unknown VoiceBank split: {split!r}")
+        return ids
+
+    def get_sample(self, sample_id):
+        with self._source.open() as (stream, _):
+            location = self._lookup.db.execute("SELECT offset,length FROM samples WHERE id=?", (sample_id,)).fetchone()
+            if location is None:
+                raise KeyError(sample_id)
+            stream.seek(location[0])
+            row = decode_manifest_row(stream.read(location[1]).decode("utf-8"))
+        if row["id"] != sample_id:
+            raise ValueError(f"VoiceBank index disagrees with manifest for {sample_id}")
+        return self.recordings.sample(row)
 
     def iter_samples(self, *, split):
         for uid in self.sample_ids(split):
@@ -154,7 +205,7 @@ class PairVersion(DatasetVersion):
 
 class VoiceBankPairs(CatalogDataset):
     catalog_reader = "methods.asr_guided_se.v1.catalog.audit_catalog"
-    checks_legacy_environment = True
+    _check_recipe = staticmethod(check_json_registration)
 
     @classmethod
     def dependencies(cls, name, components, plan):
@@ -162,11 +213,7 @@ class VoiceBankPairs(CatalogDataset):
 
     @classmethod
     def resolve_settings(cls, settings, root):
-        if set(settings) - {"manifest", "corpus", "sha256"}:
-            raise ValueError("Unknown audio dataset settings")
-        manifest = settings.get("manifest", MANIFEST)
-        corpus = settings.get("corpus", CORPUS)
-        expected = settings.get("sha256")
+        manifest, corpus, expected = cls._settings(settings)
         path = _manifest(root, manifest, expected)
         if not path.is_file():
             raise ValueError(f"Missing {path}. See python -m methods.asr_guided_se.v1.data --help for preparation options")
@@ -180,46 +227,55 @@ class VoiceBankPairs(CatalogDataset):
         digest = settings["sha256"]
         return {digest: _manifest(root, settings["manifest"], digest)}
 
+    @staticmethod
+    def _settings(settings):
+        if set(settings) - {"manifest", "corpus", "sha256"}:
+            raise ValueError("Unknown audio dataset settings")
+        manifest, corpus = settings.get("manifest", MANIFEST), settings.get("corpus", CORPUS)
+        for name, value in (("manifest", manifest), ("corpus", corpus)):
+            if (not isinstance(value, str) or not value or "\0" in value
+                    or Path(value).is_absolute() or ".." in Path(value).parts):
+                raise ValueError(f"VoiceBank {name} requires a project-relative path")
+        expected = settings.get("sha256")
+        if expected is not None:
+            check_digest(expected)
+        return Path(manifest).as_posix(), Path(corpus).as_posix(), expected
+
     @classmethod
     def build(cls, settings, *, root):
-        return cls(root, **cls.resolve_settings(settings, root))
+        return cls(root, *cls._settings(settings))
 
     def __init__(self, root, manifest, corpus, sha256):
+        super().__init__(_catalog(root), version=None)
         self.root = root
         self.manifest = manifest
-        self.corpus = (root / corpus).absolute()
-        super().__init__(store_path(root) / "datasets/asr_guided_se/catalog.sqlite3", sha256)
-        # Direct Dataset API callers also retain the immutable manifest.
-        retain_blob(store_path(root), sha256, root / manifest)
-        self.register_fixed()
+        self.corpus = corpus
+        self.expected = sha256
+
+    def _prepare_version(self):
+        path = _manifest(self.root, self.manifest, self.expected)
+        version = self.expected or _digest(path)
+        lookup_digest = validate_manifest(path, version)
+        retain_blob(store_path(self.root), version, path)
+        return version, ("id TEXT PRIMARY KEY, index_sha256 TEXT NOT NULL", lookup_digest)
 
     def verify_generated(self, sample_id, regenerated):
         return matches_json(self.get_generated(sample_id), regenerated)
 
     def open_version(self, version_id):
-        check_digest(version_id)
-        path = _manifest(self.root, self.manifest, version_id)
-        if _digest(path) != version_id:
-            raise ValueError("Audio manifest version mismatch")
-        return _bound_version(self.root, path, self.corpus)
+        path, lookup_digest = _registered_manifest(self.root, version_id)
+        index = index_path(store_path(self.root), version_id)
+        return PairVersion(path, index, version_id, lookup_digest, _Recordings(self.root, self.corpus))
 
     @classmethod
     def verify_version(cls, settings, root, version_id):
-        from automl.dataset.catalog import connect
-        from .catalog import registered_versions
-
-        with connect(store_path(root) / "datasets/asr_guided_se/catalog.sqlite3", read_only=True) as db:
-            if version_id not in registered_versions(db):
-                raise ValueError(f"Unregistered VoiceBank version: {version_id}")
-        checked = cls.resolve_settings({**settings, "sha256": version_id}, root)
-        version = _bound_version(root, _manifest(root, checked["manifest"], version_id), root / checked["corpus"])
-        for row in version.rows.values():
-            if "sources" in row:
-                for source in row["sources"].values():
-                    version.verify_asset(source_path(version.source_roots, source), source["sha256"])
-            else:
-                for field in ("clean", "noisy"):
-                    version.verify_asset(version.corpus / row[field], row[field + "_sha256"])
+        _, corpus, _ = cls._settings(settings)
+        path, lookup_digest = _registered_manifest(root, version_id)
+        if validate_manifest(path, version_id) != lookup_digest:
+            raise ValueError(f"VoiceBank registered lookup metadata mismatch: {version_id}")
+        recordings = _Recordings(root, corpus)
+        for _, row in manifest_rows(path, version_id):
+            recordings.verify(row)
 
 
 @dataclass
@@ -234,19 +290,53 @@ class WaveBatch:
         return torch.tensor([s[1] for s in self.spans], device=self.clean.device, dtype=torch.long)
 
 
-def crop_batch(samples, window, seed, epoch, device):
-    clean_rows, noisy_rows, references, spans = [], [], [], []
-    for sample in samples:
-        clean, noisy = sample.data
-        full = len(clean)
-        start = mix_seed("crop", seed, epoch, sample.sample_id) % (max(full - window, 0) + 1)
-        content = min(full, window)
-        pad = (0, window - content)
-        clean_rows.append(torch.nn.functional.pad(clean[start:start + content], pad))
-        noisy_rows.append(torch.nn.functional.pad(noisy[start:start + content], pad))
-        references.append(clean)
-        spans.append((start, content, window, full))
-    return WaveBatch(torch.stack(clean_rows).to(device), torch.stack(noisy_rows).to(device), references, spans)
+class WaveCrop(Transform):
+    """Create a task input batch from an epoch's choices or from recorded spans."""
+
+    reproduction_schema = "wave-crop-v1"
+
+    def __init__(self, window, seed):
+        self.window = window
+        self.seed = seed
+
+    @classmethod
+    def resolve_settings(cls, settings, root):
+        values = super().resolve_settings(settings, root)
+        if type(values["window"]) is not int or values["window"] < 1:
+            raise ValueError("window must be a positive integer")
+        if type(values["seed"]) is not int or values["seed"] < 0:
+            raise ValueError("seed must be a nonnegative integer")
+        return values
+
+    def apply(self, data, *, reproduction=None):
+        samples, epoch = data
+        if reproduction is not None and (not isinstance(reproduction, list) or len(reproduction) != len(samples)):
+            raise ValueError("Recorded crop does not match the batch size")
+        clean_rows, noisy_rows, references, spans, actual = [], [], [], [], []
+        for index, sample in enumerate(samples):
+            clean, noisy = sample.data
+            full = len(clean)
+            if len(noisy) != full:
+                raise ValueError("Crop needs aligned inputs")
+            latest_start = max(full - self.window, 0)
+            content = min(full, self.window)
+            if reproduction is None:
+                start = mix_seed("crop", self.seed, epoch, sample.sample_id) % (latest_start + 1)
+            else:
+                supplied = reproduction[index]
+                start = supplied.get("start") if isinstance(supplied, dict) else None
+                if type(start) is not int or not 0 <= start <= latest_start:
+                    raise ValueError(f"Recorded crop start is invalid for {sample.sample_id}")
+            conditions = {"start": start, "length": content, "window": self.window, "source_length": full}
+            if reproduction is not None and reproduction[index] != conditions:
+                raise ValueError(f"Recorded crop lengths are invalid for {sample.sample_id}")
+            pad = (0, self.window - content)
+            clean_rows.append(torch.nn.functional.pad(clean[start:start + content], pad))
+            noisy_rows.append(torch.nn.functional.pad(noisy[start:start + content], pad))
+            references.append(clean)
+            spans.append((start, content, self.window, full))
+            actual.append(conditions)
+        return TransformResult(WaveBatch(torch.stack(clean_rows), torch.stack(noisy_rows), references, spans), actual)
 
 
 if __name__ == "__main__":

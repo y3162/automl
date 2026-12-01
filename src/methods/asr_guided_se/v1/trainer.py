@@ -8,29 +8,33 @@ from contextlib import nullcontext
 import numpy as np
 import torch
 
+from automl.experiment.config import Components
+from automl.experiment.errors import TrainingUsageError
 from automl.experiment.runtime import Interrupted
-from automl.trainer import Trainer
+from automl.trainer import Trainer, optional_stop_checkpoint
 
-from .data import VoiceBankPairs, WaveBatch, crop_batch
+from .data import VoiceBankPairs, WaveBatch, WaveCrop
 from .loss import discriminator_loss, frame_denominators, generator_loss, guidance_labels
-from .model import SpeechEnhancementModel, load_tensors, save_tensors
+from .model import SpeechEnhancementModel, load_tensors, require_finite_state, save_tensors
 from .random import mix_seed, seed_training_stream, set_determinism
 
 
 class GANUpdate:
-    def __init__(self, model, *, learning_rate=0.0002, gamma=0.99, valid_frame_aggregation=False, grad_clip=None, replicas=()):
+    def __init__(self, model, *, learning_rate=0.0002, gamma=0.99, valid_frame_aggregation=False, grad_clip=None,
+                 replicas=(), prepare_recognizers=True):
         self.model = model
         self.valid_frame_aggregation = valid_frame_aggregation
         self.grad_clip = grad_clip
         self.models = (model, *replicas)
         self.by_device = {next(m.generator.parameters()).device: m for m in self.models}
         self.recognizers = {}
-        for replica in self.models:
-            if replica.guidance.uses_asr:
-                asr = replica.generator.recognizer()
-                if replica.guidance.tdt_loss_enabled:
-                    asr.enable_tdt_loss()
-                self.recognizers[next(replica.generator.parameters()).device] = asr
+        if prepare_recognizers:
+            for replica in self.models:
+                if replica.guidance.uses_asr:
+                    asr = replica.generator.recognizer()
+                    if replica.guidance.tdt_loss_enabled:
+                        asr.enable_tdt_loss()
+                    self.recognizers[next(replica.generator.parameters()).device] = asr
         self._broadcast(("generator", "mrd", "cqt"))
         adamw = dict(lr=learning_rate, betas=(0.8, 0.99), weight_decay=0.01)
         self.optim_g = torch.optim.AdamW(model.generator.parameters(), **adamw)
@@ -187,8 +191,25 @@ class GANUpdate:
         })
 
     def restore_training(self, state, device):
-        for key in ("optim_g", "optim_d", "scheduler_g", "scheduler_d"):
-            getattr(self, key).load_state_dict(state[key])
+        for key in ("optim_g", "optim_d"):
+            optimizer = getattr(self, key)
+            optimizer.load_state_dict(state[key])
+            for parameter, moments in optimizer.state.items():
+                if not isinstance(parameter, torch.Tensor):
+                    raise ValueError(f"{key} has state for an unknown parameter")
+                for name in ("exp_avg", "exp_avg_sq"):
+                    moment = moments.get(name)
+                    if not isinstance(moment, torch.Tensor) or moment.shape != parameter.shape:
+                        raise ValueError(f"{key} {name} shape does not match its parameter")
+                step = moments.get("step")
+                if not isinstance(step, torch.Tensor) or step.numel() != 1 or step.item() < 0:
+                    raise ValueError(f"{key} step must be a nonnegative scalar")
+        for key in ("scheduler_g", "scheduler_d"):
+            scheduler = getattr(self, key)
+            saved = state[key]
+            if any(field not in saved for field in ("gamma", "base_lrs", "last_epoch", "_step_count", "_last_lr")):
+                raise ValueError(f"{key} is missing continuation fields")
+            scheduler.load_state_dict(saved)
         random.setstate(state["python"])
         np.random.set_state(state["numpy"])
         torch.set_rng_state(state["torch"])
@@ -199,11 +220,10 @@ class GANUpdate:
 class GuidedSEMambaPPTrainer(Trainer):
     supports_resume = True
 
-    checks_legacy_environment = True
 
     def __init__(self, epochs=100, max_steps=None, batch_size=8, micro_batch_size=8, window=48000,
                  seed=42, device="cuda", learning_rate=0.0002, gamma=0.99, grad_clip=None,
-                 valid_frame_aggregation=False, save_every=None, selection_metric=None):
+                 valid_frame_aggregation=False, save_every=None, selection_metric=None, train_split="train"):
         self.epochs, self.max_steps = epochs, max_steps
         self.batch_size, self.micro_batch_size, self.window = batch_size, micro_batch_size, window
         self.devices = [torch.device(d) for d in (device if isinstance(device, list) else [device])]
@@ -211,6 +231,7 @@ class GuidedSEMambaPPTrainer(Trainer):
         self.learning_rate, self.gamma, self.grad_clip = learning_rate, gamma, grad_clip
         self.valid_frame_aggregation = valid_frame_aggregation
         self.save_every, self.selection_metric = save_every, selection_metric
+        self.train_split = train_split
 
     @classmethod
     def resolve_settings(cls, settings, root):
@@ -236,6 +257,8 @@ class GuidedSEMambaPPTrainer(Trainer):
             raise ValueError("multi-GPU training needs distinct explicit CUDA devices")
         if not devices or any(d.type not in {"cuda", "cpu"} for d in devices):
             raise ValueError("device must be cpu or cuda")
+        if not isinstance(values["train_split"], str) or not values["train_split"].strip():
+            raise ValueError("train_split must be a nonempty string")
         if values["selection_metric"] not in {None, "wer"}:
             raise ValueError("selection_metric must be wer or null")
         return values
@@ -259,7 +282,7 @@ class GuidedSEMambaPPTrainer(Trainer):
                                           device.index is not None and device.index >= torch.cuda.device_count()):
                 raise ValueError(f"Unavailable CUDA device for speech training: {name}")
 
-    def validate_resume(self, training_state, progress):
+    def _resume_state(self, training_state, progress):
         if set(progress) != {"step", "epoch", "offset"} or any(type(n) is not int or n < 0 for n in progress.values()):
             raise ValueError("Invalid step, epoch or sample offset in speech checkpoint")
         state = load_tensors(training_state)
@@ -267,6 +290,62 @@ class GuidedSEMambaPPTrainer(Trainer):
             raise ValueError("Missing optimizer, scheduler or random state in speech checkpoint")
         if self.device.type == "cuda" and state["cuda"] is None:
             raise ValueError("The checkpoint has no CUDA random state")
+        require_finite_state(state, "training")
+        return state
+
+    def validate_resume(self, training_state, progress):
+        self._resume_state(training_state, progress)
+
+    def _build_update(self, model, replicas=(), *, prepare_recognizers=True):
+        return GANUpdate(model, replicas=replicas, learning_rate=self.learning_rate, gamma=self.gamma,
+                         grad_clip=self.grad_clip, valid_frame_aggregation=self.valid_frame_aggregation,
+                         prepare_recognizers=prepare_recognizers)
+
+    def validate_restored_checkpoint(self, models, training_state, progress):
+        state = self._resume_state(training_state, progress)
+        # Model parameters stay on CPU during validation, including saves from an active CUDA run.
+        # Only the configured device's RNG needs to exercise its native state loader.
+        devices = [self.device] if self.device.type == "cuda" else []
+        python_rng = random.getstate()
+        numpy_rng = np.random.get_state()
+        with torch.random.fork_rng(devices=devices):
+            try:
+                update = self._build_update(models["model"], prepare_recognizers=False)
+                update.restore_training(state, self.device)
+            finally:
+                random.setstate(python_rng)
+                np.random.set_state(numpy_rng)
+
+    def _validation_score(self, context, components, model, step):
+        if "validation" not in components:
+            return None, None
+        previous_evaluation = context.last_evaluation
+        try:
+            report = context.evaluate(components, model, component="validation", progress={"step": step})
+        except Interrupted:
+            raise
+        except Exception as exc:
+            evaluation_id = context.last_evaluation
+            context.log("validation_unavailable", step=step, reason=str(exc) or type(exc).__name__,
+                        evaluation_id=evaluation_id if evaluation_id != previous_evaluation else None)
+            return None, None
+        if not report["complete"]:
+            context.log("validation_unavailable", step=step, reason="Validation did not complete",
+                        evaluation_id=context.last_evaluation)
+            return None, None
+        if self.selection_metric is None:
+            return None, None
+        score = report.get(self.selection_metric)
+        if type(score) not in (int, float) or not math.isfinite(score):
+            context.log("validation_unavailable", step=step, reason=f"Missing finite {self.selection_metric} score",
+                        evaluation_id=context.last_evaluation)
+            return None, None
+        metric = dict(name=self.selection_metric, direction="min", evaluation_id=context.last_evaluation,
+                      split=report.get("split"), dataset_version=report.get("dataset_version"),
+                      selection_uses_test=report.get("test_material"), independent=False)
+        if report.get("inference_mode") is not None:
+            metric["inference_mode"] = report["inference_mode"]
+        return score, metric
 
     def train(self, components, context, *, start_method):
         cuda = self.device.type == "cuda"
@@ -274,19 +353,23 @@ class GuidedSEMambaPPTrainer(Trainer):
         if cuda and self.device.index is not None:
             torch.cuda.set_device(self.device)
         version, dataset = context.open_dataset(components)
-        ids = dataset.sample_ids("train")
+        ids = dataset.sample_ids(self.train_split)
         if not ids:
             raise ValueError("The training split is empty")
+        crop_config = {"components": {"wave_crop": {
+            "implementation": f"{WaveCrop.__module__}.{WaveCrop.__qualname__}",
+            "settings": WaveCrop.resolve_settings({"window": self.window, "seed": self.seed}, components.root),
+        }}}
+        crop = Components(crop_config, components.root, source_id=components.source_id).create("wave_crop", WaveCrop)
         model = context.prepare_model(components).to(self.device)
         replicas = [components.create("model", SpeechEnhancementModel, mode="new").to(d) for d in self.devices[1:]]
-        update = GANUpdate(model, replicas=replicas, learning_rate=self.learning_rate, gamma=self.gamma, grad_clip=self.grad_clip,
-                           valid_frame_aggregation=self.valid_frame_aggregation)
+        update = self._build_update(model, replicas)
         seed_training_stream(self.seed, cuda=cuda)
         step = epoch = offset = position = 0
         if start_method == "resume":
             initial = context.initial_states()
-            self.validate_resume(initial["training"], initial["progress"])
-            update.restore_training(load_tensors(initial["training"]), self.device)
+            state = self._resume_state(initial["training"], initial["progress"])
+            update.restore_training(state, self.device)
             step, epoch, offset = (initial["progress"][k] for k in ("step", "epoch", "offset"))
             if offset > len(ids):
                 raise ValueError("Checkpoint sample offset exceeds training split size")
@@ -294,6 +377,10 @@ class GuidedSEMambaPPTrainer(Trainer):
         def states():
             return dict(model_state=model.state_dict(), training_state=update.training_state(self.device),
                         progress=dict(step=step, epoch=epoch, offset=offset))
+
+        def save_at_stop():
+            with optional_stop_checkpoint(context, usage_range=position, step=step, epoch=epoch, offset=offset):
+                context.save_checkpoint(**states(), usage_range=position, reuse_identical=True)
 
         context.start_training(**states())
         latest = None
@@ -303,43 +390,46 @@ class GuidedSEMambaPPTrainer(Trainer):
             order = torch.randperm(len(ids), generator=torch.Generator().manual_seed(epoch)).tolist()
             while offset < len(ids) and (self.max_steps is None or step < self.max_steps):
                 if context.stop_requested():
-                    context.save_checkpoint(**states(), usage_range=position, reuse_identical=True)
+                    save_at_stop()
                     raise Interrupted("Speech training stopped between optimizer updates")
                 batch_ids = [ids[base_order[i]] for i in order[offset:offset + self.batch_size]]
                 # Assign disjoint slices of the one shuffled logical batch. A short
                 # last batch never repeats a sample to fill a device.
                 chunk = min(self.micro_batch_size, math.ceil(len(batch_ids) / len(self.devices)))
-                batches = [crop_batch([dataset.get_sample(i) for i in batch_ids[j:j + chunk]],
-                                      self.window, self.seed, epoch, self.devices[(j // chunk) % len(self.devices)])
-                           for j in range(0, len(batch_ids), chunk)]
+                samples = [dataset.get_sample(sample_id) for sample_id in batch_ids]
+                cropped, stage = crop.apply_stage((samples, epoch), input={
+                    "dataset_version": version, "sample_ids": batch_ids,
+                })
+                batches = []
+                for offset_in_batch in range(0, len(batch_ids), chunk):
+                    cut = slice(offset_in_batch, offset_in_batch + chunk)
+                    device = self.devices[(offset_in_batch // chunk) % len(self.devices)]
+                    batches.append(WaveBatch(cropped.clean[cut].to(device), cropped.noisy[cut].to(device),
+                                             cropped.references[cut], cropped.spans[cut]))
                 metrics = update.step(batches, accumulation=len(batches))
                 step += 1
                 position += 1
                 offset += len(batch_ids)
                 context.add(usage_id=str(step), position=position, batch_id=step, dataset_version=version,
-                            split="train", sample_ids=batch_ids,
-                            details={"epoch": epoch, "spans": [s for batch in batches for s in batch.spans]})
+                            split=self.train_split, sample_ids=batch_ids,
+                            details={"epoch": epoch, "transform_stages": [stage]})
                 context.log("training_progress", step=step, epoch=epoch, **metrics)
                 latest = None
                 if self.save_every and step % self.save_every == 0 and offset < len(ids):
-                    latest = context.save_checkpoint(**states(), usage_range=position)
+                    try:
+                        latest = context.save_checkpoint(**states(), usage_range=position)
+                    except TrainingUsageError:
+                        raise
+                    except Exception as exc:
+                        context.log("intermediate_checkpoint_save_error", step=step, epoch=epoch,
+                                    reason=str(exc) or type(exc).__name__)
             if offset < len(ids):
                 break
-            metric = score = None
-            if "validation" in components:
-                try:
-                    report = context.evaluate(components, model, component="validation", progress={"step": step})
-                except Interrupted:
-                    context.save_checkpoint(**states(), usage_range=position, reuse_identical=True)
-                    raise
-                if not report["complete"]:
-                    raise ValueError("Speech validation did not complete")
-                if self.selection_metric:
-                    score = report[self.selection_metric]
-                    split = report.get("split")
-                    metric = dict(name=self.selection_metric, direction="min", evaluation_id=context.last_evaluation,
-                                  split=split, dataset_version=report.get("dataset_version"),
-                                  selection_uses_test=split == "test", independent=False)
+            try:
+                score, metric = self._validation_score(context, components, model, step)
+            except Interrupted:
+                save_at_stop()
+                raise
             update.end_epoch()
             epoch += 1
             offset = 0
@@ -348,6 +438,12 @@ class GuidedSEMambaPPTrainer(Trainer):
                 break
         if latest is None:
             latest = context.save_checkpoint(**states(), usage_range=position, reuse_identical=True)
-        if self.selection_metric and epoch and "validation" in components:
-            latest, _ = context.best_checkpoint(direction="min")
-        return {"checkpoint": latest, "step": step, "epoch": epoch, "usage_range": position}
+        result = {"step": step, "epoch": epoch, "usage_range": position, "required_checkpoint": latest}
+        if self.selection_metric is None:
+            return {**result, "checkpoint": latest}
+        best = context.best_checkpoint(direction="min", metric=self.selection_metric)
+        if best is None:
+            return {**result, "checkpoint": None, "evaluation_disposition": "skipped",
+                    "evaluation_reason": f"No retained checkpoint received a completed {self.selection_metric} score"}
+        selected, _ = best
+        return {**result, "checkpoint": selected}

@@ -61,8 +61,8 @@ class StopAfterTwoImages:
     def evaluate(self, components, context, model, *, predictions=None):
         record = context.record_result
 
-        def record_then_stop(result_id, target, value):
-            record(result_id, target, value)
+        def record_then_stop(result_id, target, value, **provenance):
+            record(result_id, target, value, **provenance)
             if result_id == "test/1":
                 Experiment(context.store.root, source=components.root).stop(context.run_id)
 
@@ -79,7 +79,7 @@ class StoppingAdversarialEvaluation(StopAfterTwoImages, AdversarialEvaluation):
 
 
 class InvalidFinalCheckpoint:
-    """Publish an incompatible training state with a valid file checksum and usage commit."""
+    """Offer an incompatible training state at the required final checkpoint."""
 
     def train(self, components, context, *, start_method):
         if start_method == "new":
@@ -105,3 +105,18 @@ class MissingGANNoiseState(InvalidFinalCheckpoint, AdversarialTrainer):
     def change_final_state(self, snapshot):
         if snapshot["progress"]["step"] == self.steps:
             del snapshot["training_state"]["rng"]
+
+
+class LegacyCheckpointWriter:
+    """Exercise recovery of an old checkpoint accepted without semantic validation."""
+
+    def validate_checkpoint(self, training_state, progress):
+        pass
+
+
+class LegacyPendingBeforeFirstEpoch(LegacyCheckpointWriter, PendingBeforeFirstEpoch):
+    pass
+
+
+class LegacyMissingGANNoiseState(LegacyCheckpointWriter, MissingGANNoiseState):
+    pass

@@ -1,8 +1,11 @@
 """Regression values from the audio-db CPU reference GAN update."""
 
+import json
+import random
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -14,9 +17,9 @@ from methods.asr_guided_se.v1 import semambapp
 from methods.asr_guided_se.v1.data import WaveBatch
 from methods.asr_guided_se.v1.error_mask import centered_token_ids, crop_error_mask
 from methods.asr_guided_se.v1.loss import frame_weight_and_valid, weighted_mean
-from methods.asr_guided_se.v1.model import SpeechEnhancementModel, load_tensors
+from methods.asr_guided_se.v1.model import SpeechEnhancementModel, load_tensors, save_tensors
 from methods.asr_guided_se.v1.parakeet import checkpoint_features, checkpoint_subsampling
-from methods.asr_guided_se.v1.trainer import GANUpdate
+from methods.asr_guided_se.v1.trainer import GANUpdate, GuidedSEMambaPPTrainer
 
 
 class FrozenFixture(torch.nn.Module):
@@ -55,6 +58,55 @@ def test_training_config_selects_the_versioned_backbone():
     assert component.resolve_settings({}, root)["backbone"] == settings["backbone"]
     with pytest.raises(ValueError, match="Unknown speech backbone"):
         component.resolve_settings({"backbone": "unknown"}, root)
+
+
+@pytest.mark.parametrize("value", [-1, False, True, 0.0, 1.5, "2"])
+def test_invalid_num_tfmamba_rejected_before_acceptance_and_at_construction(value, tmp_path):
+    architecture = {"num_tfmamba": value}
+    with pytest.raises(ValueError, match="num_tfmamba"):
+        SpeechEnhancementModel.resolve_settings({"architecture": architecture}, tmp_path)
+    with pytest.raises(ValueError, match="num_tfmamba"):
+        SpeechEnhancementModel(architecture)
+    with pytest.raises(ValueError, match="num_tfmamba"):
+        semambapp.SEMambaPP(architecture)
+
+
+@pytest.mark.parametrize("value", [3.0, 3.9, True, "3"])
+@pytest.mark.parametrize("field", ["hid_feature", "d_state", "d_conv", "expand", "mrd_channels", "cqt_channels",
+                                   "mrd_resolutions", "cqt_hops", "cqt_octaves", "cqt_bins_per_octave"])
+def test_discrete_architecture_fields_reject_coercion(field, value, tmp_path):
+    if field == "mrd_resolutions":
+        value = [[512, value, 240]]
+    elif field in {"cqt_hops", "cqt_octaves", "cqt_bins_per_octave"}:
+        value = [value] * 3
+    with pytest.raises(ValueError, match=field):
+        SpeechEnhancementModel.resolve_settings({"architecture": {field: value}}, tmp_path)
+
+
+def test_resolved_discriminator_architecture_matches_built_modules(tmp_path):
+    architecture = {"hid_feature": 4, "num_tfmamba": 0, "mrd_resolutions": [[512, 50, 240]], "mrd_channels": 3,
+                    "cqt_hops": [128], "cqt_octaves": [2], "cqt_bins_per_octave": [12], "cqt_channels": 4}
+    settings = SpeechEnhancementModel.resolve_settings({"architecture": architecture}, tmp_path)
+    recorded = json.loads(json.dumps(settings))
+    assert {field: recorded["architecture"][field] for field in architecture} == architecture
+    model = SpeechEnhancementModel(**recorded)
+    mrd, = model.mrd.discriminator.discriminators
+    cqt, = model.cqt.discriminator.discriminators
+    assert mrd.resolution == (512, 50, 240)
+    assert mrd.convs[0].out_channels == 3
+    assert (cqt.hop_length, cqt.n_octaves, cqt.bins_per_octave, cqt.convs[0].out_channels) == (128, 2, 12, 4)
+
+
+@pytest.mark.parametrize(("overrides", "expected"), [({}, 4), ({"num_tfmamba": 0}, 0), ({"num_tfmamba": 2}, 2)])
+def test_num_tfmamba_matches_network_structure(overrides, expected, tmp_path):
+    settings = SpeechEnhancementModel.resolve_settings(
+        {"architecture": {"hid_feature": 8, "d_state": 2, **overrides}}, tmp_path)
+    architecture = semambapp.Architecture(**settings["architecture"])
+    network = semambapp.SEMambaPP(architecture.network())
+    assert len(network.TSMamba) == architecture.num_tfmamba == expected
+    assert network.dense_encoder.dense_conv_1[0].weight.numel() > 0
+    assert network.mask_decoder.mask_conv[0].weight.numel() > 0
+    assert network.phase_decoder.phase_conv[0].weight.numel() > 0
 
 
 def test_reference_gan_update_with_accumulation():
@@ -98,6 +150,26 @@ def test_reference_gan_update_with_accumulation():
         for name in state:
             torch.testing.assert_close(getattr(restored, name).state_dict(), getattr(model, name).state_dict(),
                                        rtol=0, atol=0)
+
+        trainer = GuidedSEMambaPPTrainer(device="cpu")
+        models = {"model": restored}
+        progress = {"step": 1, "epoch": 1, "offset": 0}
+        python_rng, numpy_rng, torch_rng = random.getstate(), np.random.get_state(), torch.get_rng_state()
+        trainer.validate_restored_checkpoint(models, save_tensors(training_state), progress)
+        assert random.getstate() == python_rng
+        observed_numpy = np.random.get_state()
+        assert (observed_numpy[0], observed_numpy[2:]) == (numpy_rng[0], numpy_rng[2:])
+        np.testing.assert_array_equal(observed_numpy[1], numpy_rng[1])
+        torch.testing.assert_close(torch.get_rng_state(), torch_rng, rtol=0, atol=0)
+
+        moments = next(iter(training_state["optim_g"]["state"].values()))
+        moments["exp_avg"] = torch.zeros(moments["exp_avg"].numel() + 1)
+        with pytest.raises(ValueError, match="optim_g exp_avg shape"):
+            trainer.validate_restored_checkpoint(models, save_tensors(training_state), progress)
+
+        state["generator"]["generator.asr_fuse.bias"][0] = torch.nan
+        with pytest.raises(ValueError, match="Non-finite checkpoint tensor generator"):
+            restored.load_state_dict(state)
     finally:
         torch.set_num_threads(threads)
 

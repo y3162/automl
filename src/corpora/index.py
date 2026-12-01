@@ -65,42 +65,39 @@ def _publish(database, name, staged, link, source):
                         raise ValueError(f"Published corpus index differs from prepared {name}")
 
 
-def _location(db, name, link, *, retained=False):
+def _location(db, name, link):
     source = link.resolve(strict=True)
     if not db.execute("SELECT 1 FROM information_schema.tables WHERE table_name='corpus_locations'").fetchone():
-        if retained:
-            return source
         raise ValueError(f"Unverified {name} index. Rebuild with setup-data")
     row = db.execute("SELECT source FROM corpus_locations WHERE name=?", [name]).fetchone()
-    if row is None and retained:
-        return source
     if row != (str(source),):
         raise ValueError(f"Corpus link and index disagree for {name}. Rebuild with setup-data")
     return source
 
 
 @contextmanager
-def open_corpus(project, name, *, retained=False, legacy_name=None):
-    """Read derived rows and bind their concrete source while publication is excluded."""
+def open_corpus(project, name, *, retained=False):
+    """Use index rows and their matching source inside the context.
+
+    In retained mode, callers supply paths and identities from a fixed version.
+    Bind the installed source without consulting the rebuildable index.
+    """
     if name not in CATALOG:
         raise ValueError(f"Unknown audio corpus {name}")
     database = project / INDEX
-    with corpus_lock(database.parent, name), (database.parent / ".corpus-index.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)
-        link = project / "data/corpora" / name
-        legacy = link.parent / legacy_name if legacy_name else link
-        if retained and not database.exists():
-            yield None, (link if link.exists() else legacy).resolve(strict=not legacy_name)
-        else:
+    link = project / "data/corpora" / name
+    with corpus_lock(database.parent, name):
+        if retained:
+            try:
+                source = link.resolve(strict=True)
+            except FileNotFoundError:
+                raise FileNotFoundError(f"Missing mounted corpus {name!r}") from None
+            yield None, source
+            return
+        with (database.parent / ".corpus-index.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
             with duckdb.connect(str(database), read_only=True) as db:
-                if retained and legacy_name and not link.exists():
-                    # A retained, hash-checked manifest may predate managed links.
-                    metadata = db.execute("SELECT 1 FROM information_schema.tables "
-                                          "WHERE table_name='corpus_locations'").fetchone()
-                    if not metadata or not db.execute("SELECT 1 FROM corpus_locations WHERE name=?", [name]).fetchone():
-                        yield None, legacy.resolve()
-                        return
-                yield db, _location(db, name, link, retained=retained)
+                yield db, _location(db, name, link)
 
 
 def _setup_corpus(project, name, directory, readers):

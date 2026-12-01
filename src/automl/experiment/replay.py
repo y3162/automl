@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-import importlib.metadata
 import json
 import os
-import platform
 import re
 import shutil
+import site
 import stat
 import subprocess
 import sys
@@ -17,6 +16,7 @@ import sysconfig
 import tempfile
 import zipfile
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -24,6 +24,7 @@ import yaml
 from automl.dataset.catalog import retain_blob
 from automl.paths import sync_path, work_directory
 
+from .dependencies import compare_environment, environment as _environment
 from .errors import ExperimentError
 
 
@@ -132,11 +133,27 @@ def capture_source(root: Path | str, source: Path | str, *, staging_directory=No
         staging.unlink(missing_ok=True)
 
 
-def _archive_path(root: Path, source_id: str) -> Path:
+@contextmanager
+def source_publication(root: Path, *, exclusive=False):
+    """Coordinate Dataset source publication with explicit source collection."""
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".sources.lock").open("a+") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH)
+        except BlockingIOError as exc:
+            raise ExperimentError("invalid_request", "Dataset source publication is active") from exc
+        yield
+
+
+@contextmanager
+def _source_archive(root: Path, source_id: str):
     path = root / "sources" / (_check_digest(source_id) + ".zip")
-    if _digest(path) != source_id:
-        raise ValueError(f"Source archive does not match its SHA-256: {source_id}")
-    return path
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != source_id:
+            raise ValueError(f"Source archive does not match its SHA-256: {source_id}")
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as bundle:
+            yield bundle
 
 
 def _archive_files(bundle: zipfile.ZipFile):
@@ -153,6 +170,14 @@ def _archive_files(bundle: zipfile.ZipFile):
 
 def _work_directory(root: Path) -> Path:
     return work_directory(root, fallback=root.parent / "work" / root.name) / "automl-source"
+
+
+def source_id_for_tree(root: Path, tree: Path) -> str | None:
+    """Find the source address of a published physical import tree."""
+    work = _work_directory(root.resolve())
+    if tree.parent.parent == work / "generations" and tree.name.startswith("tree-"):
+        return _check_digest(tree.parent.name)
+    return None
 
 
 def _matches(directory: Path, bundle: zipfile.ZipFile, entries: list[zipfile.ZipInfo]) -> bool:
@@ -177,32 +202,56 @@ def _matches(directory: Path, bundle: zipfile.ZipFile, entries: list[zipfile.Zip
     return True
 
 
+def verify_source_tree(root: Path | str, source_id: str, tree: Path) -> None:
+    """Check the physical generation this consumer used, without refreshing it."""
+    try:
+        with _source_archive(Path(root), source_id) as bundle:
+            if not _matches(tree, bundle, list(_archive_files(bundle))):
+                raise ValueError("Frozen extraction differs from the source archive")
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
+        raise ExperimentError("source_inconsistency", str(error), source_id=source_id) from error
+
+
+def _publish_tree(directory: Path, bundle: zipfile.ZipFile, entries) -> Path:
+    tree = Path(tempfile.mkdtemp(dir=directory, prefix="tree-"))
+    try:
+        for entry in entries:
+            path = tree / entry.filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(entry) as inp, path.open("xb") as out:
+                shutil.copyfileobj(inp, out)
+            path.chmod((entry.external_attr >> 16) & 0o555)
+        with tempfile.NamedTemporaryFile(dir=directory, mode="w", delete=False) as stream:
+            pointer = Path(stream.name)
+            try:
+                stream.write(tree.name)
+                stream.flush()
+                os.replace(pointer, directory / "current")
+            finally:
+                pointer.unlink(missing_ok=True)
+        return tree
+    except BaseException:
+        shutil.rmtree(tree, ignore_errors=True)
+        raise
+
+
 def restore_source(root: Path | str, source_id: str) -> Path:
-    """Return a verified import tree rebuilt solely from the transferable store."""
+    """Return a verified generation whose path will remain stable for its consumers."""
     root = Path(root).resolve()
     try:
-        archive = _archive_path(root, source_id)
-        work = _work_directory(root)
-        work.mkdir(parents=True, exist_ok=True)
-        target = work / source_id
-        with (work / (source_id + ".lock")).open("a") as lock, zipfile.ZipFile(archive) as bundle:
+        directory = _work_directory(root) / "generations" / _check_digest(source_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / "lock").open("a") as lock, _source_archive(root, source_id) as bundle:
             fcntl.flock(lock, fcntl.LOCK_EX)
             entries = list(_archive_files(bundle))
-            if _matches(target, bundle, entries):
-                return target
-            with tempfile.TemporaryDirectory(dir=work) as stage:
-                tree = Path(stage) / "source"
-                tree.mkdir()
-                for entry in entries:
-                    path = tree / entry.filename
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with bundle.open(entry) as inp, path.open("xb") as out:
-                        shutil.copyfileobj(inp, out)
-                    path.chmod((entry.external_attr >> 16) & 0o777)
-                if target.exists() or target.is_symlink():
-                    target.rename(Path(stage) / "previous")
-                tree.rename(target)
-        return target
+            try:
+                name = (directory / "current").read_text()
+                if re.fullmatch(r"tree-[a-z0-9_]+", name) and _matches(directory / name, bundle, entries):
+                    return directory / name
+            except (OSError, UnicodeError):
+                pass
+            # Existing consumers keep the physical tree they were given.
+            return _publish_tree(directory, bundle, entries)
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         raise ExperimentError("invalid_config", f"Cannot restore project source: {error}",
                               source_id=source_id) from error
@@ -212,24 +261,18 @@ def process_environment(code_project: Path | str, *, root: Path | str | None = N
     """Import only the frozen project and venv dependencies in a python -S child."""
     code = Path(code_project).resolve()
     dependencies = sysconfig.get_paths()
-    paths = (str(code / "src"), str(code), dependencies["purelib"], dependencies["platlib"])
+    packages = [dependencies["purelib"], dependencies["platlib"]]
+    # A nested Python <3.14 -S worker reports the base prefix. Its
+    # executable still identifies the venv that the parent selected.
+    venv = Path(sys.executable).absolute().parent.parent
+    if (venv / "pyvenv.cfg").is_file():
+        packages = site.getsitepackages([str(venv)])
+    paths = (str(code / "src"), str(code), *packages)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(dict.fromkeys(paths)),
                PYTHONSAFEPATH="1", PYTHONDONTWRITEBYTECODE="1")
     if root is not None:
         env["AUTOML_STORE"] = str(Path(root).resolve())
     return env
-
-
-def _environment(packages=()) -> dict[str, str | None]:
-    versions = {"python": platform.python_version(), "implementation": platform.python_implementation()}
-    for package in sorted(set(packages) | {"numpy", "PyYAML"}):
-        if package in ("python", "implementation"):
-            continue
-        try:
-            versions[package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            versions[package] = None
-    return versions
 
 
 def _retain_input(directory: Path, record: Mapping, project: Path, staging_directory) -> dict:
@@ -239,9 +282,9 @@ def _retain_input(directory: Path, record: Mapping, project: Path, staging_direc
 
 
 def build_manifest(source_id: str, config: Mapping, inputs: Sequence[Mapping] | None = None,
-                   *, root: Path | str | None = None, source: Path | str | None = None, dependencies=(),
+                   *, root: Path | str | None = None, source: Path | str | None = None, environment=None,
                    staging_directory=None) -> dict:
-    """Pin the validated config, input blobs, dependency versions, and exact code."""
+    """Pin the validated config, input blobs, admission environment and exact code."""
     retained = []
     try:
         if inputs:
@@ -250,15 +293,16 @@ def build_manifest(source_id: str, config: Mapping, inputs: Sequence[Mapping] | 
             directory = Path(root) / "inputs"
             directory.mkdir(parents=True, exist_ok=True)
             retained = [_retain_input(directory, record, Path(source), staging_directory) for record in inputs]
-        environment = _environment(dependencies)
-        if missing := [name for name, version in environment.items() if version is None]:
+        env = _environment() if environment is None else dict(environment)
+        if missing := [name for name, version in env.items() if version is None]:
             raise ValueError(f"Missing required dependencies: {missing}")
         return {
             "version": 1,
             "source_id": _check_digest(source_id),
             "config_sha256": hashlib.sha256(_json_bytes(config)).hexdigest(),
             "inputs": retained,
-            "environment": environment,
+            "environment": env,
+            **({"environment_basis": "admission"} if environment is not None else {}),
         }
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ExperimentError("invalid_config", f"Cannot record replay conditions: {error}") from error
@@ -284,16 +328,32 @@ def write_manifest(root: Path | str, run_id: str, manifest: Mapping) -> None:
         path.unlink(missing_ok=True)
 
 
-def read_manifest(root: Path | str, run_id: str) -> dict | None:
+def read_manifest(root: Path | str, run_id: str) -> dict:
     path = _run_directory(root, run_id) / "replay.json"
     try:
         data = json.loads(path.read_bytes())
         if not isinstance(data, dict):
             raise ValueError("expected JSON object")
+        if type(data.get("version")) is not int or data["version"] != 1:
+            raise ValueError("missing or unsupported format version")
+        for field in ("source_id", "config_sha256"):
+            _check_digest(data[field])
+        if not isinstance(data["inputs"], list):
+            raise ValueError("expected an input list")
+        for item in data["inputs"]:
+            if not isinstance(item, dict) or not isinstance(item.get("component"), str) or not item["component"]:
+                raise ValueError("missing input component")
+            _check_digest(item["sha256"])
+        environment = data["environment"]
+        required = {"python", "implementation", "numpy", "PyYAML"}
+        if not isinstance(environment, dict) or not required.issubset(environment):
+            raise ValueError("missing required dependency environment")
+        if any(not isinstance(version, str) or not version for version in environment.values()):
+            raise ValueError("missing dependency version in recorded environment")
+        if data.get("environment_basis") not in (None, "admission"):
+            raise ValueError("unknown basis for dependency environment")
         return data
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as error:
+    except (OSError, KeyError, ValueError, TypeError) as error:
         raise ExperimentError("invalid_request", f"Unreadable replay manifest: {error}",
                               run_id=run_id) from error
 
@@ -312,6 +372,17 @@ def _verify_versions(root, source_id, source, config, versions):
     return json.loads(result.stdout)
 
 
+def _probe_environment(root, tree, config, recorded):
+    script = Path(__file__).with_name("dependencies.py").resolve()
+    result = subprocess.run([sys.executable, "-S", "-P", str(script)], cwd=tree,
+                            env=process_environment(tree, root=root),
+                            input=_json_bytes({"recorded": recorded, "config": config}),
+                            capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace")[-4096:] or "Dependency checker failed")
+    return json.loads(result.stdout)
+
+
 def accepted_config(root, run_id, manifest, database_config):
     try:
         config = yaml.safe_load((_run_directory(root, run_id) / "config.yaml").read_bytes())
@@ -323,9 +394,68 @@ def accepted_config(root, run_id, manifest, database_config):
         raise ExperimentError("invalid_request", str(exc), run_id=run_id) from exc
 
 
+def accepted_replay(root, record):
+    """Read the source and configuration bound to the accepted run."""
+    run = record["id"]
+    manifest = read_manifest(root, run)
+    if (manifest["source_id"] != record.get("source_id")
+            or manifest_digest(manifest) != record.get("manifest_sha256")):
+        raise ExperimentError("invalid_request", "Missing or inconsistent accepted replay manifest", run_id=run)
+    return manifest, accepted_config(root, run, manifest, record["config"])
+
+
+def record_worker_environment(store, record):
+    """Observe versions in the claimed worker, before executing its plan."""
+    manifest, config = accepted_replay(store.root, record)
+    expected = manifest["environment"]
+    current = _environment(expected)
+    issues = compare_environment(expected, current, config)
+    with store.transaction(write=True) as db:
+        store.update_run(db, record["id"], execution_environment=current)
+        store.event(db, record["id"], "execution_environment_recorded",
+                    {"environment": current, "diagnostics": issues})
+    failures = [issue for issue in issues if issue.get("severity") != "warning"]
+    if failures:
+        raise ExperimentError("invalid_config", "Worker dependency requirements are incompatible", issues=failures)
+
+
+def require_source_execution(record):
+    """Exclude outputs of a process whose actual frozen tree was inconsistent."""
+    failure = record.get("worker_error") or {}
+    if failure.get("code") == "source_inconsistency":
+        raise ExperimentError("source_inconsistency", failure["message"], run_id=record["id"],
+                              source_id=record.get("source_id"))
+
+
+def verify_worker_environment(db, record, *, warn_legacy=False):
+    key = {"run_id": record["id"], "item": "environment"}
+    try:
+        observed = [json.loads(row[0])["environment"] for row in db.execute(
+            "SELECT payload FROM events WHERE run_id=? AND kind='execution_environment_recorded'", (record["id"],),
+        )]
+    except (ValueError, KeyError, TypeError):
+        return [{**key, "reason": "Unreadable worker environment ledger event"}]
+    ledger = record.get("execution_environment")
+    if ledger is not None or observed:
+        if observed != [ledger] or not isinstance(ledger, dict) or any(
+            not isinstance(name, str) or not name
+            or version is None and record["status"] == "succeeded"
+            or version is not None and (not isinstance(version, str) or not version)
+            for name, version in ledger.items()
+        ) or not {"python", "implementation", "numpy", "PyYAML"} <= ledger.keys():
+            return [{**key, "reason": "Worker environment ledger disagrees with its history"}]
+    elif record.get("execution_environment_expected") and record["status"] == "succeeded":
+        return [{**key, "reason": "Successful run is missing its worker environment ledger"}]
+    elif warn_legacy and record.get("pid") is not None and not record.get("execution_environment_expected"):
+        return [{**key, "severity": "warning",
+                 "reason": "This frozen runtime reports its admission environment only"}]
+    return []
+
+
 def verify_replay(root: Path | str, run_id: str, source: Path | str,
                   *, check_environment: bool = True, versions: Mapping | None = None,
-                  expected_manifest: str | None = None, database_config=None, expected_source=None) -> list[dict]:
+                  expected_manifest: str | None = None, database_config=None, expected_source=None,
+                  execution_environment=None) -> list[dict]:
     """Verify portable materials and optionally check the run's logical dataset versions."""
     root = Path(root)
     issues = []
@@ -336,8 +466,6 @@ def verify_replay(root: Path | str, run_id: str, source: Path | str,
     manifest_valid = True
     try:
         manifest = read_manifest(root, run_id)
-        if manifest is None or manifest.get("version") != 1:
-            raise ValueError("Replay manifest is missing or has an unsupported version")
         if expected_manifest is not None:
             actual_manifest = manifest_digest(manifest)
             if actual_manifest != expected_manifest:
@@ -352,8 +480,7 @@ def verify_replay(root: Path | str, run_id: str, source: Path | str,
     try:
         if expected_source is not None and manifest["source_id"] != expected_source:
             raise ValueError("Source differs from the accepted run")
-        archive = _archive_path(root, manifest["source_id"])
-        with zipfile.ZipFile(archive) as bundle:
+        with _source_archive(root, manifest["source_id"]) as bundle:
             list(_archive_files(bundle))
             if bad_entry := bundle.testzip():
                 raise ValueError(f"Corrupted source entry {bad_entry}")
@@ -373,31 +500,29 @@ def verify_replay(root: Path | str, run_id: str, source: Path | str,
     except (TypeError, KeyError, ValueError, OSError, yaml.YAMLError) as error:
         report("config_sha256", error)
 
-    inputs = manifest.get("inputs")
-    if not isinstance(inputs, list):
-        report("inputs", "Missing or malformed input list")
-    else:
-        for record in inputs:
-            try:
-                expected = _check_digest(record["sha256"])
-                actual = _digest(root / "inputs" / expected)
-                if actual != expected:
-                    report("input", "Retained dataset bytes differ", recorded=expected, current=actual,
-                           component=record.get("component"))
-            except (TypeError, KeyError, ValueError, OSError) as error:
-                report("input", error, input=record)
+    for record in manifest["inputs"]:
+        expected = record["sha256"]
+        try:
+            actual = _digest(root / "inputs" / expected)
+            if actual != expected:
+                report("input", "Retained dataset bytes differ", recorded=expected, current=actual,
+                       component=record["component"])
+        except OSError as error:
+            report("input", error, input=record)
 
-    if check_environment:
-        saved = manifest.get("environment")
-        if isinstance(saved, dict):
-            for name, actual in _environment(saved).items():
-                if actual is None:
-                    report(name, "Required dependency is missing", recorded=saved.get(name), current=None)
-                elif saved.get(name) != actual:
-                    report(name, "Dependency environment differs", severity="warning",
-                           recorded=saved.get(name), current=actual)
-        else:
-            report("environment", "Missing dependency environment")
+    if execution_environment is not None and (
+        not isinstance(execution_environment, dict) or execution_environment.keys() != manifest["environment"].keys()
+    ):
+        report("environment", "Worker environment ledger disagrees with the accepted dependency names")
+        return issues
+    if check_environment and source_valid and manifest_valid:
+        saved = manifest["environment"] if execution_environment is None else execution_environment
+        try:
+            tree = restore_source(root, manifest["source_id"])
+            for issue in _probe_environment(root, tree, config if config_valid else {}, saved):
+                report(**issue)
+        except (TypeError, KeyError, ValueError, OSError, ExperimentError) as error:
+            report("environment", error)
         if versions and source_valid and config_valid and manifest_valid:
             try:
                 for issue in _verify_versions(root, manifest["source_id"], source, config, versions):

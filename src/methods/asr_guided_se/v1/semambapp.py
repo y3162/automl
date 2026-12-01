@@ -16,6 +16,18 @@ from .random import mix_seed, seed_model_init
 from .spectral import semamba_mag_phase_istft, semamba_mag_phase_stft
 
 
+def _architecture_integer(name, value, minimum=1):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def _positive_integers(name, values):
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ValueError(f"{name} must be a nonempty sequence of positive integers")
+    return tuple(_architecture_integer(f"{name}[{index}]", value) for index, value in enumerate(values))
+
+
 @dataclass(frozen=True)
 class Architecture:
     hid_feature: int = 48
@@ -33,8 +45,34 @@ class Architecture:
     cqt_bins_per_octave: tuple = (12, 24, 36)
 
     def __post_init__(self):
-        if self.scan_backend not in {"reference", "fused"}:
+        for name in ("hid_feature", "d_state", "d_conv", "expand", "mrd_channels", "cqt_channels"):
+            _architecture_integer(name, getattr(self, name))
+        _architecture_integer("num_tfmamba", self.num_tfmamba, minimum=0)
+        epsilon = self.norm_epsilon
+        if type(epsilon) not in (int, float) or not 0 < epsilon <= torch.finfo(torch.float32).max:
+            raise ValueError("norm_epsilon must be finite and positive")
+        object.__setattr__(self, "norm_epsilon", float(epsilon))
+        if self.scan_backend not in ("reference", "fused"):
             raise ValueError("scan_backend must be reference or fused")
+
+        if not isinstance(self.mrd_resolutions, (tuple, list)) or not self.mrd_resolutions:
+            raise ValueError("mrd_resolutions must be a nonempty sequence of (n_fft, hop, window) triples")
+        resolutions = []
+        for index, resolution in enumerate(self.mrd_resolutions):
+            name = f"mrd_resolutions[{index}]"
+            resolution = _positive_integers(name, resolution)
+            if len(resolution) != 3:
+                raise ValueError(f"{name} must contain n_fft, hop, and window")
+            n_fft, hop, window = resolution
+            if hop > n_fft or window > n_fft:
+                raise ValueError(f"{name} requires hop and window no greater than n_fft")
+            resolutions.append(resolution)
+        object.__setattr__(self, "mrd_resolutions", tuple(resolutions))
+
+        for name in ("cqt_hops", "cqt_octaves", "cqt_bins_per_octave"):
+            object.__setattr__(self, name, _positive_integers(name, getattr(self, name)))
+        if len(self.cqt_hops) != len(self.cqt_octaves) or len(self.cqt_hops) != len(self.cqt_bins_per_octave):
+            raise ValueError("cqt_hops, cqt_octaves, and cqt_bins_per_octave must have the same length")
 
     def network(self):
         return dict(hid_feature=self.hid_feature, num_tfmamba=self.num_tfmamba, d_state=self.d_state,
@@ -423,6 +461,7 @@ class Bottleneck(nn.Module):
 class SEMambaPP(nn.Module):
     def __init__(self, cfg):
         super().__init__()
+        blocks = _architecture_integer("num_tfmamba", cfg['num_tfmamba'], minimum=0)
         channels = cfg['hid_feature']
         bins = cfg['n_fft'] // 2 + 1
         self.dense_encoder = nn.Module()
@@ -433,7 +472,7 @@ class SEMambaPP(nn.Module):
         self.dense_encoder.dense_conv_2 = nn.Sequential(
             nn.Conv2d(channels, channels, (1, 3), stride=(1, 2)),
             nn.InstanceNorm2d(channels, affine=True), nn.PReLU(channels))
-        self.TSMamba = nn.ModuleList([Bottleneck(cfg) for _ in range(cfg['num_tfmamba'])])
+        self.TSMamba = nn.ModuleList([Bottleneck(cfg) for _ in range(blocks)])
         self.mask_decoder = nn.Module()
         self.mask_decoder.dense_block = DenseBlock(channels)
         self.mask_decoder.mask_conv = nn.Sequential(
@@ -494,16 +533,14 @@ class GuidedSEMambaPP(SEMambaPP):
 
     def __init__(self, cfg, encoder_dim: int, encoder_layer: int) -> None:
         super().__init__(cfg)
-        if isinstance(encoder_dim, bool) or int(encoder_dim) < 1:
-            raise ValueError(f"encoder_dim must be positive, got {encoder_dim}")
-        if isinstance(encoder_layer, bool) or int(encoder_layer) < 0:
-            raise ValueError(f"encoder_layer must be >= 0, got {encoder_layer}")
-        channels = int(cfg["hid_feature"])
-        self.asr_proj = nn.Linear(int(encoder_dim), GUIDANCE_DIM)
+        _architecture_integer("encoder_dim", encoder_dim)
+        _architecture_integer("encoder_layer", encoder_layer, minimum=0)
+        channels = cfg["hid_feature"]
+        self.asr_proj = nn.Linear(encoder_dim, GUIDANCE_DIM)
         self.asr_fuse = nn.Conv2d(channels + GUIDANCE_DIM, channels, (1, 1))
         self.register_buffer(
             "encoder_layer_index",
-            torch.tensor(int(encoder_layer), dtype=torch.long),
+            torch.tensor(encoder_layer, dtype=torch.long),
             persistent=True,
         )
 

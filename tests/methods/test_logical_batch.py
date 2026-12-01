@@ -1,5 +1,6 @@
 """Unequal valid lengths, error masks, tail batches and per-resolution denominators."""
 
+import math
 import random
 from types import SimpleNamespace
 
@@ -92,11 +93,18 @@ def run_updates(devices, chunks):
     return metrics, gradients + values, [s.state_dict() for s in (update.scheduler_g, update.scheduler_d)]
 
 
-@pytest.mark.parametrize("parallel", [False, True], ids=["cpu", "two-cuda-devices"])
+def _require_cuda_devices(count):
+    if not torch.cuda.is_available() or torch.cuda.device_count() < count:
+        pytest.fail(f"GPU test environment requires at least {count} CUDA device(s)", pytrace=False)
+
+
+@pytest.mark.parametrize("parallel", [
+    pytest.param(False, id="cpu"),
+    pytest.param(True, marks=pytest.mark.gpu, id="two-cuda-devices"),
+])
 def test_partition_preserves_logical_gan_update(parallel):
-    if parallel and torch.cuda.device_count() < 2:
-        pytest.skip("two CUDA devices required")
     if parallel:
+        _require_cuda_devices(2)
         from methods.asr_guided_se.v1.random import set_determinism
         set_determinism(True, cuda=True)
     devices = ["cuda:0", "cuda:1"] if parallel else ["cpu"]
@@ -107,6 +115,25 @@ def test_partition_preserves_logical_gan_update(parallel):
     for expected, actual in zip(whole[1], parts[1], strict=True):
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
     assert whole[2] == parts[2]
+
+
+def test_logical_gan_update_matches_scalar_magnitude():
+    rng = torch.Generator().manual_seed(97)
+    clean, noisy = [torch.randn(3, 2048, generator=rng) for _ in range(2)]
+    clean[:, 0] = torch.tensor([1., -1., 1.])
+    noisy[:, 0] = 1
+    terms = []
+    weights = []
+    for row, length in enumerate((401, 1391, 2048)):
+        for center in range(0, length + 1, 100):
+            # The middle utterance's clean and noisy tokens differ on four frames.
+            weight = 4 if row == 1 and 100 <= center < 500 else 1
+            terms.append(weight * (float(clean[row, center]) - .43 * float(noisy[row, center])) ** 2)
+            weights.append(weight)
+    assert sum(weights) == 52
+    expected = math.fsum(terms) / 52
+    metrics = run_updates(["cpu"], [(0, 2), (0, 1)])[0]
+    assert metrics[0]["magnitude"] == pytest.approx(expected, rel=2e-5, abs=2e-6)
 
 
 def test_tdt_only_skips_enhanced_recognition_and_retains_targets():
@@ -136,7 +163,7 @@ def test_tdt_cpu_rejected_only_for_training(tmp_path):
     raw = {"plan": ["train"], "components": {
         "model": {"implementation": prefix + ".model.SpeechEnhancementModel", "settings": {
             "guidance": {"tdt_loss_enabled": True}}},
-        "dataset": {"implementation": prefix + ".data.VoiceBankPairs", "settings": {"manifest": str(manifest)}},
+        "dataset": {"implementation": prefix + ".data.VoiceBankPairs", "settings": {"manifest": manifest.name}},
         "trainer": {"implementation": prefix + ".trainer.GuidedSEMambaPPTrainer", "settings": {"device": "cpu"}},
         "evaluator": {"implementation": prefix + ".evaluation.WordErrorRate", "settings": {"device": "cpu"}},
     }}
@@ -145,8 +172,9 @@ def test_tdt_cpu_rejected_only_for_training(tmp_path):
     assert resolve_config({**raw, "plan": ["evaluate"]}, tmp_path)["plan"] == ["evaluate"]
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices required")
+@pytest.mark.gpu
 def test_fused_semambapp_update_across_devices():
+    _require_cuda_devices(2)
     from methods.asr_guided_se.v1.model import SpeechEnhancementModel
     from methods.asr_guided_se.v1.random import set_determinism
 
@@ -179,8 +207,9 @@ def test_fused_semambapp_update_across_devices():
         torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-6)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA fused scan required")
+@pytest.mark.gpu
 def test_ordered_scan_matches_native_mixer_forward_and_gradients():
+    _require_cuda_devices(1)
     from methods.asr_guided_se.v1.semambapp import SelectiveSSM, _fused_mixer, _ordered_fused_mixer
 
     torch.manual_seed(37)
@@ -195,3 +224,148 @@ def test_ordered_scan_matches_native_mixer_forward_and_gradients():
     b = torch.autograd.grad(expected, inputs, upstream)
     for partial, reference in zip(a, b, strict=True):
         torch.testing.assert_close(partial, reference, rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("during_validation", [False, True], ids=["between-updates", "in-validation"])
+def test_speech_safe_stop_retains_usage_when_stop_save_fails(speech_training, monkeypatch, during_validation):
+    from unittest.mock import patch
+
+    from automl.evaluator import Evaluator
+    from automl.experiment import artifacts, engine
+    from automl.experiment.worker import _train
+
+    ids = ("one", "two", "three", "four")
+    context, components, _ = speech_training(train_ids=ids, save_every=None if during_validation else 2)
+    store, run = context.store, context.run_id
+    with store.transaction(write=True) as db:
+        store.update_run(db, run, status="running")
+    original_save = context.save_checkpoint
+
+    def fail_optional_save(**options):
+        if context.stop_requested():
+            with patch.object(artifacts, "_copy_content", side_effect=OSError("full checkpoint disk")):
+                return original_save(**options)
+        return original_save(**options)
+
+    monkeypatch.setattr(context, "save_checkpoint", fail_optional_save)
+    if during_validation:
+        evaluator = components.create("validation", Evaluator)
+        original_measure = evaluator.evaluate
+
+        def stop_in_measure(*args, **kwargs):
+            engine.stop(store, run)
+            return original_measure(*args, **kwargs)
+
+        monkeypatch.setattr(evaluator, "evaluate", stop_in_measure)
+    else:
+        add = context.add
+
+        def stop_after_third_update(**record):
+            add(**record)
+            if record["position"] == 3:
+                engine.stop(store, run)
+
+        monkeypatch.setattr(context, "add", stop_after_third_update)
+    assert _train(context, components) is None
+    (store.root / "runs" / run / "worker.exit").write_text("0")
+    status = engine.status(store, run, reconcile=True)
+    assert status["status"] == status["stages"]["train"] == "interrupted", status
+    history = store.history(run)
+    assert [u["committed"] for u in history["usage"]["records"]] == (
+        [False] * 4 if during_validation else [True, True, False])
+    failure, = [e["payload"] for e in history["events"] if e["kind"] == "checkpoint_failed"]
+    assert failure["reason"] == "full checkpoint disk"
+    assert failure["progress"]["step"] == (4 if during_validation else 3)
+    points = [a for a in history["artifacts"] if a["kind"] == "checkpoint"]
+    assert all(a["id"] != failure["checkpoint_id"] for a in points)
+    if during_validation:
+        assert not points and "No usable checkpoint" in status["resume_reason"]
+        closed = context.history.list_evaluations(run, limit=5)["evaluations"]
+        assert [e["state"] for e in closed] == ["interrupted"]
+    else:
+        point, = points
+        from automl.experiment.state import decode_states
+
+        assert status["resume_availability"] == {"state": "candidate_unverified", "checkpoint_id": point["id"]}
+        with store.transaction() as db:
+            states = decode_states(store.artifacts.read(db, point["id"], "states"))
+        assert states["progress"] == {"step": 2, "epoch": 0, "offset": 2}
+        components.validate_model_state("model", states["models"]["model"])
+
+
+def test_speech_stop_surfaces_missing_training_usage(speech_training, monkeypatch):
+    from automl.experiment import engine
+    from automl.experiment.worker import _train
+
+    context, components, _ = speech_training(train_ids=("one", "two"))
+    with context.store.transaction(write=True) as db:
+        context.store.update_run(db, context.run_id, status="running")
+    # The optimizer returns but the first batch has no matching usage record.
+    monkeypatch.setattr(context, "add", lambda **record: engine.stop(context.store, context.run_id))
+    assert _train(context, components) is None
+    history = context.store.history(context.run_id)
+    assert history["runs"][0]["stages"]["train"] == "failed"
+    assert any(e["kind"] == "training_usage_incomplete" for e in history["events"])
+    assert not any(e["kind"] == "interruption_checkpoint_failed" for e in history["events"])
+
+
+@pytest.mark.parametrize("fail_terminal", [False, True])
+def test_speech_save_failure_keeps_previous_checkpoint(speech_training, monkeypatch, fail_terminal):
+    from unittest.mock import patch
+
+    from automl.experiment import artifacts
+    from automl.experiment.worker import _train
+
+    context, components, _ = speech_training(train_ids=("first", "second", "third"), save_every=1)
+    save = context.save_checkpoint
+
+    def save_with_failure(**options):
+        if options["progress"]["step"] in ({2, 3} if fail_terminal else {2}):
+            with patch.object(artifacts, "_copy_content", side_effect=OSError("full checkpoint disk")):
+                return save(**options)
+        return save(**options)
+
+    monkeypatch.setattr(context, "save_checkpoint", save_with_failure)
+    result = _train(context, components)
+    history = context.store.history(context.run_id)
+    failures = [event["payload"] for event in history["events"] if event["kind"] == "checkpoint_failed"]
+    retained = [item for item in history["artifacts"] if item["kind"] == "checkpoint"]
+    assert [event["progress"]["step"] for event in failures] == ([2, 3] if fail_terminal else [2])
+    assert [item["details"]["progress"]["step"] for item in retained] == ([1] if fail_terminal else [1, 3])
+    assert all(item["checkpoint_state"] == "retained" for item in retained)
+    assert [record["committed"] for record in history["usage"]["records"]] == (
+        [True, False, False] if fail_terminal else [True, True, True])
+    state = history["runs"][0]["stages"]["train"]
+    if fail_terminal:
+        assert result is None and state == "failed"
+    else:
+        assert state == "succeeded" and result["required_checkpoint"] == retained[-1]["id"]
+
+
+def test_speech_stop_reports_failure_to_capture_optional_state(speech_training, monkeypatch):
+    from automl.experiment import engine
+    from automl.experiment.worker import _train
+    from automl.model import Model
+
+    context, components, _ = speech_training()
+    store, run = context.store, context.run_id
+    with store.transaction(write=True) as db:
+        store.update_run(db, run, status="running")
+    start = context.start_training
+    model = components.create("model", Model)
+
+    def cannot_capture():
+        raise OSError("cannot serialize stop state")
+
+    def stop_after_start(*args, **kwargs):
+        start(*args, **kwargs)
+        monkeypatch.setattr(model, "state_dict", cannot_capture)
+        engine.stop(store, run)
+
+    monkeypatch.setattr(context, "start_training", stop_after_start)
+    assert _train(context, components) is None
+    history = store.history(run)
+    assert history["runs"][0]["stages"]["train"] == "interrupted"
+    diagnostic, = [e["payload"] for e in history["events"] if e["kind"] == "interruption_checkpoint_failed"]
+    assert diagnostic["step"] == 0 and diagnostic["reason"] == "cannot serialize stop state"
+    assert history["usage"]["commits"] == []

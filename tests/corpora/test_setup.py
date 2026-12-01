@@ -11,7 +11,7 @@ import pytest
 
 from corpora.catalog import CATALOG
 from corpora.index import INDEX, setup_audio
-from examples.mnist.prepare import FILES, INDEX as MNIST_INDEX
+from examples.mnist.prepare import DEPLOYMENT, IDX_ENV, deployed_files
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -24,7 +24,7 @@ def make_project(tmp_path):
     shutil.copy(REPO / "Makefile", project)
     shutil.copy(REPO / "scripts/setup_data.py", project / "scripts")
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith("CORPUS") and key not in {"MNIST_ROOT", "JOBS", "MAKEFLAGS"}}
+           if not key.startswith(("CORPUS", "MNIST_")) and key not in {"JOBS", "MAKEFLAGS"}}
 
     def make(*options):
         return subprocess.run(["make", "setup-data", f"VENV_PYTHON={sys.executable}", *options],
@@ -33,11 +33,14 @@ def make_project(tmp_path):
     return project, make
 
 
-def test_config_template_matches_audio_catalog():
+def test_config_template_matches_corpus_settings():
     template = (REPO / ".env.example").read_text()
     keys = {line.split("=")[0] for line in template.splitlines() if line.startswith("CORPUS_")}
     assert keys == {variable for variable, _ in CATALOG.values()}
     assert len(keys) == 19
+    assert {line.split("=")[0] for line in template.splitlines() if line.startswith("MNIST_")} == {
+        "MNIST_TRAIN_IMAGES", "MNIST_TRAIN_LABELS", "MNIST_TEST_IMAGES", "MNIST_TEST_LABELS",
+    }
 
 
 def test_make_dispatches_and_rebuilds_only_selected_corpus(make_project, write_audio):
@@ -46,21 +49,22 @@ def test_make_dispatches_and_rebuilds_only_selected_corpus(make_project, write_a
     write_audio(project / "other/noise.wav")
     mnist = project / "digits"
     mnist.mkdir()
-    for images, labels in FILES.values():
-        (mnist / images).write_bytes(struct.pack(">4I", 2051, 1, 28, 28) + bytes(784))
-        (mnist / labels).write_bytes(struct.pack(">2I", 2049, 1) + bytes([2]))
+    for part in ("train", "test"):
+        (mnist / f"{part}_images").write_bytes(struct.pack(">4I", 2051, 1, 28, 28) + bytes(784))
+        (mnist / f"{part}_labels").write_bytes(struct.pack(">2I", 2049, 1) + bytes([2]))
     env = project / ".env"
-    env.write_text('CORPUS_BABBLE="first corpus"\nCORPUS_SSN=other\nCORPUS_MUSAN=\nMNIST_ROOT=digits\n')
+    env.write_text('CORPUS_BABBLE="first corpus"\nCORPUS_SSN=other\nCORPUS_MUSAN=\n' + "".join(
+        f"{key}=digits/{role}\n" for role, key in IDX_ENV.items()))
     result = make("JOBS=2")
     assert result.returncode == 0, result.stderr
-    assert (project / MNIST_INDEX).is_file()
+    assert (project / DEPLOYMENT).is_file()
     links = project / "data/corpora"
-    assert (links / "mnist").resolve() == mnist
+    assert deployed_files(project) == {role: mnist / role for role in IDX_ENV}
     assert (links / "babble").resolve() == project / "first corpus"
     assert not (links / "musan").exists()
 
     write_audio(project / "relocated/new.flac", frames=24)
-    env.write_text("CORPUS_BABBLE=relocated\nCORPUS_SSN=missing\nMNIST_ROOT=missing\n")
+    env.write_text("CORPUS_BABBLE=relocated\nCORPUS_SSN=missing\nMNIST_TRAIN_IMAGES=missing\n")
     for _ in range(2):
         result = make("CORPUS=babble")
         assert result.returncode == 0, result.stderr
@@ -72,7 +76,9 @@ def test_make_dispatches_and_rebuilds_only_selected_corpus(make_project, write_a
 
 
 @pytest.mark.parametrize(("config", "options", "message"), [
-    ("", [], "Set MNIST_ROOT or a CORPUS_*"),
+    ("", [], "Set the four MNIST IDX paths or a CORPUS_*"),
+    ("", ["CORPUS=mnist"], "MNIST_TRAIN_IMAGES"),
+    ("MNIST_TRAIN_IMAGES=missing\n", [], "MNIST_TEST_LABELS"),
     ("", ["CORPUS=librispeech"], "Set CORPUS_LIBRISPEECH"),
     ("", ["CORPUS=wrong"], "Unknown corpus ID"),
     ("CORPUS_WRONG=wrong\n", [], "CORPUS_WRONG"),

@@ -1,5 +1,6 @@
 """AutoML model construction and named module checkpoints for ASR-guided SE v1."""
 
+import math
 from dataclasses import asdict
 from io import BytesIO
 
@@ -30,10 +31,24 @@ def load_tensors(state):
     return torch.load(BytesIO(state), map_location="cpu", weights_only=True)
 
 
-class SpeechEnhancementModel(Model):
-    """Expose the selected backbone's named modules to the trainer and checkpoint store."""
+def require_finite_state(value, name):
+    """Reject a non-finite value in a speech checkpoint's nested state."""
+    if isinstance(value, torch.Tensor):
+        if (value.is_floating_point() or value.is_complex()) and not torch.isfinite(value).all().item():
+            raise ValueError(f"Non-finite checkpoint tensor {name}")
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            require_finite_state(child, f"{name}.{key}")
+    elif isinstance(value, (tuple, list)):
+        for index, child in enumerate(value):
+            require_finite_state(child, f"{name}[{index}]")
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Non-finite checkpoint value {name}")
 
-    checks_legacy_environment = True
+
+class SpeechEnhancementModel(Model):
+    """Own enhancement inference and the selected backbone's named checkpoint modules."""
+
 
     def __init__(self, architecture=None, guidance=None, seed=42, *, backbone="semambapp", asr=None):
         implementation = _backbone(backbone)
@@ -75,6 +90,21 @@ class SpeechEnhancementModel(Model):
             getattr(self, name).to(device)
         return self
 
+    def enhance(self, waveform, sample_rate=16000):
+        """Enhance one noisy mono waveform at its original sample rate and length."""
+        training = self.generator.training
+        self.generator.eval()
+        try:
+            return self.generator.enhance(waveform, sample_rate)
+        finally:
+            self.generator.train(training)
+
+    def recognizer(self, *, device=None):
+        """Return the configured recognizer on the enhancement generator's device."""
+        if device is not None:
+            self.generator.to(device)
+        return self.generator.recognizer()
+
     def state_dict(self):
         return save_tensors({name: getattr(self, name).state_dict() for name in self._module_names})
 
@@ -83,4 +113,6 @@ class SpeechEnhancementModel(Model):
         if set(states) != set(self._module_names):
             raise ValueError(f"Expected checkpoint states for {', '.join(self._module_names)}")
         for name in self._module_names:
-            getattr(self, name).load_state_dict(states[name], strict=True)
+            module = getattr(self, name)
+            module.load_state_dict(states[name], strict=True)
+            require_finite_state(module.state_dict(), name)

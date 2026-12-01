@@ -8,6 +8,7 @@ import math
 import sqlite3
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from automl.experiment import Experiment, ExperimentError
@@ -62,28 +63,63 @@ def _parser() -> argparse.ArgumentParser:
     resume = command("resume", "Resume training on a branch.")
     resume.add_argument("branch", metavar="BRANCH")
     resume.add_argument("--checkpoint", metavar="ID", help="resume from this checkpoint of the last training run")
+    resume.add_argument("--new-branch", action="store_true", help="continue from --checkpoint on a new branch with full training state")
     resume.add_argument("--request-id")
 
+    label = command("label-checkpoint", "Assign a run-local label to a concrete checkpoint.")
+    label.add_argument("run")
+    label.add_argument("label")
+    label.add_argument("checkpoint")
+
     command("stop", "Request a safe stop.").add_argument("run", metavar="RUN")
-    command("status", "Inspect the current run state.").add_argument("run", metavar="RUN")
+    status = command("status", "Inspect the current run state.")
+    status.add_argument("run", metavar="RUN")
+    status.add_argument("--verify-resume", action="store_true", default=argparse.SUPPRESS,
+                        help="exercise the Model and Trainer restore path")
     wait = command("wait", "Wait for a run to finish.")
     wait.add_argument("run", metavar="RUN")
     wait.add_argument("--timeout", metavar="SECONDS", type=_timeout, help="maximum wait in seconds")
 
     command("delete-checkpoint", "Delete a checkpoint.").add_argument("checkpoint_id", metavar="CHECKPOINT_ID")
+    command("cleanup-checkpoint-writes", "Collect staging files of settled checkpoint failures.").add_argument("run")
 
-    decision = command("record-decision", "Record a decision based on an evaluation.")
+    decision = command("record-decision", "Record a decision with references to its evidence.")
     decision.add_argument("run", metavar="RUN")
-    decision.add_argument("evaluation", metavar="EVALUATION")
+    decision.add_argument("evaluation", nargs="?", metavar="EVALUATION")
     decision.add_argument("decision", metavar="DECISION")
     decision.add_argument("--aggregate-id")
     decision.add_argument("--followup-run")
+    decision.add_argument("--evidence", type=json.loads, metavar="JSON", help="ordered array of evidence references")
+    decision.add_argument("--corrects", metavar="DECISION_ID")
     decision.add_argument("--request-id")
 
     history = command("history", "Read branch, run, event and artifact records.", read_only=True)
     history.add_argument("--run")
     history.add_argument("--summary", action="store_true")
     command("verify", "Verify saved data and reproducibility.", read_only=True).add_argument("--run")
+    sources = command("gc-sources", "Inspect or remove unreferenced frozen sources.")
+    sources.add_argument("--quiescent", action="store_true", required=True,
+                         help="confirm that canonical writers remain stopped")
+    sources.add_argument("--apply", action="store_true", help="delete verified unreferenced archives")
+
+    backup = command("backup", "Save a quiescent canonical store and its paired Reader.", read_only=True)
+    backup.add_argument("destination", metavar="BUNDLE")
+    backup.add_argument("--quiescent", action="store_true", required=True,
+                        help="confirm that all canonical writers remain stopped")
+    for name, description in (("check-backup", "Check a backup and its expected point."),
+                              ("restore", "Restore a checked backup into a new or empty store.")):
+        operation = command(name, description, read_only=True)
+        operation.add_argument("bundle", metavar="BUNDLE")
+        expected = operation.add_mutually_exclusive_group()
+        expected.add_argument("--expect", dest="expected", metavar="POINT")
+        expected.add_argument("--expected-manifest", dest="expected", type=Path, metavar="PATH")
+
+    recover = command("recover", "Release an unconfirmed run after a verified external writer fence.")
+    recover.add_argument("run", metavar="RUN")
+    recover.add_argument("--checkpoint", required=True, metavar="ID")
+    recover.add_argument("--reason", required=True)
+    recover.add_argument("--isolation-verifier", required=True, type=Path, metavar="EXECUTABLE")
+    recover.add_argument("--request-id")
 
     for name, description, identifiers in (
         ("list-evaluations", "List the evaluations of a run.", ("run_id",)),
@@ -95,6 +131,7 @@ def _parser() -> argparse.ArgumentParser:
         ("get-aggregate", "Read one aggregate.", ("run_id", "evaluation_id", "aggregate_id")),
         ("read-aggregate-inputs", "Read the direct inputs to an aggregate.", ("run_id", "evaluation_id", "aggregate_id")),
         ("list-uses", "List direct uses of a measurement or aggregate.", ("run_id", "evaluation_id")),
+        ("list-decisions", "List decisions that cite the selected evidence.", ("run_id",)),
     ):
         query = command(name, description, read_only=True)
         for key in identifiers:
@@ -111,19 +148,32 @@ def _parser() -> argparse.ArgumentParser:
             target = query.add_mutually_exclusive_group(required=True)
             target.add_argument("--result-id")
             target.add_argument("--aggregate-id")
+        if name == "list-decisions":
+            query.add_argument("--evaluation-id")
+            query.add_argument("--aggregate-id")
     return parser
 
 
 def _run(arguments: argparse.Namespace) -> tuple[Any, int]:
     options = vars(arguments).copy()
     command = options.pop("command")
-    experiment = Experiment(options.pop("root"), read_only=options.pop("read_only"))
+    root, read_only = options.pop("root"), options.pop("read_only")
+    if command == "check-backup":
+        return Experiment.check_backup(**options), 0
+    if command == "restore":
+        return Experiment.restore_backup(destination=root, **options), 0
+    experiment = Experiment(root, read_only=read_only)
+    if command == "recover":
+        from automl.experiment.disaster import isolation_verifier
+
+        verifier = isolation_verifier(options.pop("isolation_verifier"))
+        return experiment.recover(verify_isolation=verifier, **options), 0
     if command == "wait":
         status = experiment.wait(**options)
         code = {"failed": 1, "accepted": 2, "running": 2}.get(status["status"], 0)
         return status, code
     if command == "status":
-        return experiment.status(options["run"], reconcile=True), 0
+        return experiment.status(options.pop("run"), reconcile=True, **options), 0
 
     operation = getattr(experiment, command.replace("-", "_"))
     result = operation(**options)
@@ -140,12 +190,12 @@ def _run(arguments: argparse.Namespace) -> tuple[Any, int]:
             "initial_checkpoint": run["initial_checkpoint"],
         }, 0
     if command == "resume":
-        return {"run_id": result}, 0
+        return result if isinstance(result, dict) else {"run_id": result}, 0
     if command == "stop":
         return {"run_id": options["run"], "stop_requested": True}, 0
     if command == "record-decision":
         return {"decision_id": result}, 0
-    if command == "verify":
+    if command in {"verify", "gc-sources", "cleanup-checkpoint-writes"}:
         return result, int(bool(result["issues"]) or result.get("ready") is False)
     return result, 0
 

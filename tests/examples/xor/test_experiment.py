@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
 from unittest.mock import patch
 import json
 import os
@@ -41,6 +42,97 @@ def cli(root, source, *args, exit_code=0):
     )
     assert proc.returncode == exit_code, (proc.stdout, proc.stderr)
     return json.loads(proc.stdout or proc.stderr)
+
+
+@pytest.mark.parametrize("second", ["A", "B"], ids=["same-request", "distinct-requests"])
+def test_concurrent_public_admission_launches_one_worker(workspace, monkeypatch, second):
+    root, source = workspace
+    exp = Experiment(root, source=source)
+    branch = exp.branch()
+
+    # Both submitters have observed an empty branch before their validations.
+    preparing = Barrier(2)
+    prepare = exp._prepare
+    def together(*args):
+        preparing.wait(timeout=30)
+        return prepare(*args)
+
+    handed_off = Event()
+    resume_launch = Event()
+    launches = []
+    launch = engine.launch
+
+    def hold_launch(store, run, **options):
+        launches.append(run)
+        handed_off.set()
+        assert resume_launch.wait(30)
+        return launch(store, run, **options)
+
+    monkeypatch.setattr(exp, "_prepare", together)
+    monkeypatch.setattr(engine, "launch", hold_launch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [("A", pool.submit(exp.start, branch, "fast.yaml", request_id="A")),
+                    (second, pool.submit(exp.start, branch, "fast.yaml", request_id=second))]
+        try:
+            assert handed_off.wait(30)
+            # The receipt and branch reservation commit before launch. Keep the
+            # worker at handoff so a slow competing request cannot miss it.
+            with exp.store.transaction() as db:
+                receipt, = db.execute("SELECT request_id FROM requests WHERE operation='start'").fetchall()
+                winner = receipt["request_id"]
+            run, = launches
+            if second != "A":
+                loser, = (future for request, future in requests if request != winner)
+                with pytest.raises(ExperimentError) as busy:
+                    loser.result(timeout=30)
+                assert busy.value.code == "branch_busy" and busy.value.details["active_run_id"] == run
+            # Also check ordered replays once the winner has been accepted.
+            assert exp.start(branch, "fast.yaml", request_id=winner) == run
+            with pytest.raises(ExperimentError) as busy:
+                exp.start(branch, "fast.yaml", request_id="after-acceptance")
+            assert busy.value.code == "branch_busy" and busy.value.details["active_run_id"] == run
+            with pytest.raises(ExperimentError) as mismatch:
+                exp.start(branch, INLINE, request_id=winner)
+            assert mismatch.value.code == "invalid_request"
+        finally:
+            resume_launch.set()
+        for request, future in requests:
+            if request == winner:
+                assert future.result(timeout=60) == run
+    assert launches == [run]
+    state = exp.wait(run, timeout=60)
+    assert state["status"] == "succeeded", state["stage_reasons"]
+    assert [r["id"] for r in exp.history(summary=True)["runs"]] == [run]
+    events = exp.history(run)["events"]
+    assert sum(e["kind"] == "run_accepted" for e in events) == 1
+    assert sum(e["kind"] == "worker_started" for e in events) == 1
+
+
+def test_preparation_failure_rechecks_accepted_start_receipt(workspace, monkeypatch):
+    root, source = workspace
+    slow = Experiment(root, source=source)
+    concurrent = Experiment(root, source=source)
+    branch = slow.branch()
+    entered, release = Event(), Event()
+
+    def prepare(*args):
+        entered.set()
+        assert release.wait(30)
+        raise ExperimentError("invalid_config", "Input changed during preparation")
+
+    monkeypatch.setattr(slow, "_prepare", prepare)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(slow.start, branch, "fast.yaml", request_id="same-request")
+        try:
+            assert entered.wait(30)
+            winner = concurrent.start(branch, "fast.yaml", request_id="same-request")
+        finally:
+            release.set()
+        assert future.result(timeout=30) == winner
+    with pytest.raises(ExperimentError, match="different arguments"):
+        slow.start(branch, INLINE, request_id="same-request")
+    assert concurrent.wait(winner, timeout=60)["status"] == "succeeded"
+    assert [run["id"] for run in concurrent.history(summary=True)["runs"]] == [winner]
 
 
 def test_cancel_before_launch_then_retry_training(workspace):
@@ -163,7 +255,8 @@ def test_stop_then_resume_from_the_saved_training_state(paused_xor_training):
     assert stopped["stages"] == {"train": "interrupted", "evaluate": "skipped"}
     checkpoints = {a["id"] for a in exp.history(run)["artifacts"] if a["kind"] == "checkpoint"}
     assert checkpoints == {earlier["id"], latest["id"]}
-    assert stopped["resume_checkpoint_available"] == latest["id"]
+    assert stopped["resume_availability"] == {"state": "candidate_unverified", "checkpoint_id": latest["id"]}
+    assert exp.status(run, verify_resume=True)["resume_checkpoint_available"] == latest["id"]
     for _ in range(2):
         evaluation_run = exp.start(branch, evaluate=earlier["id"])
         evaluated = wait(exp, evaluation_run)
@@ -194,7 +287,7 @@ def test_stop_replaces_an_unusable_xor_checkpoint_at_the_same_round(paused_xor_t
     exp.stop(run)
     stopped = wait(exp, run)
     assert stopped["stages"] == {"train": "interrupted", "evaluate": "skipped"}, stopped
-    replacement_id = stopped["resume_checkpoint_available"]
+    replacement_id = exp.status(run, verify_resume=True)["resume_checkpoint_available"]
     assert replacement_id != saved["id"]
     replacement, = (a for a in exp.history(run)["artifacts"] if a["id"] == replacement_id)
     assert replacement["kind"] == "checkpoint" and replacement["details"] == saved["details"]
@@ -255,11 +348,17 @@ def test_cli_fork_backup_cursor_and_checkpoint_deletion(workspace):
 
     # Retrying the successful fork returns its original IDs even after deletion.
     assert moved.start(config="fast.yaml", fork=cp, request_id="fork") == child
-    with pytest.raises(ExperimentError) as deleted:
-        moved.start(branch, evaluate=cp)
-    assert deleted.value.code == "invalid_request"
-    assert deleted.value.details["checkpoint_id"] == cp
-    assert deleted.value.details["checkpoint_state"] == "deleted"
+    for submit, options in (
+        (moved.start, {"branch": branch, "evaluate": cp}),
+        (moved.start, {"fork": cp, "config": "fast.yaml"}),
+        (moved.resume, {"branch": branch, "checkpoint": cp}),
+        (moved.resume, {"branch": branch, "checkpoint": cp, "new_branch": True}),
+    ):
+        with pytest.raises(ExperimentError) as deleted:
+            submit(**options)
+        assert deleted.value.code == "invalid_request"
+        assert deleted.value.details["checkpoint_id"] == cp
+        assert deleted.value.details["checkpoint_state"] == "deleted"
     assert len(moved.history(summary=True)["runs"]) == 2
 
     # A retained consumer copy must still pass its own checksum after the
@@ -521,6 +620,23 @@ def test_repeated_evaluation_uses_its_origin_and_checks_current_source(workspace
     assert accuracy(comparison) == accuracy(derived)
     assert accuracy(current) == 1 - accuracy(derived)
 
+    # The evaluator's branch can descend from a current-source comparison.
+    # An ordinary evaluation still uses the model belonging to the checkpoint.
+    original_again = exp.start(exp.branch(origin_run=current), evaluate=cp)
+    assert wait(exp, original_again)["status"] == "succeeded"
+    target = exp.list_evaluations(original_again, limit=1)["evaluations"][0]["target"]
+    assert target["model_source_id"] == trained["source_id"]
+    assert accuracy(original_again) == accuracy(derived)
+
+    wrong_model = {"components": {"model": {"implementation": "examples.xor.components.model.TinyMLP"}}}
+    (source / "wrong-model.yaml").write_text(yaml.safe_dump(wrong_model))
+    with pytest.raises(ExperimentError):
+        exp.start(exp.branch(), "wrong-model.yaml", evaluate=cp)
+    (root / "runs" / run / "replay.json").unlink()
+    for use_current in (False, True):
+        with pytest.raises(ExperimentError, match="manifest"):
+            exp.start(exp.branch(), evaluate=cp, current_source=use_current)
+
 
 def test_project_prediction_output_can_be_scored_in_another_run(workspace):
     root, source = workspace
@@ -633,8 +749,7 @@ def test_best_checkpoint_excludes_a_better_provisional_score(
             assert points[round_number]["details"]["score"] is None
 
 
-def test_delete_during_evaluation_input_copy(workspace, monkeypatch):
-    from threading import Event
+def test_evaluation_pin_survives_parent_decisions_label_moves_and_deletion(workspace, monkeypatch):
     from automl.experiment import artifacts
 
     root, source = workspace
@@ -644,27 +759,87 @@ def test_delete_during_evaluation_input_copy(workspace, monkeypatch):
     assert experiment.wait(trained, timeout=60)["status"] == "succeeded"
     checkpoints = [a for a in experiment.history(trained)["artifacts"] if a["kind"] == "checkpoint"]
     checkpoint = checkpoints[-1]["id"]
+    label = f"{trained}:for-review"
+    experiment.label_checkpoint(trained, "for-review", checkpoint)
+    parent_evaluation = experiment.list_evaluations(trained, limit=1)["evaluations"][0]["evaluation_id"]
     copying, resume_copy = Event(), Event()
+    copies = []
     original = artifacts._copy_content
 
     def pause_copy(content, destination):
         if destination.name == "states":
+            copies.append(destination)
             copying.set()
             assert resume_copy.wait(30)
         return original(content, destination)
 
     monkeypatch.setattr(artifacts, "_copy_content", pause_copy)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        evaluation = pool.submit(experiment.start, branch, evaluate=checkpoint)
+        evaluation = pool.submit(experiment.start, branch, evaluate=label, request_id="read")
         try:
             assert copying.wait(30)
+            experiment.record_decision(trained, parent_evaluation, "consider another trial")
+            experiment.label_checkpoint(trained, "for-review", checkpoints[0]["id"])
             assert experiment.delete_checkpoint(checkpoint)["result"] == "in_use"
         finally:
             resume_copy.set()
         run = evaluation.result(timeout=60)
     assert experiment.delete_checkpoint(checkpoint)["result"] == "deleted"
+    assert len(copies) == 1
     assert experiment.wait(run, timeout=60)["status"] == "succeeded"
+    assert experiment.status(run)["initial_checkpoint"] == checkpoint
+    assert experiment.start(branch, evaluate=label, request_id="read") == run
     assert experiment.verify(run)["ready"]
+    # A legitimate deletion preserves provenance. A sibling in the same
+    # training run still cannot be substituted for the deleted source.
+    with experiment.store.transaction(write=True) as db:
+        experiment.store.update_run(db, run, initial_checkpoint=checkpoints[0]["id"])
+    for scope in (None, run):
+        report = experiment.verify(scope)
+        assert not report["ready"]
+        assert any(i.get("item") == "input_checkpoint_artifact" for i in report["issues"])
+
+
+
+def test_deletion_wins_before_pin_and_failed_admission_replay_keeps_concrete_input(workspace, monkeypatch):
+    from contextlib import contextmanager
+    from automl.experiment import api
+
+    root, source = workspace
+    experiment = Experiment(root, source=source)
+    trained = experiment.start(experiment.branch(), "fast.yaml")
+    assert experiment.wait(trained, timeout=60)["status"] == "succeeded"
+    first, second = [a["id"] for a in experiment.history(trained)["artifacts"] if a["kind"] == "checkpoint"]
+    label = f"{trained}:comparison"
+    experiment.label_checkpoint(trained, "comparison", first)
+    destination = experiment.branch()
+    prepare_run = api.prepare_run
+
+    @contextmanager
+    def delete_after_selection(store):
+        # Selection's read transaction has ended, and no lease exists yet.
+        assert experiment.delete_checkpoint(first)["result"] == "deleted"
+        experiment.label_checkpoint(trained, "comparison", second)
+        with prepare_run(store) as prepared:
+            yield prepared
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "prepare_run", delete_after_selection)
+        with pytest.raises(ExperimentError, match="unavailable") as missing:
+            experiment.start(destination, evaluate=label, request_id="comparison")
+    assert missing.value.details["checkpoint_id"] == first
+    assert [r["id"] for r in experiment.history(summary=True)["runs"]] == [trained]
+
+    def launch_failed(*args, **kwargs):
+        raise OSError("test launch failed after acceptance")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "launch", launch_failed)
+        run = experiment.start(destination, evaluate=label, request_id="comparison")
+    assert experiment.status(run)["status"] == "failed"
+    assert experiment.status(run)["initial_checkpoint"] == second
+    assert experiment.delete_checkpoint(second)["result"] == "deleted"
+    assert experiment.start(destination, evaluate=label, request_id="comparison") == run
 
 
 def test_launch_failure_releases_branch_before_training(workspace, monkeypatch):
@@ -708,8 +883,26 @@ class Fail(FullBatch):
     assert exp.start(branch, path, request_id="first") == failed
     new = exp.start(branch, path, request_id="second")
     final = exp.wait(new, timeout=60)
-    assert final["status"] == "succeeded", final
+    assert final["status"] == "succeeded", final["stage_reasons"]
     assert final["dataset_versions"]["dataset"] != first["dataset_versions"]["dataset"]
+    assert exp.status(failed)["dataset_versions"] == first["dataset_versions"]
+    catalog = root / "datasets/xor/inline.sqlite3"
+    catalog.rename(catalog.with_suffix(".offline"))
+    with pytest.raises(ExperimentError, match="Cannot reproduce") as missing:
+        exp.resume(branch)
+    assert any(issue["item"] == "dataset_version" for issue in missing.value.details["issues"])
+    assert not catalog.exists()
+    catalog.with_suffix(".offline").rename(catalog)
+    point, = (a for a in exp.history(new)["artifacts"] if a["kind"] == "checkpoint" and a["order"] == 1)
+    assert point["details"]["dataset_versions"] == final["dataset_versions"]
+    with exp.store.transaction(write=True) as db:
+        db.execute("UPDATE artifacts SET details=json_remove(details,'$.dataset_versions') WHERE id=?", (point["id"],))
+    for run in (new, None):
+        issues = exp.verify(run)["issues"]
+        assert any(issue.get("artifact_id") == point["id"] and "dataset bindings" in issue["reason"] for issue in issues)
+    with pytest.raises(ExperimentError, match="dataset bindings"):
+        exp.resume(branch, checkpoint=point["id"], new_branch=True)
+    assert [r["id"] for r in exp.history(summary=True)["runs"]] == [failed, new]
     assert exp.history(failed)["usage"]["committed_samples"] == 0
     assert exp.start(branch, path, request_id="second") == new
 
@@ -785,8 +978,12 @@ def test_resume_checks_ledger_and_accepted_config_without_rewriting_history(work
         exp.start(exp.branch(), evaluate=latest)
     with pytest.raises(ExperimentError, match="usage commit"):
         exp.resume(branch, checkpoint=latest)
-    environment = replay._environment
-    monkeypatch.setattr(replay, "_environment", lambda *p: dict(environment(*p), numpy="different"))
+    probe = replay._probe_environment
+    def dependency_change(_root, _tree, _config, recorded):
+        return [{"item": "numpy", "dependency": "numpy", "recorded": recorded["numpy"],
+                 "current": "different", "severity": "warning", "reason": "Dependency environment differs"}]
+
+    monkeypatch.setattr(replay, "_probe_environment", dependency_change)
     revision = exp.tracking_revisions()
     report = exp.verify(run)
     assert report["warnings"][0]["item"] == "numpy" and not report["ready"]
@@ -799,11 +996,14 @@ def test_resume_checks_ledger_and_accepted_config_without_rewriting_history(work
     assert any(e["kind"] == "recovery_selected" and e["payload"]["excluded"][0]["checkpoint_id"] == latest for e in events)
     assert any(e["kind"] == "dependency_warning" and e["payload"]["current"] == "different" for e in events)
     assert "dependency change" in caplog.text
-    assert replay.read_manifest(root, resumed)["environment"]["numpy"] == "different"
-    monkeypatch.setattr(replay, "_environment", environment)
+    assert state["execution_environment"] == original["execution_environment"]
+    monkeypatch.setattr(replay, "_probe_environment", probe)
     report = exp.verify(resumed)
-    assert report["ready"] and report["warnings"][0]["item"] == "numpy"
-    monkeypatch.setattr(replay, "_environment", lambda *p: dict(environment(*p), numpy=None))
+    assert report["ready"] and not report["warnings"]
+    monkeypatch.setattr(replay, "_probe_environment", lambda *_: [
+        {"item": "numpy", "dependency": "numpy", "component": "runtime", "current": None,
+         "reason": "Required dependency is missing"},
+    ])
     assert any(i["item"] == "numpy" for i in exp.verify(resumed)["issues"])
 
 
@@ -862,17 +1062,34 @@ def test_uncertain_admission_commit_preserves_accepted_materials(workspace, monk
     assert run == accepted and wait(exp, run)["status"] == "succeeded"
     assert exp.verify(run)["ready"] and len(exp.history(summary=True)["runs"]) == 1
 
-def test_latest_skips_unrestorable_training_state_but_explicit_resume_rejects_it(workspace):
+def test_recovery_skips_invalid_states_and_refuses_unavailable_dependencies(workspace, monkeypatch):
     import hashlib
     from automl.experiment.state import decode_states, encode_states
 
     root, source = workspace
     exp = Experiment(root, source=source)
     branch = exp.branch()
-    run = exp.start(branch, "fast.yaml")
+    (source / "restore_check.py").write_text("""
+import os
+from examples.xor.components.learning import FullBatch
+class Checked(FullBatch):
+    def validate_resume(self, state, progress):
+        if progress["rounds"] == 2 and os.getenv("AUTOML_TEST_NO_LOADER"):
+            raise ModuleNotFoundError("missing project restore dependency")
+        super().validate_resume(state, progress)
+""")
+    (source / "check.yaml").write_text(yaml.safe_dump({"extends": "fast.yaml", "components": {
+        "trainer": {"implementation": "restore_check.Checked", "settings": {
+            "rounds": 2, "save_every": 1, "selection_metric": "error_rate"}}}}))
+    run = exp.start(branch, "check.yaml")
     assert wait(exp, run)["status"] == "succeeded"
     points = sorted((a for a in exp.history(run)["artifacts"] if a["kind"] == "checkpoint"),
                     key=lambda a: a["order"])
+    with monkeypatch.context() as patch:
+        patch.setenv("AUTOML_TEST_NO_LOADER", "1")
+        with pytest.raises(ExperimentError, match="missing project restore dependency"):
+            exp.resume(branch)
+        assert [r["id"] for r in exp.history(summary=True)["runs"]] == [run]
     point = points[-1]
     files = point["files"]
     file = root / files["states"]["path"]

@@ -9,3 +9,7 @@ class ExperimentError(Exception):
 
     def as_dict(self):
         return {"code": self.code, "message": self.message, "details": self.details}
+
+
+class TrainingUsageError(ExperimentError):
+    """Actual training inputs disagree with a declared checkpoint or final usage range."""

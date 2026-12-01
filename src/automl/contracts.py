@@ -48,6 +48,15 @@ class Component:
         return ()
 
     @classmethod
+    def dependency_incompatibilities(cls, name, components, plan, recorded, current):
+        """Return a reason for each changed, declared dependency this Component rejects.
+
+        The dictionaries contain version strings and use None for a missing
+        dependency. Omit differences that the Component accepts.
+        """
+        return {}
+
+    @classmethod
     def build(cls, settings: dict[str, Any], *, root: Path) -> Self:
         """Construct an instance from settings already resolved by Experiment."""
         return cls(**settings)

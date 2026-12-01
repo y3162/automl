@@ -8,7 +8,9 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from automl.experiment import worker
-from automl.experiment.runtime import Interrupted
+from automl.experiment.errors import ExperimentError
+from automl.experiment.runtime import Interrupted, RunContext
+from automl.experiment.state import decode_states
 from automl.experiment.store import Store
 
 
@@ -21,11 +23,12 @@ class Weight:
 
 
 class ParallelTask:
-    def __init__(self, train_gate, evaluate_gate, evaluation_entered, outcome):
+    def __init__(self, train_gate, evaluate_gate, evaluation_entered, outcome, *, root):
         self.train_gate = train_gate
         self.evaluate_gate = evaluate_gate
         self.evaluation_entered = evaluation_entered
         self.outcome = outcome
+        self.root = root
         self.specs = {"evaluator": {"implementation": "parallel_task.Measure", "settings": {}}}
         self.versions = {}
 
@@ -75,10 +78,10 @@ def test_overlapping_stage_outcomes_and_fixed_model(monkeypatch, outcome):
         store = Store(directory)
         config = {"plan": ["train", "evaluate"], "components": {}}
         with store.transaction(write=True) as db:
-            run = store.create_run(db, store.create_branch(db), config, mode="train")
+            run = store.create_run(db, store.create_branch(db), config, mode="train", source_id=None)
             store.update_run(db, run, status="running")
         train_gate, eval_gate, entered = (threading.Event() for _ in range(3))
-        task = ParallelTask(train_gate, eval_gate, entered, outcome)
+        task = ParallelTask(train_gate, eval_gate, entered, outcome, root=root)
         monkeypatch.setattr(worker, "Components", lambda *args, **kwargs: task)
         thread = threading.Thread(target=worker.execute, args=(store, run), kwargs={"source": root, "tree": root})
         thread.start()
@@ -107,3 +110,58 @@ def test_overlapping_stage_outcomes_and_fixed_model(monkeypatch, outcome):
             assert stages["evaluate"] == ("failed" if outcome == "eval_failure" else "succeeded")
         measured = [e["payload"] for e in store.history(run)["events"] if e["kind"] == "evaluation_result"]
         assert [item["value"] for item in measured] == [300]
+
+
+def test_trainer_records_async_completion_receipt_and_application_as_distinct_events(tmp_path, monkeypatch):
+    class ReportingTask(ParallelTask):
+        def train(self, components, context, *, start_method):
+            model = Weight(300)
+            context.start_training(model.state_dict(), {}, {'step': 300})
+            future = context.evaluate_async(components, model, progress={'step': 300})
+            evaluation = future.evaluation_id
+            with pytest.raises(ExperimentError, match='completion event'):
+                context.evaluation_received(evaluation, progress={'step': 301})
+            self.evaluate_gate.set()
+            assert future.result(timeout=10)['evaluation_id'] == evaluation
+            with pytest.raises(ExperimentError, match='has not reported receiving'):
+                context.evaluation_applied(evaluation, progress={'step': 319})
+            receipt = context.evaluation_received(evaluation, progress={'step': 320})
+            assert context.evaluation_received(evaluation, progress={'step': 320}) == receipt
+            context.evaluation_applied(evaluation, progress={'step': 340})
+            model.value = 340
+            point = context.save_checkpoint(model_state=model.state_dict(), usage_range=0, progress={'step': 340},
+                                            training_state={'received': [evaluation], 'applied': [evaluation]})
+            return {'usage_range': 0, 'checkpoint': point}
+
+    source = tmp_path / 'project'
+    source.mkdir()
+    store = Store(tmp_path / 'data/mock/store')
+    with store.transaction(write=True) as db:
+        run = store.create_run(db, store.create_branch(db), {'plan': ['train', 'evaluate'], 'components': {}},
+                               mode='train', source_id=None)
+        store.update_run(db, run, status='running')
+    task = ReportingTask(threading.Event(), threading.Event(), threading.Event(), 'success', root=source)
+    monkeypatch.setattr(worker, 'Components', lambda *args, **kwargs: task)
+    worker.execute(store, run, source=source, tree=source)
+    assert store.status(run)['stages'] == {'train': 'succeeded', 'evaluate': 'succeeded'}
+
+    history = Store(store.root, read_only=True).history(run)
+    accepted, = [e for e in history['events'] if e['kind'] == 'evaluation_started']
+    measured, = [e for e in history['events'] if e['kind'] == 'evaluation_result']
+    completed, = [e for e in history['events'] if e['kind'] == 'evaluation_finished']
+    received, = [e for e in history['events'] if e['kind'] == 'trainer_evaluation_received']
+    applied, = [e for e in history['events'] if e['kind'] == 'trainer_evaluation_applied']
+    point, = [a for a in history['artifacts'] if a['kind'] == 'checkpoint']
+    evaluation = accepted['payload']['evaluation_id']
+    assert accepted['payload']['target']['progress'] == {'step': 300}
+    assert measured['payload']['value'] == 300
+    assert accepted['id'] < measured['id'] < completed['id'] < received['id'] < applied['id']
+    evidence = {'source_run': run, 'evaluation_id': evaluation, 'completion_event': completed['id']}
+    assert received['payload'] == {**evidence, 'progress': {'step': 320}}
+    assert applied['payload'] == {**evidence, 'progress': {'step': 340}}
+    with store.transaction() as db:
+        data = store.artifacts.read(db, point['id'], 'states')
+    assert decode_states(data)['training'] == {'received': [evaluation], 'applied': [evaluation]}
+    with pytest.raises(ExperimentError) as conflict:
+        RunContext(store, run).evaluation_applied(evaluation, progress={'step': 341})
+    assert conflict.value.details['fields'] == ['progress']

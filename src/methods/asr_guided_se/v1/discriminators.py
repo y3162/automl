@@ -114,9 +114,9 @@ class MultiScaleSubbandCQTDiscriminator(nn.Module):
         channels: int = _FILTERS,
     ) -> None:
         super().__init__()
-        hop_values = _CQT_HOPS if hops is None else tuple(int(item) for item in hops)
-        octave_values = _CQT_OCTAVES if octaves is None else tuple(int(item) for item in octaves)
-        bin_values = _CQT_BINS if bins is None else tuple(int(item) for item in bins)
+        hop_values = _CQT_HOPS if hops is None else tuple(hops)
+        octave_values = _CQT_OCTAVES if octaves is None else tuple(octaves)
+        bin_values = _CQT_BINS if bins is None else tuple(bins)
         if not hop_values or len(hop_values) != len(octave_values) or len(hop_values) != len(bin_values):
             raise ValueError("CQT hop, octave, and bins lists must have the same non-zero length")
         self.discriminators = nn.ModuleList(
@@ -152,8 +152,8 @@ class ResolutionDiscriminator(nn.Module):
         super().__init__()
         if len(resolution) != 3:
             raise ValueError(f"resolution must be n_fft, hop, window, got {resolution}")
-        self.resolution = tuple(int(item) for item in resolution)
-        width = int(channels)
+        self.resolution = tuple(resolution)
+        width = channels
         self.convs = nn.ModuleList(
             [
                 weight_norm(nn.Conv2d(1, width, (3, 9), padding=(1, 4))),
@@ -205,7 +205,7 @@ class MultiResolutionDiscriminator(nn.Module):
         if resolutions is None:
             chosen = _RESOLUTIONS
         else:
-            chosen = tuple(tuple(int(part) for part in item) for item in resolutions)
+            chosen = tuple(tuple(item) for item in resolutions)
         if not chosen:
             raise ValueError("MRD resolutions must be non-empty")
         self.resolutions = chosen

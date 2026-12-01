@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 from contextlib import contextmanager
 from errno import ENOTEMPTY
@@ -14,7 +15,9 @@ from uuid import uuid4
 from automl.dataset.usage import validate_commit
 from automl.paths import sync_path
 
+from .checkpoint_writes import staging_directory
 from .errors import ExperimentError
+from .replay import manifest_digest
 from .state import decode_states
 
 
@@ -36,6 +39,16 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 CREATE INDEX IF NOT EXISTS artifact_run_order
     ON artifacts(run_id, kind, checkpoint_state, training_order);
+CREATE TABLE IF NOT EXISTS checkpoint_numbers (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id),
+    last_number INTEGER NOT NULL CHECK(last_number > 0)
+);
+CREATE TABLE IF NOT EXISTS checkpoint_labels (
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    label TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL REFERENCES artifacts(id),
+    PRIMARY KEY(run_id, label)
+);
 CREATE TABLE IF NOT EXISTS checkpoint_users (
     checkpoint_id TEXT NOT NULL REFERENCES artifacts(id),
     user TEXT NOT NULL,
@@ -88,13 +101,24 @@ class Artifacts:
         self.store = store
         self.root = Path(store.root).resolve()
 
+    @staticmethod
+    def allocate_checkpoint_id(db, run_id):
+        """Allocate a stable per-run serial; a failed proposal may leave a gap."""
+        number = db.execute(
+            "INSERT INTO checkpoint_numbers VALUES(?,1) ON CONFLICT(run_id) DO UPDATE "
+            "SET last_number=last_number+1 RETURNING last_number", (run_id,)
+        ).fetchone()[0]
+        return f"{run_id}-C{number:06d}"
+
     def save(self, db, run_id, kind, files, *, details=None, order=None, artifact_id=None):
         """Store files and publish them in the caller's transaction."""
+        if kind == "checkpoint" and artifact_id is None:
+            artifact_id = self.allocate_checkpoint_id(db, run_id)
         with self.stage(run_id, kind, files, details=details, order=order, artifact_id=artifact_id) as publish:
             return publish(db)
 
     @contextmanager
-    def stage(self, run_id, kind, files, *, details=None, order=None, artifact_id=None):
+    def stage(self, run_id, kind, files, *, details=None, order=None, artifact_id=None, checkpoint_attempt=None):
         """Write privately and yield a function to publish in a short transaction.
 
         Abandoned attempts leave no visible artifact. A losing concurrent
@@ -105,7 +129,9 @@ class Artifacts:
         if kind == "checkpoint" and (not isinstance(order, int) or isinstance(order, bool)):
             raise ExperimentError("invalid_request", "Checkpoint needs an integer training order", order=order)
         _filename(run_id)
-        artifact_id = _filename(artifact_id or f"{'C' if kind == 'checkpoint' else 'A'}{uuid4().hex}")
+        if kind == "checkpoint" and artifact_id is None:
+            raise ValueError("A checkpoint proposal needs an allocated ID")
+        artifact_id = _filename(artifact_id or f"A{uuid4().hex}")
         if details is not None and not isinstance(details, dict):
             raise ExperimentError("invalid_request", "Artifact details must be a dictionary", kind=kind)
         metadata = json.dumps(details or {}, ensure_ascii=False, allow_nan=False)
@@ -113,7 +139,13 @@ class Artifacts:
         if base.resolve() != base:
             raise ExperimentError("invalid_request", "Artifact directory has moved", run_id=run_id)
         base.mkdir(parents=True, exist_ok=True)
-        directory = Path(mkdtemp(dir=base, prefix=f"{artifact_id}-"))
+        if checkpoint_attempt is None:
+            directory = Path(mkdtemp(dir=base, prefix=f"{artifact_id}-"))
+        else:
+            if kind != "checkpoint":
+                raise ValueError("A checkpoint attempt owns only checkpoint files")
+            directory = staging_directory(self.root, run_id, artifact_id, checkpoint_attempt)
+            directory.mkdir(mode=0o700)
         index = {}
         published = False
 
@@ -185,13 +217,13 @@ class Artifacts:
     def validate(self, db, item):
         self._retained(item)
         validate_commit(db, item["run_id"], item["id"], item["details"])
-        if "model_names" in item["details"] and "states" not in item["files"]:
+        if "states" not in item["files"]:
             raise ExperimentError("invalid_request", "Checkpoint has no state envelope", artifact_id=item["id"])
+        states = self.check_envelope(item)
         for name in item["files"]:
-            if name == "states":
-                self.check_envelope(item)
-            else:
+            if name != "states":
                 self._checked_file(item, name)
+        return states
 
     def check_envelope(self, item):
         try:
@@ -201,9 +233,152 @@ class Artifacts:
                 raise ValueError("Checkpoint envelope disagrees with recorded progress or model names")
         except ValueError as exc:
             raise ExperimentError("invalid_request", str(exc), artifact_id=item["id"]) from exc
+        return states
+
+    @staticmethod
+    def _file_identity(item, name):
+        entry = item["files"].get(name)
+        if (not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
+                or type(entry.get("size")) is not int or entry["size"] < 0):
+            raise ExperimentError("invalid_request", "Missing file identity", artifact_id=item["id"], name=name)
+        return entry["sha256"], entry["size"]
+
+    def input_identity(self, item, reference, producer):
+        """Bind the raw copy to the code, configuration and state of its concrete producer."""
+        digest, size = self._file_identity(item, "states")
+        if producer["id"] != item["run_id"] or any(
+                not isinstance(producer.get(key), str) or not re.fullmatch("[0-9a-f]{64}", producer[key])
+                for key in ("source_id", "manifest_sha256")):
+            raise ExperimentError("invalid_request", "Checkpoint lacks its producer's replay identity",
+                                  checkpoint_id=item["id"])
+        return {"checkpoint_id": item["id"], "source_run": item["run_id"], "source_kind": item["kind"],
+                "source_id": producer["source_id"], "source_manifest_sha256": producer["manifest_sha256"],
+                "source_config_sha256": manifest_digest(producer["config"]),
+                "model_names": item["details"]["model_names"],
+                "reference": reference, "states_sha256": digest, "states_size": size}
+
+    def checkpoint_input(self, db, run, *, verify_source_file=False):
+        """Check the accepted raw copy against its own producer, independent of branch ancestry."""
+        origin = self.get(db, run["initial_checkpoint"])
+        copied = self.get(db, run["input_checkpoint_artifact"])
+        identity = self.input_identity(origin, run["checkpoint_reference"], self.store.run(db, origin["run_id"]))
+        digest, size = self._file_identity(copied, "states")
+        if (origin["kind"] not in {"checkpoint", "start_state"}
+                or origin["kind"] != run.get("initial_state_kind")
+                or origin["run_id"] != run.get("initial_checkpoint_run")
+                or copied["kind"] != "input_checkpoint" or copied["run_id"] != run["id"]
+                or copied["details"] != identity or digest != identity["states_sha256"]
+                or size != identity["states_size"]):
+            raise ExperimentError("invalid_request", "Independent checkpoint input disagrees with its source",
+                                  run_id=run["id"], checkpoint_id=origin["id"], artifact_id=copied["id"])
+        if origin["kind"] == "checkpoint":
+            validate_commit(db, origin["run_id"], origin["id"], origin["details"])
+        if verify_source_file and origin["checkpoint_state"] not in {"deleting", "deleted"}:
+            self._checked_file(origin, "states")
+        return copied, origin
+
+    def prediction_input(self, db, run, *, verify_source_file=False):
+        copy = self.get(db, run["input_predictions_artifact"])
+        original_id = run.get("prediction_artifact")
+        details = copy["details"]
+        digest, size = self._file_identity(copy, "predictions")
+        if (copy["kind"] != "input_predictions" or copy["run_id"] != run["id"]
+                or details.get("artifact_id") != original_id or details.get("run_id") != run.get("prediction_run")
+                or details.get("external_path") != run.get("predictions")
+                or bool(original_id) == bool(run.get("predictions"))
+                or details["predictions_sha256"] != digest or details["predictions_size"] != size):
+            raise ValueError("Prediction input copy disagrees with the accepted input")
+        if original_id:
+            original = self.get(db, original_id)
+            if (original["run_id"] != run.get("prediction_run") or len(original["files"]) != 1
+                    or original["kind"] not in {"predictions", "prediction", "input_predictions", "artifact", "output"}):
+                raise ValueError("Prediction input has an inconsistent producer or kind")
+            name = next(iter(original["files"]))
+            if (details["source_kind"] != original["kind"] or details["source_name"] != name
+                    or self._file_identity(original, name) != (digest, size)):
+                raise ValueError("Prediction input copy differs from the published source file")
+            if verify_source_file:
+                self._checked_file(original, name)
+        elif details["source_kind"] is not None or details["source_name"] is not None:
+            raise ValueError("External prediction input unexpectedly declares a source artifact")
+
+    def check_start(self, db, run, event):
+        """Compare a stage's actual input with its own publication and its accepted origin."""
+        item = self.get(db, event["artifact_id"])
+        stage = event["stage"]
+        if item["run_id"] != run["id"]:
+            raise ValueError("Start-state artifact belongs to a different run")
+        if stage == "train":
+            source = run.get("input_checkpoint_artifact")
+            if run.get("mode") == "resume":
+                origin = self.get(db, run["initial_checkpoint"])
+                if any(event[key] != origin["details"][key] for key in ("progress", "model_names")):
+                    raise ValueError("Restored start state has different progress or model names")
+        elif stage == "evaluate":
+            from .evaluations import evaluation_target
+
+            target = evaluation_target(db, run["id"], event["evaluation_id"])
+            if not isinstance(target, dict):
+                raise ValueError("Evaluation has no structured start-state target")
+            checkpoint = target.get("checkpoint_id")
+            if checkpoint != event.get("checkpoint_id"):
+                raise ValueError("Evaluation start state references a different checkpoint")
+            if checkpoint:
+                origin = self.get(db, checkpoint)
+                if origin["kind"] != "checkpoint" or target.get("source_run") != origin["run_id"]:
+                    raise ValueError("Evaluation start state has an inconsistent checkpoint producer")
+            if item["kind"] == "input_predictions":
+                if target.get("input_predictions_artifact"):
+                    if item["id"] != target["input_predictions_artifact"]:
+                        raise ValueError("Evaluation used a different prediction copy")
+                elif (not target.get("predictions_sha256")
+                      or item["files"]["predictions"]["sha256"] != target["predictions_sha256"]
+                      or item["details"].get("prediction_origin") != target.get("prediction_origin")):
+                    raise ValueError("Evaluation prediction input differs from its reserved target")
+                return
+            source = target.get("input_checkpoint_artifact") or checkpoint
+            if source != checkpoint and (source != run.get("input_checkpoint_artifact")
+                                         or checkpoint != run.get("initial_checkpoint")):
+                raise ValueError("Evaluation used a different checkpoint copy")
+        else:
+            raise ValueError("Unknown start-state stage")
+        if item["kind"] != "start_state" or item["details"] != {k: v for k, v in event.items() if k != "artifact_id"}:
+            raise ValueError("Start-state record disagrees with its publication")
+        if stage == "train":
+            self.dataset_bindings(item, run, event)
+        file = item["files"]["states"]
+        if (event["source_artifact"] != source or event["states_sha256"] != file["sha256"]
+                or event["states_size"] != file["size"]):
+            raise ValueError("Start-state source or serialized state differs from publication")
+
+    @staticmethod
+    def dataset_bindings(point, owner, publication):
+        """Match a training boundary to the version bindings confirmed at publication."""
+        versions = point["details"].get("dataset_versions")
+        recorded = {**owner.get("versions", {}), **owner.get("dataset_versions", {})}
+        if (point["run_id"] != owner["id"] or not isinstance(versions, dict)
+                or publication.get("dataset_versions") != versions
+                or any(not isinstance(v, str) or not v or recorded.get(k) != v for k, v in versions.items())):
+            raise ExperimentError("invalid_request", "Missing or inconsistent dataset bindings at recovery point",
+                                  checkpoint_id=point["id"])
+        return versions
+
+    def set_label(self, db, run, label, checkpoint_id):
+        """Assign a run-local name to a specific retained checkpoint."""
+        if not isinstance(label, str) or not label or ":" in label:
+            raise ExperimentError("invalid_request", "Expected a nonempty checkpoint label without a colon")
+        item = self.get(db, checkpoint_id)
+        if item["run_id"] != run:
+            raise ExperimentError("invalid_request", "Checkpoint label and checkpoint have different owners")
+        self.validate(db, item)
+        db.execute("INSERT INTO checkpoint_labels VALUES(?,?,?) ON CONFLICT(run_id,label) "
+                   "DO UPDATE SET checkpoint_id=excluded.checkpoint_id", (run, label, checkpoint_id))
+        self.store.event(db, run, "checkpoint_labeled", {"label": label, "checkpoint_id": checkpoint_id})
+        return checkpoint_id
 
     def resolve(self, db, ref, *, excluded=None):
-        """Resolve a checkpoint ID, run ID, or RUN:latest to a usable checkpoint."""
+        """Resolve a concrete ID, an explicitly assigned RUN:label, or a training-order run selection."""
         if not isinstance(ref, str) or not ref:
             raise ExperimentError("invalid_request", "Expected a checkpoint reference", ref=ref)
         row = db.execute("SELECT * FROM artifacts WHERE id = ?", (ref,)).fetchone()
@@ -211,7 +386,18 @@ class Artifacts:
             item = _record(row)
             self.validate(db, item)
             return item
-        run = ref.removesuffix(":latest")
+        if ":" in ref:
+            run, label = ref.split(":", 1)
+            row = db.execute("SELECT checkpoint_id FROM checkpoint_labels WHERE run_id=? AND label=?",
+                             (run, label)).fetchone()
+            if row is None:
+                raise ExperimentError("not_found", "Checkpoint label not found", ref=ref)
+            item = self.get(db, row["checkpoint_id"])
+            if item["run_id"] != run:
+                raise ExperimentError("invalid_request", "Checkpoint label has an inconsistent owner", ref=ref)
+            self.validate(db, item)
+            return item
+        run = ref
         if db.execute("SELECT 1 FROM runs WHERE id = ?", (run,)).fetchone() is None:
             raise ExperimentError("not_found", "Checkpoint reference not found", ref=ref)
         candidates = db.execute(
@@ -234,7 +420,10 @@ class Artifacts:
 
     def acquire(self, db, checkpoint_id, user):
         """Pin a retained checkpoint within the transaction accepting its use."""
-        self._retained(self.get(db, checkpoint_id))
+        item = db.execute("SELECT id,kind,checkpoint_state FROM artifacts WHERE id=?", (checkpoint_id,)).fetchone()
+        if item is None:
+            raise ExperimentError("not_found", "Artifact not found", artifact_id=checkpoint_id)
+        self._retained(item)
         db.execute("INSERT OR IGNORE INTO checkpoint_users(checkpoint_id,user) VALUES (?,?)",
                    (checkpoint_id, user))
 
@@ -309,10 +498,24 @@ class Artifacts:
             if item["checkpoint_state"] == "deleted":
                 return {"checkpoint_id": checkpoint_id, "result": "deleted"}
             if item["checkpoint_state"] == "retained":
-                in_use = db.execute("SELECT 1 FROM checkpoint_users WHERE checkpoint_id = ? LIMIT 1",
-                                    (checkpoint_id,)).fetchone()
-                if in_use:
-                    return {"checkpoint_id": checkpoint_id, "result": "in_use"}
+                from .admission import prepare_owner
+
+                users = db.execute("SELECT user FROM checkpoint_users WHERE checkpoint_id=?",
+                                   (checkpoint_id,)).fetchall()
+                uncertain = []
+                for (user,) in users:
+                    if user.startswith("prepare:"):
+                        state = prepare_owner(self.store, user)
+                        if state == "finished":
+                            self.release(db, user, checkpoint_id)
+                        elif state == "unknown":
+                            uncertain.append({"user": user, "reason": "Preparation owner could not be confirmed"})
+                if db.execute("SELECT 1 FROM checkpoint_users WHERE checkpoint_id=? LIMIT 1",
+                              (checkpoint_id,)).fetchone():
+                    result = {"checkpoint_id": checkpoint_id, "result": "in_use"}
+                    if uncertain:
+                        result["diagnostics"] = uncertain
+                    return result
                 db.execute("UPDATE artifacts SET checkpoint_state = 'deleting' WHERE id = ?", (checkpoint_id,))
                 self.store.touch(db, item["run_id"])
         try:
@@ -352,8 +555,7 @@ class Artifacts:
                 continue
             if item["checkpoint_state"] == "deleting":
                 continue
-            if (item["kind"] == "checkpoint" and "model_names" in item["details"]
-                    and "states" not in item["files"]):
+            if item["kind"] == "checkpoint" and "states" not in item["files"]:
                 report["issues"].append({"run_id": item["run_id"], "artifact_id": item["id"],
                                          "reason": "Checkpoint has no state envelope"})
             for name in item["files"]:

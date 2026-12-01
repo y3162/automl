@@ -7,16 +7,17 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
+from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 import numpy as np
 
 from automl.dataset import DatasetVersion, Sample
-from automl.paths import work_directory
+from automl.dataset.catalog import registered_version, retain_blob
 from automl.transform import Transform, TransformResult
-from automl.dataset.catalog import retain_blob
-from .catalog import CatalogDataset, audit_recipes, check_digest, connect, json_bytes, store_path
+
+from .catalog import CatalogDataset, audit_recipes, check_digest, json_bytes, store_path
 
 
 def _sample(line: bytes) -> Sample:
@@ -34,84 +35,62 @@ def _sample(line: bytes) -> Sample:
     return Sample(sample_id, features, {"label": int(label)})
 
 
-def _scan(path: Path) -> tuple[str, list[tuple[str, str, int]]]:
-    """Validate one immutable version and derive its index without retaining row payloads."""
-    seen = set()
-    rows = []
-    with path.open("rb") as stream:
+def _snapshot(path: Path, expected: str | None) -> tuple[bytes, str]:
+    """Acquire immutable bytes whose digest and decoded rows cannot diverge."""
+    payload = path.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    if expected is not None and digest != expected:
+        raise ValueError(f"XOR CSV checksum mismatch: {path}")
+    return payload, digest
+
+
+def _scan(payload: bytes) -> tuple[dict[str, slice], dict[str, list[str]]]:
+    """Validate the CSV and derive row locations and split order from its bytes."""
+    locations = {}
+    splits = {"train": [], "validation": [], "test": []}
+    with BytesIO(payload) as stream:
         header = stream.readline()
         if header.rstrip(b"\r\n") != b"sample_id,x1,x2,label":
             raise ValueError("expected XOR CSV header sample_id,x1,x2,label")
-        digest = hashlib.sha256(header)
         offset = len(header)
         for line in stream:
             sample_id = _sample(line).sample_id
-            if sample_id in seen:
+            if sample_id in locations:
                 raise ValueError(f"duplicate XOR sample ID {sample_id}")
-            seen.add(sample_id)
             # Each block is a quadrant of the fixture. IDs keep their split across revisions.
             position = int(sample_id) % 128
             split = "train" if position < 80 else "validation" if position < 104 else "test"
-            rows.append((sample_id, split, offset))
-            digest.update(line)
-            offset += len(line)
-    return digest.hexdigest(), rows
+            end = offset + len(line)
+            locations[sample_id] = slice(offset, end)
+            splits[split].append(sample_id)
+            offset = end
+    return locations, splits
 
 
-def _index_path(root: Path) -> Path:
-    return work_directory(root, fallback=root / "work") / "xor" / "index.sqlite3"
+def _indexed_sample(payload: bytes, location: slice, sample_id: str) -> Sample:
+    sample = _sample(payload[location])
+    if sample.sample_id != sample_id:
+        raise ValueError(f"XOR index mismatch for {sample_id}")
+    return sample
 
 
 class CsvVersion(DatasetVersion):
-    def __init__(self, index: Path, version: str, raw: Path):
-        self.catalog = index
+    def __init__(self, raw: Path, version: str):
         self.version = version
         self.raw = raw
-        digest, expected = _scan(raw)
-        if digest != version:
-            raise ValueError(f"XOR snapshot checksum mismatch: {version}")
-        index.parent.mkdir(parents=True, exist_ok=True)
-        with connect(index) as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS samples (
-                    version TEXT, id TEXT, split TEXT, offset INTEGER, PRIMARY KEY (version, id)
-                );
-                CREATE INDEX IF NOT EXISTS by_split ON samples (version, split, offset);
-            """)
-            db.execute("BEGIN IMMEDIATE")
-            actual = db.execute(
-                "SELECT id, split, offset FROM samples WHERE version=? ORDER BY offset", (version,)
-            ).fetchall()
-            if actual != expected:
-                db.execute("DELETE FROM samples WHERE version=?", (version,))
-                db.executemany("INSERT INTO samples VALUES (?,?,?,?)", ((version, *row) for row in expected))
-
-    @staticmethod
-    def _read(stream: BinaryIO, offset: int, sample_id: str) -> Sample:
-        stream.seek(offset)
-        sample = _sample(stream.readline())
-        if sample.sample_id != sample_id:
-            raise ValueError(f"XOR index mismatch for {sample_id}")
-        return sample
+        payload, _ = _snapshot(raw, version)
+        self._locations, self._splits = _scan(payload)
 
     def get_sample(self, sample_id: str) -> Sample:
-        with connect(self.catalog) as db:
-            found = db.execute(
-                "SELECT offset FROM samples WHERE version=? AND id=?", (self.version, sample_id)
-            ).fetchone()
-        if found is None:
-            raise KeyError(sample_id)
-        with self.raw.open("rb") as stream:
-            return self._read(stream, found[0], sample_id)
+        payload, _ = _snapshot(self.raw, self.version)
+        return _indexed_sample(payload, self._locations[sample_id], sample_id)
 
     def iter_samples(self, *, split: str) -> Iterator[Sample]:
-        if split not in ("train", "validation", "test"):
+        if split not in self._splits:
             raise ValueError(f"unknown XOR split: {split}")
-        with connect(self.catalog) as db, self.raw.open("rb") as stream:
-            for sample_id, offset in db.execute(
-                "SELECT id, offset FROM samples WHERE version=? AND split=? ORDER BY offset", (self.version, split)
-            ):
-                yield self._read(stream, offset, sample_id)
+        payload, _ = _snapshot(self.raw, self.version)
+        for sample_id in self._splits[split]:
+            yield _indexed_sample(payload, self._locations[sample_id], sample_id)
 
 
 class CsvDataset(CatalogDataset):
@@ -119,16 +98,8 @@ class CsvDataset(CatalogDataset):
 
     @classmethod
     def verify_version(cls, settings: dict, root: Path, version_id: str) -> None:
-        """Verify authoritative inputs without creating or repairing a work index."""
-        check_digest(version_id)
-        store = store_path(root)
-        with connect(store / "datasets" / "xor" / "csv.sqlite3", read_only=True) as db:
-            found = db.execute("SELECT 1 FROM versions WHERE id=?", (version_id,)).fetchone()
-        if found is None:
-            raise ValueError(f"unregistered XOR CSV version: {version_id}")
-        digest, _ = _scan(store / "inputs" / version_id)
-        if digest != version_id:
-            raise ValueError(f"XOR CSV checksum mismatch: {version_id}")
+        """Verify the published registration and the retained CSV's readability."""
+        cls.build(settings, root=root).open_version(version_id)
 
     @classmethod
     def replay_files(cls, settings: dict, root: Path) -> dict[str, Path]:
@@ -145,29 +116,29 @@ class CsvDataset(CatalogDataset):
             raise ValueError("XOR CSV requires a project-relative path and optional sha256")
         specified = settings.get("sha256")
         candidate = root / path if specified is None else cls.replay_files(settings, root)[specified]
-        digest, _ = _scan(candidate)
-        if specified is not None and specified != digest:
-            raise ValueError(f"XOR CSV checksum mismatch: {candidate}")
+        payload, digest = _snapshot(candidate, specified)
+        _scan(payload)
         return {"path": path, "sha256": digest}
 
     @classmethod
     def build(cls, settings: dict, *, root: Path) -> CsvDataset:
-        resolved = cls.resolve_settings(settings, root)
-        digest = resolved["sha256"]
         store = store_path(root)
-        retain_blob(store, digest, root / resolved["path"])
-        instance = cls(store / "datasets" / "xor" / "csv.sqlite3", digest)
-        instance.register_fixed()
+        instance = cls(store / "datasets" / "xor" / "csv.sqlite3")
         instance.store = store
+        instance.root = root
+        instance.settings = settings
         return instance
 
+    def _prepare_version(self):
+        resolved = type(self).resolve_settings(self.settings, self.root)
+        digest = resolved["sha256"]
+        retain_blob(self.store, digest, self.root / resolved["path"])
+        return digest, ()
+
     def open_version(self, version_id: str) -> CsvVersion:
-        with connect(self.catalog) as db:
-            found = db.execute("SELECT 1 FROM versions WHERE id=?", (version_id,)).fetchone()
-        if found is None:
-            raise KeyError(version_id)
-        path = self.store / "inputs" / version_id
-        return CsvVersion(_index_path(self.store), version_id, path)
+        check_digest(version_id)
+        registered_version(self.catalog, version_id)
+        return CsvVersion(self.store / "inputs" / version_id, version_id)
 
 
 class InlineVersion(DatasetVersion):
@@ -199,16 +170,18 @@ class InlineDataset(CatalogDataset):
     catalog_reader = "examples.xor.components.data.audit_inline"
 
     @classmethod
-    def verify_version(cls, settings: dict, root: Path, version_id: str) -> None:
+    def _read_splits(cls, catalog: Path, version_id: str) -> dict:
         check_digest(version_id)
-        catalog = store_path(root) / "datasets" / "xor" / "inline.sqlite3"
-        with connect(catalog, read_only=True) as db:
-            row = db.execute("SELECT splits FROM versions WHERE id=?", (version_id,)).fetchone()
-        if row is None:
-            raise ValueError(f"unregistered inline XOR version: {version_id}")
-        if hashlib.sha256(row[0]).hexdigest() != version_id:
+        payload, = registered_version(catalog, version_id, "splits")
+        if hashlib.sha256(payload).hexdigest() != version_id:
             raise ValueError(f"inline XOR data checksum mismatch: {version_id}")
-        cls.resolve_settings({"splits": json.loads(row[0])}, root)
+        splits = json.loads(payload)
+        cls.resolve_settings({"splits": splits}, catalog.parent)
+        return splits
+
+    @classmethod
+    def verify_version(cls, settings: dict, root: Path, version_id: str) -> None:
+        cls._read_splits(store_path(root) / "datasets" / "xor" / "inline.sqlite3", version_id)
 
     @classmethod
     def resolve_settings(cls, settings: dict, root: Path) -> dict:
@@ -227,18 +200,20 @@ class InlineDataset(CatalogDataset):
 
     @classmethod
     def build(cls, settings: dict, *, root: Path) -> InlineDataset:
-        payload = json_bytes(cls.resolve_settings(settings, root)["splits"])
-        version = hashlib.sha256(payload).hexdigest()
-        instance = cls(store_path(root) / "datasets" / "xor" / "inline.sqlite3", version)
-        instance.register_fixed("id TEXT PRIMARY KEY, splits BLOB NOT NULL", payload)
+        store = store_path(root)
+        instance = cls(store / "datasets" / "xor" / "inline.sqlite3")
+        instance.store = store
+        instance.root = root
+        instance.settings = settings
         return instance
 
+    def _prepare_version(self):
+        payload = json_bytes(type(self).resolve_settings(self.settings, self.root)["splits"])
+        version = hashlib.sha256(payload).hexdigest()
+        return version, ("id TEXT PRIMARY KEY, splits BLOB NOT NULL", payload)
+
     def open_version(self, version_id: str) -> InlineVersion:
-        with connect(self.catalog) as db:
-            found = db.execute("SELECT splits FROM versions WHERE id=?", (version_id,)).fetchone()
-        if found is None:
-            raise KeyError(version_id)
-        return InlineVersion(json.loads(found[0]))
+        return InlineVersion(self._read_splits(self.catalog, version_id))
 
 
 class ScaleFeatures(Transform):
@@ -262,23 +237,29 @@ class ScaleFeatures(Transform):
 
 def audit_csv(store, db):
     versions = {}
-    for (version,) in db.execute("SELECT id FROM versions"):
-        check_digest(version)
-        digest, rows = _scan(store / "inputs" / version)
-        if digest != version:
-            raise ValueError(f"XOR CSV checksum mismatch: {version}")
-        versions[version] = {row[0] for row in rows}
-    audit_recipes(db, versions)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='versions'").fetchone():
+        for (version,) in db.execute("SELECT id FROM versions"):
+            check_digest(version)
+            payload, _ = _snapshot(store / "inputs" / version, version)
+            locations, _ = _scan(payload)
+            versions[version] = payload, locations
+
+    def get_input(version, uid):
+        payload, locations = versions[version]
+        return _indexed_sample(payload, locations[uid], uid)
+
+    audit_recipes(store, db, get_input)
     return versions
 
 
 def audit_inline(store, db):
     versions = {}
-    for version, payload in db.execute("SELECT id,splits FROM versions"):
-        splits = json.loads(payload)
-        if hashlib.sha256(payload).hexdigest() != version:
-            raise ValueError(f"Inline dataset checksum mismatch: {version}")
-        InlineDataset.resolve_settings({"splits": splits}, store)
-        versions[version] = {f"{split}/{i}" for split, rows in splits.items() for i in range(len(rows))}
-    audit_recipes(db, versions)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='versions'").fetchone():
+        for version, payload in db.execute("SELECT id,splits FROM versions"):
+            if hashlib.sha256(payload).hexdigest() != version:
+                raise ValueError(f"Inline dataset checksum mismatch: {version}")
+            splits = json.loads(payload)
+            InlineDataset.resolve_settings({"splits": splits}, store)
+            versions[version] = InlineVersion(splits)
+    audit_recipes(store, db, lambda version, uid: versions[version].get_sample(uid))
     return versions

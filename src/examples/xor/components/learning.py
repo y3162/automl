@@ -1,8 +1,7 @@
 """Full-batch and shuffled mini-batch gradient descent for XOR.
 
-A round is one pass over the training split. Checkpoints are taken at round
-boundaries so the shuffle generator and round number fully describe the next
-batch sequence. Usage positions are local to the run, even on resume.
+A round is one pass over the training split. Round boundaries retain the shuffle
+and any mutable Transform state. Usage positions start again on resume.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ import math
 
 import numpy as np
 
-from automl.trainer import Trainer
+from automl.trainer import Trainer, optional_stop_checkpoint
 from automl.transform import Transform
 
 from .features import feature_array, require_components, sample_label
@@ -24,6 +23,7 @@ __all__ = ["FullBatch", "MiniBatch", "Accuracy", "ErrorRate"]
 
 class FullBatch(Trainer):
     supports_resume = True
+    continuation_transforms = ("transform",)
 
     def __init__(self, rounds: int = 100, rate: float = 0.8, save_every: int = 25,
                  seed: int = 17, selection_metric: str = "accuracy", minimize: bool = False,
@@ -61,6 +61,7 @@ class FullBatch(Trainer):
     @classmethod
     def validate_components(cls, implementations):
         require_components(implementations, training=True)
+        super().validate_components(implementations)
 
     def batches(self, size: int, rng):
         yield np.arange(size)
@@ -90,11 +91,13 @@ class FullBatch(Trainer):
             details = {"round": round_number}
             sample_ids = [ids[i] for i in batch]
             if transform is not None:
-                applied = transform.apply(inputs)
-                inputs = feature_array(applied.data)
+                transformed, stage = transform.apply_stage(
+                    inputs, input={"dataset_version": version, "sample_ids": sample_ids},
+                )
+                inputs = feature_array(transformed)
                 if len(inputs) != len(batch):
                     raise ValueError(f"XOR transform changed the number of samples in batch {sample_ids}")
-                details["reproduction"] = applied.reproduction
+                details["transform_stages"] = [stage]
             loss = model.update(inputs, labels[batch], self.rate)
             position += 1
             context.add(usage_id=str(position), position=position, sample_ids=sample_ids,
@@ -141,6 +144,7 @@ class FullBatch(Trainer):
             completed = state["rounds"]
             rng.bit_generator.state = state["rng"]
             validation_status = state.get("target_status")
+            self.restore_transform_states(state, transform=transform)
         elif start_method != "new":
             raise ValueError(f"unknown XOR training start method {start_method!r}")
 
@@ -148,15 +152,15 @@ class FullBatch(Trainer):
             state = {"rounds": completed, "rng": rng.bit_generator.state}
             if validation_status is not None:
                 state["target_status"] = validation_status
-            return state
+            return self.checkpoint_transform_states(state, transform=transform)
 
         position = 0
         score = metric = latest = None
 
-        def checkpoint():
-            return context.save_checkpoint(model_state=model.state_dict(), training_state=training_state(),
-                                           progress={"rounds": completed}, order=completed, usage_range=position,
-                                           score=score, metric=metric, reuse_identical=True)
+        def snapshot():
+            return dict(model_state=model.state_dict(), training_state=training_state(),
+                        progress={"rounds": completed}, order=completed, usage_range=position,
+                        score=score, metric=metric, reuse_identical=True)
 
         def validated_checkpoint():
             nonlocal score, metric, validation_status
@@ -171,7 +175,7 @@ class FullBatch(Trainer):
                     score <= self.target_score if self.minimize else score >= self.target_score
                 )
                 validation_status = "reached" if reached else None
-            return checkpoint()
+            return context.save_checkpoint(**snapshot())
 
         context.log("dataset_split", component="dataset", version=version, split="train")
         context.start_training(model_state=model.state_dict(), training_state=training_state(),
@@ -192,12 +196,8 @@ class FullBatch(Trainer):
             if latest is None:  # A completed training run can also be resumed.
                 latest = validated_checkpoint()
         except Interrupted:
-            # Training is safe to stop even if the new save fails. The store
-            # records the failed attempt and retains the last usable checkpoint.
-            try:
-                checkpoint()
-            except Exception as exc:
-                context.log("interruption_checkpoint_failed", rounds=completed, reason=str(exc))
+            with optional_stop_checkpoint(context, usage_range=position, rounds=completed):
+                context.save_checkpoint(**snapshot())
             raise
 
         selected = latest
@@ -205,7 +205,8 @@ class FullBatch(Trainer):
             best = context.best_checkpoint(direction="min" if self.minimize else "max")
             selected = best[0] if best else None
         reason = "target_score_reached" if validation_status == "reached" else "round_limit"
-        result = {"checkpoint": selected, "selection": self.final_checkpoint, "rounds": completed,
+        result = {"checkpoint": selected, "required_checkpoint": latest,
+                  "selection": self.final_checkpoint, "rounds": completed,
                   "usage_range": position, "reason": reason}
         if selected is None:
             result.update(evaluation_disposition="skipped", evaluation_reason="no complete validation result")

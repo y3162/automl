@@ -8,10 +8,18 @@ checkpoint and its validated usage range become visible together.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import sqlite3
 from collections.abc import Mapping, Sequence
 from itertools import groupby
+from pathlib import Path, PurePosixPath
+
+from automl.transform import validate_stages
+
+from .catalog import json_bytes as catalog_bytes
+from .catalog import registered_generated
 
 
 USAGE_SCHEMA = """
@@ -36,6 +44,8 @@ CREATE TABLE IF NOT EXISTS dataset_usage (
     UNIQUE (run_id, batch_id, process),
     FOREIGN KEY (run_id, batch_id) REFERENCES dataset_usage_batches(run_id, batch_id)
 );
+-- The frozen v3 worker may still write this table when replaying old source.
+-- Current workers check the persisted usage and checkpoint commitment directly.
 CREATE TABLE IF NOT EXISTS dataset_usage_prefixes (
     run_id TEXT NOT NULL REFERENCES runs(id),
     process INTEGER NOT NULL,
@@ -53,9 +63,9 @@ CREATE INDEX IF NOT EXISTS dataset_usage_commits_by_run ON dataset_usage_commits
 
 def _invalid(message, **details):
     # Dataset contracts can be imported before the Experiment facade is loaded.
-    from automl.experiment.errors import ExperimentError
+    from automl.experiment.errors import TrainingUsageError
 
-    raise ExperimentError("invalid_request", message, **details)
+    raise TrainingUsageError("invalid_request", message, **details)
 
 
 def _json(value):
@@ -103,33 +113,66 @@ def _members(processes, process):
     return members
 
 
-def _advance_prefix(db, run_id, process, position):
-    record = db.execute(
-        "SELECT position FROM dataset_usage_prefixes WHERE run_id=? AND process=?",
-        (run_id, process),
-    ).fetchone()
-    prefix = record[0] if record else 0
-    if position != prefix + 1:
-        return
+def _catalog_path(store, relative):
+    path = PurePosixPath(relative)
+    if not path.parts or path.parts[0] != "datasets" or ".." in path.parts or path.as_posix() != relative:
+        raise ValueError("Invalid generated sample catalog reference")
+    store = Path(store).resolve()
+    catalog = (store / path).resolve()
+    if not catalog.is_relative_to(store / "datasets"):
+        raise ValueError("Generated sample catalog is outside the store")
+    return catalog
 
-    # A delayed record can close a gap before an already-received suffix.
-    following = db.execute(
-        "SELECT position FROM dataset_usage WHERE run_id=? AND process=? AND position>? ORDER BY position",
-        (run_id, process, position),
-    )
-    for (received,) in following:
-        if received != position + 1:
-            break
-        position = received
-    db.execute(
-        """INSERT INTO dataset_usage_prefixes VALUES (?, ?, ?)
-           ON CONFLICT(run_id, process) DO UPDATE SET position=excluded.position""",
-        (run_id, process, position),
-    )
+
+def _identity(content):
+    return None if content is None else hashlib.sha256(catalog_bytes(content)).hexdigest()
+
+
+def generated_references(store, run, version, sample_ids, selected, *, previous=None):
+    """Resolve occurrence indexes to the generated registrations they used."""
+    if not isinstance(selected, Mapping):
+        _invalid("generated must map sample indexes to Dataset component names", field="generated")
+    if not selected:
+        return {}
+    samples = _sequence(sample_ids, "sample_ids")
+    saved = _usage_record(previous) if previous is not None else None
+    previous_refs = {}
+    if saved is not None and saved["dataset_version"] == version and saved["sample_ids"] == list(samples):
+        previous_refs = saved["details"].get("generated", {})
+    references = {}
+    for index, component in selected.items():
+        if type(index) is not int or not 0 <= index < len(samples):
+            _invalid("generated sample index is outside the recorded occurrence", field="generated", index=index)
+        _id(component, "generated component")
+        relative = run.get("dataset_catalogs", {}).get(component)
+        if relative is None or run.get("dataset_versions", {}).get(component) != version:
+            _invalid("generated sample needs an opened Dataset version and retained catalog",
+                     field="generated", component=component, dataset_version=version)
+        previous_ref = previous_refs.get(str(index))
+        if previous_ref is not None and previous_ref["component"] == component and previous_ref["catalog"] == relative:
+            references[str(index)] = previous_ref
+            continue
+        try:
+            registered = registered_generated(_catalog_path(store, relative), samples[index])
+        except KeyError:
+            _invalid("generated sample is not registered", component=component, sample_id=samples[index])
+        references[str(index)] = {
+            "component": component, "catalog": relative, "recipe_sha256": _identity(registered["recipe"]),
+            "content_sha256": _identity(registered["content"]),
+        }
+    return references
+
+
+def _usage_record(row):
+    entry = dict(row)
+    for name in ("sample_ids", "batch_id", "details"):
+        if entry[name] is not None:
+            entry[name] = json.loads(entry[name])
+    return entry
 
 
 def add(db, run_id, *, usage_id, position, sample_ids, dataset_version, split=None,
-        process=0, batch_id=None, processes=None, details=None):
+        process=0, batch_id=None, processes=None, details=None, generated_references=None):
     """Record one actual use, preserving order and repeated sample IDs on retry."""
     _id(usage_id, "usage_id")
     _id(dataset_version, "dataset_version")
@@ -140,6 +183,16 @@ def add(db, run_id, *, usage_id, position, sample_ids, dataset_version, split=No
     samples = [_id(i, "sample_id") for i in _sequence(sample_ids, "sample_ids")]
     if details is not None and not isinstance(details, Mapping):
         _invalid("details must be a mapping", field="details")
+    details = dict(details or {})
+    if "generated" in details:
+        _invalid("use the generated argument to refer to generated samples", field="details")
+    if generated_references:
+        details["generated"] = generated_references
+    if "transform_stages" in details:
+        try:
+            validate_stages(details["transform_stages"])
+        except ValueError as exc:
+            _invalid(str(exc), field="transform_stages")
 
     key = _batch_key(batch_id) if batch_id is not None else None
     fields = dict(position=position, process=process, dataset_version=dataset_version,
@@ -165,7 +218,7 @@ def add(db, run_id, *, usage_id, position, sample_ids, dataset_version, split=No
     if differences:
         _invalid("conflicting usage record", usage_id=usage_id, fields=differences)
     if original:
-        return
+        return _usage_record(original)
 
     collision = db.execute(
         """SELECT usage_id FROM dataset_usage WHERE run_id=? AND process=?
@@ -183,7 +236,7 @@ def add(db, run_id, *, usage_id, position, sample_ids, dataset_version, split=No
                    :sample_ids, :batch_id, :details)""",
         dict(run_id=run_id, usage_id=usage_id, **fields),
     )
-    _advance_prefix(db, run_id, process, position)
+    return _usage_record(dict(run_id=run_id, usage_id=usage_id, **fields))
 
 
 def _ranges(usage_range):
@@ -354,11 +407,7 @@ def read_usage(db, run_id, *, batch_id=None, process=None, checkpoint=None):
     for row in db.execute(
         f"SELECT * FROM dataset_usage WHERE {where} ORDER BY position,process", arguments,
     ):
-        entry = dict(row)
-        for name in ("sample_ids", "batch_id", "details"):
-            if entry[name] is not None:
-                entry[name] = json.loads(entry[name])
-        records.append(entry)
+        records.append(_usage_record(row))
     for record in records:
         record["committed"] = record["position"] <= ends.get(record["process"], 0)
     if checkpoint is not None:
@@ -367,16 +416,95 @@ def read_usage(db, run_id, *, batch_id=None, process=None, checkpoint=None):
             "committed_samples": sum(len(r["sample_ids"]) for r in records if r["committed"])}
 
 
-def search(db, run_id, *, condition, minimum=None, maximum=None, checkpoint=None, include_provisional=False):
-    """Stream individual uses whose recorded transform condition is in range.
+def _read_generated_recipe(store, reference, sample_id, cached):
+    if (not isinstance(reference, dict)
+            or set(reference) != {"component", "catalog", "recipe_sha256", "content_sha256"}):
+        raise ValueError("Invalid generated usage reference")
+    if store is None:
+        raise ValueError("A store is required to resolve the generated usage reference")
+    key = (reference["catalog"], sample_id)
+    if key not in cached:
+        saved = registered_generated(_catalog_path(store, key[0]), sample_id)
+        if isinstance(saved["recipe"], dict) and "stages" in saved["recipe"]:
+            validate_stages(saved["recipe"]["stages"], require_reference=True)
+        cached[key] = (saved["recipe"], _identity(saved["recipe"]), _identity(saved["content"]))
+    recipe, recipe_hash, content_hash = cached[key]
+    if (content_hash != reference["content_sha256"]
+            or reference["recipe_sha256"] is not None and recipe_hash != reference["recipe_sha256"]):
+        raise ValueError("Generated sample differs from the registration pinned at use")
+    if reference["recipe_sha256"] is not None:
+        return recipe
+    # A content-only use does not acquire conditions from a recipe attached later.
+    return None
 
-    Put numeric conditions in details["reproduction"] when recording use. A
-    mapping applies to the whole batch. A list applies one mapping per sample,
-    in the order supplied to add. Both bounds are inclusive.
-    """
+
+def _generated_uses(entry, store, cached):
+    from automl.experiment.errors import ExperimentError
+
+    refs = entry["details"].get("generated", {})
+    if not isinstance(refs, dict):
+        raise ExperimentError("invalid_store", "Inconsistent generated usage reference mapping",
+                              run_id=entry["run_id"], usage_id=entry["usage_id"])
+    for key, ref in refs.items():
+        try:
+            index = int(key)
+            if str(index) != key or not 0 <= index < len(entry["sample_ids"]):
+                raise ValueError("Invalid generated sample occurrence index")
+            recipe = _read_generated_recipe(store, ref, entry["sample_ids"][index], cached)
+        except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as exc:
+            raise ExperimentError("invalid_store", f"Inconsistent generated usage reference: {exc}",
+                                  run_id=entry["run_id"], usage_id=entry["usage_id"], sample_index=key) from exc
+        yield index, recipe
+
+
+def _condition_number(value, field):
+    if type(value) is int and -(2**63) <= value <= 2**63 - 1:
+        return value
+    if type(value) is float and math.isfinite(value):
+        return value
+    _invalid("Numeric conditions require a finite float or signed 64-bit integer", field=field)
+
+
+def _condition_value(reproduction, index, condition):
+    if isinstance(reproduction, list):
+        reproduction = reproduction[index] if index < len(reproduction) else None
+    value = reproduction.get(condition) if isinstance(reproduction, dict) else None
+    return _condition_number(value, condition) if type(value) in (int, float) else None
+
+
+def _conditions(entry, index, recipe, condition):
+    if isinstance(recipe, dict):
+        value = _condition_value(recipe.get("conditions"), 0, condition)
+        if value is not None:
+            yield value, {"source": "recipe"}
+        for stage_index, stage in enumerate(recipe.get("stages", ())):
+            if stage["applied"]:
+                value = _condition_value(stage["reproduction"], 0, condition)
+                if value is not None:
+                    yield value, {"source": "recipe", "stage_index": stage_index}
+    details = entry["details"]
+    value = _condition_value(details.get("reproduction"), index, condition)
+    if value is not None:
+        yield value, {}
+    for stage_index, stage in enumerate(details.get("transform_stages", ())):
+        if stage["applied"]:
+            value = _condition_value(stage["reproduction"], index, condition)
+            if value is not None:
+                yield value, {"source": "usage", "stage_index": stage_index}
+
+
+def search(db, run_id, *, condition, minimum=None, maximum=None, checkpoint=None, include_provisional=False,
+           store=None):
+    """Stream in-range numeric conditions on fixed recipes and actual uses."""
     _id(condition, "condition")
-    predicates = ["u.run_id=?", "c.key=?", "c.type IN ('integer','real')"]
-    params = [run_id, condition]
+    if minimum is not None:
+        minimum = _condition_number(minimum, "minimum")
+    if maximum is not None:
+        maximum = _condition_number(maximum, "maximum")
+    if minimum is not None and maximum is not None and minimum > maximum:
+        _invalid("minimum exceeds maximum")
+    predicates = ["u.run_id=?"]
+    params = [run_id]
     if checkpoint is not None or not include_provisional:
         clause = " AND cmt.checkpoint_id=?" if checkpoint is not None else ""
         predicates.append("EXISTS (SELECT 1 FROM dataset_usage_commits cmt, json_each(cmt.usage_range) b "
@@ -384,30 +512,36 @@ def search(db, run_id, *, condition, minimum=None, maximum=None, checkpoint=None
                           "AND u.position<=b.value" + clause + ")")
         if checkpoint is not None:
             params.append(checkpoint)
-    for comparison, bound in ((">=", minimum), ("<=", maximum)):
-        if bound is not None:
-            if type(bound) not in (float, int) or not math.isfinite(bound):
-                _invalid("condition bounds must be finite numbers")
-            predicates.append(f"c.value {comparison} ?")
-            params.append(float(bound))
-    if minimum is not None and maximum is not None and minimum > maximum:
-        _invalid("minimum exceeds maximum")
-    query = f"""
-        SELECT u.usage_id,u.position,u.process,u.dataset_version,u.split,
-               s.key AS sample_index,s.value AS sample_id,c.value AS applied_value
-        FROM dataset_usage u
-        JOIN json_each(u.sample_ids) s
-        JOIN json_each(CASE
-            WHEN json_type(u.details,'$.reproduction')='object'
-                THEN json_extract(u.details,'$.reproduction')
-            WHEN json_type(u.details,'$.reproduction[' || s.key || ']')='object'
-                THEN json_extract(u.details,'$.reproduction[' || s.key || ']')
-        END) c
-        WHERE {' AND '.join(predicates)}
-        ORDER BY u.position,u.process,s.key
-    """
+    query = f"SELECT u.* FROM dataset_usage u WHERE {' AND '.join(predicates)} ORDER BY u.position,u.process"
+    cached = {}
     for row in db.execute(query, params):
-        yield dict(row)
+        entry = _usage_record(row)
+        generated = dict(_generated_uses(entry, store, cached))
+        base = {key: entry[key] for key in ("usage_id", "position", "process", "dataset_version", "split")}
+        for index, sample in enumerate(entry["sample_ids"]):
+            for value, provenance in _conditions(entry, index, generated.get(index), condition):
+                if (minimum is None or minimum <= value) and (maximum is None or value <= maximum):
+                    yield dict(base, sample_index=index, sample_id=sample, applied_value=value, **provenance)
+
+
+def verify_generated_uses(db, run, store):
+    """Diagnose broken references independently of which occurrences were committed."""
+    from automl.experiment.errors import ExperimentError
+
+    cached = {}
+    for row in db.execute("SELECT * FROM dataset_usage WHERE run_id=?", (run["id"],)):
+        try:
+            entry = _usage_record(row)
+            stages = entry["details"].get("transform_stages", [])
+            validate_stages(stages)
+            for ref in entry["details"].get("generated", {}).values():
+                component = ref["component"]
+                if (run.get("dataset_catalogs", {}).get(component) != ref["catalog"]
+                        or run.get("dataset_versions", {}).get(component) != entry["dataset_version"]):
+                    raise ValueError("Generated usage disagrees with the run's opened Dataset version")
+            dict(_generated_uses(entry, store, cached))
+        except (ExperimentError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            yield {"run_id": run["id"], "usage_id": row["usage_id"], "item": "usage_provenance", "reason": str(exc)}
 
 
 def verify_commits(db, run_id):

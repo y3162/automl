@@ -122,7 +122,15 @@ def test_reconciliation_requires_confirmed_process_identity(local_job):
     unknown = engine.status(store, run, reconcile=True)
     assert unknown["status"] == "accepted" and not unknown["state_confirmed"]
     with store.transaction(write=True) as db:
-        store.update_run(db, run, execution_host=owner["execution_host"])
+        store.update_run(db, run, execution_host=owner["execution_host"], launcher_process={**stale, "namespace": None})
+    incomplete = engine.status(store, run, reconcile=True)
+    assert incomplete["status"] == "accepted" and not incomplete["state_confirmed"]
+    with store.transaction(write=True) as db:
+        store.update_run(db, run, launcher_process={**stale, "boot": "another-boot"})
+    different_boot = engine.status(store, run, reconcile=True)
+    assert different_boot["status"] == "accepted" and not different_boot["state_confirmed"]
+    with store.transaction(write=True) as db:
+        store.update_run(db, run, launcher_process=stale)
     reader = Store(store.root, read_only=True)
     observed = engine.status(reader, run, reconcile=True)
     assert observed["error"]["code"] == "launch_failed"

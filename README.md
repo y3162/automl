@@ -4,6 +4,8 @@
 
 ## 最初の実験（XOR）
 
+現行のローカル実行基盤は Linux を対象とし、ファイルロックの `fcntl`、worker の終了記録を作る `/bin/sh` を使う。プロセス監視にはホストと PID namespace に対応する `/proc` の参照が必要になる。Linux コンテナの権限・namespace により照合できない場合は、終了証跡を確認するか、最後の記録に未確認を示す。動作確認した環境は Linux x86_64 である。 [起動と終了の確認](docs/30_detailed_design/03_execution_state_and_processes.md#監視が途切れた場合)
+
 Python 3.11 以上を用意し、リポジトリのルートで次を実行する。訓練・検証・テスト用のデータは各4件で、設定ファイルに含まれる。[XOR の設定](configs/examples/xor/inline.yaml)
 
 ```bash
@@ -32,4 +34,13 @@ automl history --run "$run_id" --summary
 
 ## 開発と運用
 
-`make venv-examples`、`make venv-mlflow` と [音声環境の準備](docs/80_examples/asr_guided_se/README.md)の後、`make test` で対象ごとに対応する環境を使ってテストする。実装の配置、実験履歴の保存と復元、エージェントの作業指示は次を参照する。[手法の配置と版管理](docs/90_operations_and_maintenance/03_source_layout_and_versions.md)・[データの配置とバックアップ](docs/90_operations_and_maintenance/01_data_and_backup.md)・[エージェント向け作業指示](AGENTS.md)
+XOR と MNIST の examples 全体は、`make venv-examples`（別名 `make venv`）の後に `.venvs/examples/bin/python -m pytest -q tests/examples` で確認できる。CPU で実行できる全試験は、プロジェクトルートで3環境を準備して実行する。
+
+```sh
+make venv-examples venv-mlflow venv-speech-cpu
+make test-cpu
+```
+
+`make test` は `make test-cpu` の別名。GPU 固有の保証は、対応する環境を準備した上で `make test-gpu` の結果で確認する。[試験プロファイルと環境準備](docs/90_operations_and_maintenance/02_make_and_scripts.md#make-ターゲット)
+
+実装の配置、実験履歴の保存と復元、エージェントの作業指示は次を参照する。[手法の配置と版管理](docs/90_operations_and_maintenance/03_source_layout_and_versions.md)・[データの配置とバックアップ](docs/90_operations_and_maintenance/01_data_and_backup.md)・[エージェント向け作業指示](AGENTS.md)

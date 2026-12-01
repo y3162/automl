@@ -9,12 +9,13 @@ from automl.dataset import Dataset
 from automl.evaluator import Evaluator
 from automl.experiment.runtime import Interrupted
 from automl.model import Model
-from automl.trainer import Trainer
+from automl.trainer import Trainer, optional_stop_checkpoint
 from automl.transform import Transform
 
 
 class MiniBatchSGD(Trainer):
     supports_resume = True
+    continuation_transforms = ("transform",)
 
     def __init__(self, epochs: int = 2, limit: int | None = 256, batch_size: int = 32,
                  learning_rate: float = 0.25, seed: int = 17, selection_metric: str = "accuracy"):
@@ -50,6 +51,7 @@ class MiniBatchSGD(Trainer):
                 raise ValueError(f"MNIST classification training requires {name} implementing {contract.__name__}")
         if not callable(getattr(implementations["model"], "update", None)):
             raise ValueError("MNIST classification training requires a model with update()")
+        super().validate_components(implementations)
 
     def validate_resume(self, training_state, progress):
         epoch = progress.get("epoch") if isinstance(progress, dict) else None
@@ -64,14 +66,16 @@ class MiniBatchSGD(Trainer):
         total_loss = 0.0
         for offset in range(0, len(samples), self.batch_size):
             batch = [samples[index] for index in order[offset:offset + self.batch_size]]
-            inputs = transform.apply([sample.data for sample in batch])
+            sample_ids = [sample.sample_id for sample in batch]
+            inputs, stage = transform.apply_stage(
+                [sample.data for sample in batch], input={"dataset_version": version, "sample_ids": sample_ids},
+            )
             labels = [sample.metadata["label"] for sample in batch]
-            loss = model.update(inputs.data, labels, self.learning_rate)
+            loss = model.update(inputs, labels, self.learning_rate)
             position += 1
             context.add(usage_id=str(position), position=position, batch_id=position,
                         dataset_version=version, split="train",
-                        sample_ids=[sample.sample_id for sample in batch],
-                        details={"epoch": epoch, "reproduction": inputs.reproduction})
+                        sample_ids=sample_ids, details={"epoch": epoch, "transform_stages": [stage]})
             if not math.isfinite(loss):
                 raise ValueError(f"non-finite MNIST training loss at epoch {epoch}")
             total_loss += loss * len(batch)
@@ -92,16 +96,19 @@ class MiniBatchSGD(Trainer):
             self.validate_resume(initial["training"], initial["progress"])
             epoch = initial["progress"]["epoch"]
             pending = initial["training"]["pending_validation"]
+            self.restore_transform_states(initial["training"], transform=transform)
         position = 0
         latest = None
 
-        def checkpoint(score=None, metric=None):
-            return context.save_checkpoint(model_state=model.state_dict(), training_state={"pending_validation": pending},
-                                           progress={"epoch": epoch}, usage_range=position, score=score, metric=metric)
+        def snapshot():
+            training_state = self.checkpoint_transform_states({"pending_validation": pending}, transform=transform)
+            return dict(model_state=model.state_dict(), training_state=training_state,
+                        progress={"epoch": epoch}, usage_range=position)
 
         context.log("dataset_split", component="dataset", version=version, split="train", count=len(samples))
-        context.start_training(model_state=model.state_dict(), training_state={"pending_validation": pending},
-                               progress={"epoch": epoch})
+        initial = snapshot()
+        context.start_training(model_state=initial["model_state"], training_state=initial["training_state"],
+                               progress=initial["progress"])
         try:
             while epoch < self.epochs or latest is None:
                 if context.stop_requested():
@@ -114,17 +121,15 @@ class MiniBatchSGD(Trainer):
                 if not result["complete"]:
                     raise ValueError("MNIST checkpoint selection needs a complete validation result")
                 pending = False
-                latest = checkpoint(result[self.selection_metric], {
+                latest = context.save_checkpoint(**snapshot(), score=result[self.selection_metric], metric={
                     "name": self.selection_metric, "direction": "max", "evaluation_id": context.last_evaluation,
                 })
         except Interrupted:
             if pending or latest is None:
-                try:
-                    checkpoint()
-                except Exception as exc:
-                    context.log("interruption_checkpoint_failed", epoch=epoch, reason=str(exc))
+                with optional_stop_checkpoint(context, usage_range=position, epoch=epoch):
+                    context.save_checkpoint(**snapshot())
             raise
 
         best, score = context.best_checkpoint(direction="max")
-        return {"checkpoint": best, "selection": "best", "epochs": epoch,
+        return {"checkpoint": best, "required_checkpoint": latest, "selection": "best", "epochs": epoch,
                 "best_validation_accuracy": score, "usage_range": position}

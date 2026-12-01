@@ -17,14 +17,10 @@ def check_versions(request):
             spec = request["components"][name]
             module, _, attribute = spec["implementation"].rpartition(".")
             dataset = getattr(importlib.import_module(module), attribute)
-            verify = getattr(dataset, "verify_version", None)
-            if verify is not None:
-                try:
-                    verify(spec["settings"], source, version)
-                except NotImplementedError:
-                    # Some versions are fully described by the frozen project,
-                    # settings and input blobs already checked by the caller.
-                    pass
+            try:
+                dataset.verify_version(spec["settings"], source, version)
+            except NotImplementedError as exc:
+                raise ValueError(f"Dataset {name!r} cannot verify its recorded version") from exc
         except Exception as error:
             issues.append({"component": name, "recorded": version,
                            "reason": str(error) or type(error).__name__})

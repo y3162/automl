@@ -12,6 +12,8 @@ Experimentが起動前に読み込むYAMLの構造、継承、パス解決、確
 
 親configを展開した後の `plan` と `components` を検証する。学習には `trainer`、評価には `evaluator` の定義を用いる。他の部品に必要な名前と設定は、利用する学習・評価手順が定める。分岐元や初期化・評価に使う保存点は起動時に指定する。[Experimentの公開インターフェース](01_experiment_api.md)
 
+`components.validation` は学習中の検証に使う Evaluator の参照名である。Dataset の分割は、その Evaluator の設定で指定する。各部品の `settings` の項目と値は個別実装が検証する。
+
 ## ハイパーパラメータ
 
 モデル構成や学習に使うハイパーパラメータは、個別実装に固定する値を減らし、親または子configの `settings` に明示することを推奨する。どの値を設定として公開するか、どの粒度で指定できるようにするかは、個別実装の作者が決める。
@@ -28,42 +30,16 @@ Experimentが起動前に読み込むYAMLの構造、継承、パス解決、確
 
 ## パスの解決
 
-YAMLに記載するファイルパスは、`configs/` や `data/` があるプロジェクトルートからの相対パスとする。`extends` と、個別実装がファイルパスとして受け取る設定項目に同じ基準を適用する。再現実験の YAML は `configs/` に置く。公式の分割やデータ作成手順を使う場合は `recipes/` の定義を、外部コーパスのファイルを読む場合は `data/corpora/<corpus_id>/` を通るパスを指定する。 [正本と実験の定義](../90_operations_and_maintenance/01_data_and_backup.md#正本と実験の定義)
+`extends` やプロジェクト内の入力は、プロジェクトルートからの相対パスを使う。外部素材は配置に依存しない論理参照で指定し、環境ごとの設定で物理的なファイルに解決する。確定設定と正本には論理参照と同一性に必要な情報を保存する。[正本と実験の定義](../90_operations_and_maintenance/01_data_and_backup.md#正本と実験の定義)
 
 Python APIの `source` がプロジェクトルートを指定する。省略時とCLIからの起動時はカレントディレクトリを使う。Experimentは、別プロセスで実行する際にも、受付時に確定したプロジェクトルートをパス解決に使う。`root` は、履歴や成果物を保存するデータルートを指定する。
 
-```yaml
-# configs/examples/xor/full_batch.yaml の一部
-plan: [train, evaluate]
-components:
-  dataset:
-    implementation: examples.xor.components.data.CsvDataset
-    settings:
-      path: data/corpora/xor_csv/samples.csv
-  model:
-    implementation: examples.xor.components.model.TinyMLP
-    settings:
-      width: 8
-```
-
-```yaml
-# configs/examples/xor/minibatch.yaml
-extends: configs/examples/xor/full_batch.yaml
-components:
-  trainer:
-    implementation: examples.xor.components.learning.MiniBatch
-    settings:
-      rounds: 20
-      rate: 0.35
-      batch_size: 32
-```
-
 ## 確定済みconfig
 
-Experimentは、継承、上書き、実装の既定値を反映して検証した設定を、実行ごとの `runs/<実行ID>/config.yaml` としてデータルートに保存する。保存するYAMLに `extends` は含めず、実際に適用した値をすべて記録する。パスはプロジェクトルート基準のまま保持する。
+Experiment は継承・上書き・既定値を解決して検証した設定を、正本の `runs/<実行ID>/config.yaml` に保存する。各部品が値の型と範囲を検証する。たとえば整数専用の項目では小数・真偽値・文字列を拒否する。部品が正規化を許す項目は保存前に確定し、構築時の実効値と一致させる。確定設定では `extends` を解決済みの値に展開する。
 
-確定済みconfigは、元の親ファイルを参照せずに読み込める。次の試行で親configとして指定することもできる。別のクローンでは、同じディレクトリ配置のもとで同じデータの版を取得できることを確認する。[履歴と成果物](../20_basic_design/02_history_and_artifacts.md)
+確定設定は単独で読み出せ、次の試行の親としても指定できる。移行先で論理参照が要求された入力の版に解決されることを確認する。[履歴と成果物](../20_basic_design/02_history_and_artifacts.md)
 
 同一 YAML マッピングでキーを重複して定義すると、受付前にファイル名・行番号・キー名を含む `invalid_config` を返す。親 YAML の設定は子 YAML から上書きできる。Trainer が検証結果の `selection_metric` を使う場合、検証用 Evaluator は `selection_metrics(settings)` で選択可能な指標名を宣言する。設定検証では指定名をこの一覧と照合する。
 
-部品は `validate_execution(name, components, plan)` で解決済みの他部品設定と処理計画を照合する。`dependencies(name, components, plan)` には実際に必要な配布パッケージ名を返す。受付前の検証は固定コードを別プロセスで読み込む。学習時にだけ使うバックエンド制約は学習を含む計画で検証する。 旧スナップショットに依存宣言がない場合は、検証時に読み込んだ配布パッケージに加え、同じ版名の実装が明示した互換用の環境検査を適用する。
+部品は `validate_execution(name, components, plan)` で解決済みの他部品設定と処理計画を照合する。`dependencies(name, components, plan)` には必要な配布パッケージ名を返す。`dependency_incompatibilities(name, components, plan, recorded, current)` には宣言した依存のうち実行不能と判断した差を、依存名から理由への対応として返す。受付前の検証は固定コードを別プロセスで読み込み、実行 worker は自身の環境で依存の版を記録する。基盤は部品・依存名・両版・理由を構造化して報告する。[実行環境と再現](../20_basic_design/06_execution_and_replay.md)

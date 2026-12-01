@@ -11,12 +11,15 @@ dependencies = ["PyYAML>=6,<7", "numpy>=1.26,<3", "duckdb>=1.4,<3", "soundfile>=
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
-mlflow = ["mlflow>=2"]
-speech-v0 = [
+mlflow = ["mlflow>=2.8.1"]
+speech-v0-cpu = [
     "torch==2.6.0", "torchaudio==2.6.0", "torchvision==0.21.0", "nnAudio==0.3.3",
-    "nemo_toolkit[asr]==3.0.0", "numba==0.61.0", "cuda-bindings>=12.8,<13",
-    "nvidia-cuda-nvcc-cu12==12.2.140; sys_platform == 'linux'",
+    "nemo_toolkit[asr]==3.0.0", "numba==0.61.0",
     "transformers>=4.48,<5", "numpy>=1.26,<2.2", "librosa>=0.10.1,<1.1",
+]
+speech-v0 = [
+    "automl[speech-v0-cpu]", "cuda-bindings>=12.8,<13",
+    "nvidia-cuda-nvcc-cu12==12.2.140; sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -29,6 +32,9 @@ namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = "-p pytest_workspace -p no:cacheprovider"
+markers = ["gpu: requires physical CUDA hardware. An unavailable device is a test environment error."]
 
 [tool.setuptools.package-data]
 "methods.asr_guided_se.v1" = ["NOTICE"]

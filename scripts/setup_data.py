@@ -1,38 +1,38 @@
 """Prepare corpora configured in the project .env via make setup-data."""
 
 import os
-import sqlite3
 from pathlib import Path
 
 from corpora.catalog import CATALOG
 from corpora.index import setup_audio
-from examples.mnist.prepare import CORPUS, INDEX, setup_data as setup_mnist
+from examples.mnist.prepare import DEPLOYMENT, IDX_ENV, setup_data as setup_mnist
 
 
 def configured_sources(project, env):
-    variables = {"mnist": "MNIST_ROOT"}
-    variables.update({name: variable for name, (variable, _) in CATALOG.items()})
+    variables = {name: variable for name, (variable, _) in CATALOG.items()}
     selected = env.get("CORPUS")
-    if selected:
+    if selected and selected != "mnist":
         if selected not in variables:
-            raise ValueError(f"Unknown corpus ID {selected!r}. Available: {', '.join(variables)}")
+            raise ValueError(f"Unknown corpus ID {selected!r}. Available: mnist, {', '.join(variables)}")
         variable = variables[selected]
         if not env.get(variable):
             raise ValueError(f"Set {variable} in .env for {selected}")
-        variables = {selected: variable}
-    else:
+        return {selected: project / Path(env[variable]).expanduser()}
+    sources = {}
+    if not selected:
         known = set(variables.values())
         unknown = sorted(key for key, value in env.items()
                          if key.startswith("CORPUS_") and value and key not in known)
         if unknown:
             raise ValueError(f"Unknown corpus variables in .env: {', '.join(unknown)}")
-
-    sources = {
-        name: project / Path(env[key]).expanduser()
-        for name, key in variables.items() if env.get(key)
-    }
+        sources = {name: project / Path(env[key]).expanduser() for name, key in variables.items() if env.get(key)}
+    if selected == "mnist" or any(env.get(key) for key in IDX_ENV.values()):
+        missing = [key for key in IDX_ENV.values() if not env.get(key)]
+        if missing:
+            raise ValueError(f"Set all four MNIST IDX paths in .env. Missing: {', '.join(missing)}")
+        sources["mnist"] = {role: project / Path(env[key]).expanduser() for role, key in IDX_ENV.items()}
     if not sources:
-        raise ValueError("Set MNIST_ROOT or a CORPUS_* path in .env")
+        raise ValueError("Set the four MNIST IDX paths or a CORPUS_* path in .env")
     return sources
 
 
@@ -51,11 +51,10 @@ def main():
     if mnist is not None:
         try:
             counts = setup_mnist(project, mnist)
-        except (OSError, ValueError, sqlite3.Error) as exc:
+        except (OSError, ValueError) as exc:
             failures.append(f"mnist: {exc}")
         else:
-            print(f"{CORPUS} -> {(project / CORPUS).resolve()}")
-            print(f"{INDEX}: {counts['train']} training and {counts['test']} test images")
+            print(f"{DEPLOYMENT}: {counts['train']} training and {counts['test']} test images")
     try:
         setup_audio(project, sources, jobs)
     except (OSError, RuntimeError) as exc:

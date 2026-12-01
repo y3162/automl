@@ -102,6 +102,9 @@ class RoundBoundaryContext:
         expected = self.initial["progress"]["rounds"] if self.initial else 0
         assert snapshot["progress"]["rounds"] == expected
 
+    def verify_usage(self, usage_range):
+        assert usage_range == len(self.batches)
+
     def save_checkpoint(self, **snapshot):
         self.latest = snapshot
         return str(snapshot["order"])

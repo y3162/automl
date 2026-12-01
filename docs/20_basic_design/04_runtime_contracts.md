@@ -4,13 +4,15 @@
 
 ## モデルの利用
 
-Modelの共通APIは、モデルの構築・初期化、現在のモデル状態の取り出し、完全復元、部分引き継ぎを担う。推論などで構築済みモデルに求める操作と入出力はプロジェクト・タスクごとに定める。TrainerやEvaluatorの個別実装は、必要とする操作と入出力の条件を定め、選ばれたモデルが適合するかを確認する。[Modelの機能要件](../10_requirements/model/02_functional_requirements.md)
+Model の共通 API は構築・初期化、現在状態の取得、完全復元、部分引き継ぎを扱う。Model は自身の同一性と状態の互換性を定義し、タスクごとの推論操作と入出力を公開する。Evaluator は Model が公開する推論操作を使い、必要なら使用した推論モードを記録する。[Model の機能要件](../10_requirements/model/02_functional_requirements.md)
 
 学習中の評価では、Trainerが評価時点のモデルをEvaluatorに渡せる。並行評価では、その後の学習更新が評価中のモデル状態に影響しない形で渡す。後日評価ではModelのAPIで指定した状態を復元するか、保存済みの予測結果をEvaluatorに渡す。
 
 ## データの受け渡し
 
-Datasetの公開APIから、データ本体、サンプルID、データの解釈に必要な付随情報を取得できるようにする。データ本体の表現と必要な項目は、タスクと処理に応じて定める。Transformの呼び出し側が処理対象を選んで引き渡し、Transformは処理結果と再現に必要な情報を返す。[Datasetの機能要件](../10_requirements/dataset/02_functional_requirements.md) · [Transformの機能要件](../10_requirements/transform/02_functional_requirements.md)
+Dataset の公開 API は、版とサンプル ID から決まる内容と、その解釈に必要な情報を返す。この復元には版に固定された処理を含められる。使用回、乱数、学習進捗などで変わる処理は Transform が担当する。呼び出し側は処理対象を選び、Transform は同じ呼び出しから処理結果と実際の再現条件を返す。[Dataset の機能要件](../10_requirements/dataset/02_functional_requirements.md)・[Transform の機能要件](../10_requirements/transform/02_functional_requirements.md)
+
+Trainer・Evaluator は実際に使うデータ版と分割を指定する。分割名は Dataset ごとに定義する。`components.validation` は学習中の評価を担う部品を指し、そこで使う分割はその設定に従う。モデル選択や最終評価の独立性は、使用したデータ版・対象・用途で判断する。
 
 ## 適合性の確認
 
@@ -22,8 +24,21 @@ Datasetの公開APIから、データ本体、サンプルID、データの解�
 
 学習に使う生成データについて、Trainerなどの呼び出し側は、入力のID・版、処理順、各Transformが返した版・適用条件をDatasetに渡す。Datasetは再現情報をDBに保存し、使用時のレシピの取得と、プロジェクト・タスクが指定した項目の適用値による検索を担う。中間結果と最終結果の実体の保管はプロジェクト・タスクの方針に従う。[Transformの詳細設計](../30_detailed_design/06_transform.md)
 
-Trainerは実際に使った入力を実行に対応付けてDatasetに伝える（`add`）。バッチの有無と範囲は呼び出し側が決める。再開に対応する手法では、Datasetが候補の保存点に反映された使用履歴の範囲を対応付ける（`commit`）。Experimentはモデル状態・学習状態・進捗の保存とこの対応付けの両方が完了したことを確認してから、再開可能な保存点を公開する。[Datasetの詳細設計](../30_detailed_design/05_dataset.md)・[チェックポイントと学習再開](05_checkpoints_and_resume.md)
+Trainer は実際に使った入力を使用回ごとに実行に対応付けて Dataset に伝える（`add`）。登録済みの生成サンプルの固定条件はレシピから取得し、使用回に固有の処理だけを追加で記録する。バッチの有無と範囲は呼び出し側が決める。再開に対応する手法では、Dataset が候補の保存点に反映された使用履歴の範囲を対応付ける（`commit`）。Experiment は部品の状態検証と、状態・進捗・使用範囲の保存を確かめてから保存点を公開する。[Dataset の詳細設計](../30_detailed_design/05_dataset.md)・[チェックポイントと学習再開](05_checkpoints_and_resume.md)
 
 ## 実行の成果物
 
 Trainer と Evaluator は `context.save_artifact(name, data)` にファイル名とバイト列を渡せる。Experiment が実行に紐付けて保存し、成果物IDを返す。評価中の成果物は個々の評価IDにも紐付ける。
+
+## 数値等価性
+
+先に、比較する実行が同じ計算ロジックを使うことを確認する。処理の定義、入力と適用条件、状態の読み出し、正規化、更新の意味が共通であることを手法ごとに確かめる。計算ロジックの変更を伴う実験は別条件の比較として扱う。
+
+各手法の比較定義には次を記載する。
+
+- 対象の演算と基準値の出所。試験で可能な場合は独立した参照値を使う。
+- 入力の版と順序、適用条件、実装の版、精度、実行環境などの比較条件。
+- 照合する値と離散量、および検証した継続時間または更新範囲。
+- 数値の許容差の式と係数。たとえば基準値 `r`、実測値 `x` に対する `abs(x - r) <= atol + rtol * abs(r)` の `atol` と `rtol` を各比較で定める。
+
+識別子、順序、更新回数、形状などは完全一致で扱う。有限性を確認してから数値の許容差を適用し、NaN や無限大のある比較は失敗とする。結果には比較が成立した範囲を示す。短期試験の条件は長期学習に適用されず、CPU の試験結果はその試験で使った実行環境に対応する。[プロジェクト共通要件](../10_requirements/00_project_requirements.md)

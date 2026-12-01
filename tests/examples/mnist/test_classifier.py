@@ -9,6 +9,7 @@ import yaml
 
 from examples.mnist.classifier.model import FlattenImages, MLPClassifier, SoftmaxClassifier
 from examples.mnist.classifier.trainer import MiniBatchSGD
+from examples.mnist.model import ArrayModel
 
 
 @pytest.mark.parametrize(("progress", "training"), [
@@ -85,6 +86,36 @@ def test_changing_mlp_width_retains_only_compatible_requested_weights(tmp_path):
     with pytest.raises(ValueError, match="output_weight.*shape"):
         MLPClassifier.build(settings, root=tmp_path, mode="initialize", state=saved,
                             retain=["output_bias", "output_weight"])
+
+
+def test_partial_initialization_replaces_head_and_retains_only_named_compatible_state(tmp_path):
+    class OldHead(ArrayModel):
+        def __init__(self):
+            self.parameters = {
+                "backbone.weight": np.array([3, -5], dtype=np.float32),
+                "old_head.bias": np.array([43], dtype=np.float32),
+            }
+
+    class NewHead(ArrayModel):
+        def __init__(self, width=2):
+            self.parameters = {
+                "backbone.weight": np.zeros(width, dtype=np.float32),
+                "new_head.bias": np.array([17, 23], dtype=np.float32),
+            }
+
+    checkpoint = OldHead().state_dict()
+    options = {"root": tmp_path, "mode": "initialize", "state": checkpoint}
+    model = NewHead.build({}, retain=["backbone.weight"], **options)
+    assert set(model.parameters) == {"backbone.weight", "new_head.bias"}
+    np.testing.assert_array_equal(model.parameters["backbone.weight"], [3, -5])
+    np.testing.assert_array_equal(model.parameters["new_head.bias"], [17, 23])
+    assert model.initialization_report == {"retained": ["backbone.weight"], "initialized": ["new_head.bias"]}
+
+    for name in ("old_head.bias", "new_head.bias"):
+        with pytest.raises(ValueError, match="unknown or missing parameter"):
+            NewHead.build({}, retain=[name], **options)
+    with pytest.raises(ValueError, match="backbone.weight.*shape"):
+        NewHead.build({"width": 3}, retain=["backbone.weight"], **options)
 
 
 @pytest.mark.parametrize(("train_config", "test_limit"), [("train", 5), ("mlp", None)])
@@ -236,7 +267,7 @@ class StopAtValidation(Accuracy):
     assert status["stages"] == {"train": "interrupted", "evaluate": "skipped"}, status
     pending, = (a for a in experiment.history(stopped)["artifacts"] if a["kind"] == "checkpoint")
     assert pending["details"]["progress"] == {"epoch": 1}
-    assert status["resume_checkpoint_available"] == pending["id"]
+    assert status["resume_availability"] == {"state": "candidate_unverified", "checkpoint_id": pending["id"]}
     interrupted, = experiment.list_evaluations(stopped, limit=3)["evaluations"]
     assert (interrupted["state"], interrupted["complete"]) == ("interrupted", None)
 

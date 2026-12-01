@@ -20,18 +20,25 @@ def _train(context, components):
         trainer = components.create("trainer", Trainer)
         with context.store.transaction(write=True) as db:
             context.store.update_run(db, context.run_id, trainer_supports_resume=bool(getattr(trainer, "supports_resume", False)))
+        context.bind_trainer(trainer, components)
         result = trainer.train(components, context, start_method=method)
         if not isinstance(result, Mapping):
             raise ValueError("Trainer must return its training result as a mapping")
+        result = dict(result)
         if not context.store.status(context.run_id)["training_started"]:
             raise ValueError("Trainer returned without saving its starting state")
         if result.get("status") == "interrupted":
             raise Interrupted(result.get("reason") or "Trainer reported a safe stop")
         if result.get("status") == "failed" or result.get("succeeded") is False:
             raise ValueError(result.get("reason") or "Trainer reported failure")
+        checkpoints = context.verified_training_checkpoints(result)
         with context.store.transaction(write=True) as db:
             context.verify_usage(result.get("usage_range"), db=db)
-            context.store.event(db, context.run_id, "training_succeeded", {"result": dict(result)})
+            for checkpoint, verified in checkpoints.items():
+                if context.store.artifacts.get(db, checkpoint) != verified:
+                    raise ExperimentError("invalid_checkpoint", "Verified checkpoint registration changed",
+                                          checkpoint_id=checkpoint)
+            context.store.event(db, context.run_id, "training_succeeded", {"result": result})
             context.store.stage(db, context.run_id, "train", "succeeded", reason=result.get("reason"))
         return result
     except Interrupted as exc:
@@ -60,7 +67,9 @@ def _evaluate_stage(context, components, train_result, parallel):
     try:
         checkpoint = record.get("initial_checkpoint")
         reference = record.get("checkpoint_reference")
-        selection = ("explicit" if reference == checkpoint else "latest") if checkpoint else None
+        selection = None
+        if checkpoint:
+            selection = "explicit" if reference == checkpoint else reference
         if train_result is not None:
             checkpoint = train_result.get("checkpoint")
             selection = train_result.get("selection", "trainer")
@@ -74,16 +83,11 @@ def _evaluate_stage(context, components, train_result, parallel):
         spec = components.specs["evaluator"]
         evaluator = load_implementation(spec["implementation"])
         lineage = evaluator.evaluation_lineage(spec["settings"])
-        if checkpoint and record.get("mode") == "evaluate":
-            # Admission resolved any requested overrides against the producer.
-            with context.store.transaction() as db:
-                item = context.store.artifacts.get(db, checkpoint)
-                producer = context.store.run(db, item["run_id"])
-            names = item["details"].get("model_names", ["model"])
-            if (producer.get("source_id") != record.get("source_id") or
-                    any(producer["config"]["components"][k] != components.specs[k] for k in names)):
-                lineage = {**lineage, "model_components": {name: name for name in names}}
-        result = context.evaluate(components, checkpoint=checkpoint, selection=selection, planned=True, **lineage)
+        # Only this already-admitted operation may consume its raw input copy
+        # after deletion. Each new evaluator request acquires the concrete point.
+        copy_id = record.get("input_checkpoint_artifact") if record["mode"] == "evaluate" else None
+        result = context._evaluate(components, None, checkpoint=checkpoint, selection=selection,
+                                   planned=True, accepted_copy=copy_id, **lineage)
         if result["complete"]:
             context.stage("evaluate", "succeeded")
     except Interrupted as exc:
@@ -96,9 +100,10 @@ def _evaluate_stage(context, components, train_result, parallel):
 def execute(store, run_id, *, source, tree):
     """The supervisor invokes this in the isolated source tree's Python process."""
     context = RunContext(store, run_id)
+    context._worker_tree = tree
     record = context.record
     versions = {**record.get("versions", {}), **record.get("dataset_versions", {})}
-    components = Components(record["config"], source, versions=versions)
+    components = Components(record["config"], source, versions=versions, source_id=record["source_id"])
     result = None
     try:
         if "train" in record["stages"]:

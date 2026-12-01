@@ -1,5 +1,3 @@
-## 未確定事項
+## Experiment の実装で選ぶ事項
 
-今回の議論で挙がった初版の範囲は確定済み。確保済みの計算機で起動し、受付時の実行IDで状態と結果を追跡する。同じ枝では一度に一実行とし、別の枝は並行して実行できる。[担当範囲](01_scope.md)・[機能要件](02_functional_requirements.md)
-
-移行はプロジェクト全体の正本のコピーと移行先での検証で行う。IDは移行前後で維持し、記録の正本はAutoMLが管理する。IDの生成方法や保存形式は、この要件を満たす範囲で実装が選ぶ。[非機能要件](04_non_functional_requirements.md)・[受け入れ基準](05_acceptance_criteria.md)
+枝・実行・成果物の ID の生成方法と文字列表現、正本内の保存形式や排他制御の実装を選べる。方式を変更するときも、要求の再送と同時受付、履歴の移行に関する共通要件を満たす。 [機能要件](02_functional_requirements.md)・[非機能要件](04_non_functional_requirements.md)・[プロジェクト共通要件](../00_project_requirements.md)

@@ -7,7 +7,7 @@ import numpy as np
 from automl.dataset import Dataset
 from automl.evaluator import Evaluator
 from automl.experiment.runtime import Interrupted
-from automl.trainer import Trainer
+from automl.trainer import Trainer, optional_stop_checkpoint
 
 from .model import Discriminator, Generator
 
@@ -84,10 +84,8 @@ class AdversarialTrainer(Trainer):
 
         def stop_if_requested():
             if context.stop_requested():
-                try:
+                with optional_stop_checkpoint(context, usage_range=position, step=step):
                     context.save_checkpoint(**states(), usage_range=position, reuse_identical=True)
-                except Exception as exc:
-                    context.log("interruption_checkpoint_failed", step=step, reason=str(exc))
                 raise Interrupted("GAN stopped between updates")
 
         context.start_training(**states())
@@ -118,7 +116,7 @@ class AdversarialTrainer(Trainer):
             report = context.evaluate(components, checkpoint=checkpoint, component="validation")
             if not report["complete"]:
                 raise ValueError(report["incomplete_reason"])
-        return {"checkpoint": checkpoint, "usage_range": position}
+        return {"checkpoint": checkpoint, "required_checkpoint": checkpoint, "usage_range": position}
 
 
 def _sample_grid(images):
@@ -130,6 +128,21 @@ def _sample_grid(images):
         row, col = divmod(i, columns)
         sheet[28*row:28*(row+1), 28*col:28*(col+1)] = np.rint(image.reshape(28, 28) * 255)
     return f"P5\n{sheet.shape[1]} {sheet.shape[0]}\n255\n".encode("ascii") + sheet.tobytes()
+
+
+def mean_image_mae(real_mean, pgm, count):
+    """Compare a normalized real mean image with the occupied tiles of a saved sample grid."""
+    if count <= 0:
+        raise ValueError("A mean image requires at least one sample")
+    columns = math.ceil(math.sqrt(count))
+    rows = math.ceil(count / columns)
+    magic, dimensions, depth, data = pgm.split(b"\n", 3)
+    if (magic, dimensions, depth) != (b"P5", f"{28 * columns} {28 * rows}".encode(), b"255"):
+        raise ValueError("Invalid generated.pgm header for the requested MNIST grid")
+    sheet = np.frombuffer(data, dtype=np.uint8).reshape(28 * rows, 28 * columns)
+    tiles = sheet.reshape(rows, 28, columns, 28).transpose(0, 2, 1, 3).reshape(-1, 28, 28)
+    generated_mean = tiles[:count].mean(axis=0, dtype=np.float64) / 255.0
+    return float(np.abs(np.asarray(real_mean).reshape(28, 28) - generated_mean).mean())
 
 
 class AdversarialEvaluation(Evaluator):
@@ -162,6 +175,7 @@ class AdversarialEvaluation(Evaluator):
         version, dataset = context.open_dataset(components)
         rng = np.random.default_rng(self.seed)
         generated, losses, inputs = [], [], []
+        real_sum = np.zeros((28, 28), dtype=np.float64)
         for i, sample in enumerate(islice(dataset.iter_samples(split=self.split), self.count)):
             if context.stop_requested():
                 raise Interrupted("GAN evaluation stopped between samples")
@@ -176,13 +190,28 @@ class AdversarialEvaluation(Evaluator):
                                   {"real_logit": real_logit, "generated_logit": fake_logit, "loss": loss})
             inputs.append({"kind": "result", "result_id": sample.sample_id, "run_id": context.run_id,
                            "evaluation_id": context.evaluation_id})
+            real_sum += sample.data.reshape(28, 28)
             generated.append(fake)
             losses.append(loss)
         complete = len(losses) == self.count
         mean_loss = float(np.mean(losses)) if losses else None
         conditions = {"split": self.split, "dataset_version": version, "seed": self.seed, "required": self.count}
         context.publish_aggregate("discriminator_loss", mean_loss, conditions, not complete, inputs)
-        artifact = context.save_artifact("generated.pgm", _sample_grid(generated)) if generated else None
+        artifact = mae = None
+        if generated:
+            pgm = _sample_grid(generated)
+            artifact = context.save_artifact("generated.pgm", pgm)
+            mae = mean_image_mae(real_sum / len(generated), pgm, len(generated))
+        mae_conditions = {
+            **conditions, "sample_grid": artifact, "actual_count": len(generated),
+            "method": "mean_image_mae_pgm_v1", "tile_shape": [28, 28], "tile_order": "row-major",
+            "pixel_scale": 255, "latent_dim": generator.latent_dim,
+            "rng": type(rng.bit_generator).__name__, "numpy_version": np.__version__, "draw": "standard_normal",
+            "draw_shape": [1, generator.latent_dim], "draw_dtype": "float32",
+            "draw_order": "one call per result in generation_index order",
+        }
+        context.publish_aggregate("mean_image_mae", mae, mae_conditions, not complete, inputs)
         return {"complete": complete, "count": len(losses), "discriminator_loss": mean_loss,
                 "incomplete_reason": None if complete else f"required {self.count} samples, got {len(losses)}",
-                "aggregate_ids": ["discriminator_loss"], "sample_grid": artifact}
+                "aggregate_ids": ["discriminator_loss", "mean_image_mae"],
+                "sample_grid": artifact, "mean_image_mae": mae}

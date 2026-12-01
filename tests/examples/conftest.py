@@ -7,23 +7,26 @@ from pathlib import Path
 import pytest
 
 from automl.experiment import Experiment
-from examples.mnist.prepare import FILES, setup_data
+from examples.mnist.prepare import setup_data
 
 
 @pytest.fixture
 def mnist_project(tmp_path, monkeypatch):
     source = tmp_path / "project"
-    corpus = tmp_path / "corpus"
-    corpus.mkdir()
+    files = {}
     for partition, count in (("train", 24), ("test", 8)):
-        image_file, label_file = FILES[partition]
+        images = tmp_path / f"{partition} pixels" / "data.idx"
+        labels_path = tmp_path / f"{partition} digits" / "targets.bin"
         labels = bytes(index % 10 for index in range(count))
         pixels = b"".join(bytes([digit * 25]) * (28 * 28) for digit in labels)
-        (corpus / image_file).write_bytes(struct.pack(">4I", 2051, count, 28, 28) + pixels)
-        (corpus / label_file).write_bytes(struct.pack(">2I", 2049, count) + labels)
+        images.parent.mkdir()
+        labels_path.parent.mkdir()
+        images.write_bytes(struct.pack(">4I", 2051, count, 28, 28) + pixels)
+        labels_path.write_bytes(struct.pack(">2I", 2049, count) + labels)
+        files.update({f"{partition}_images": images, f"{partition}_labels": labels_path})
     (source / "data/mock/work").mkdir(parents=True)
     (source / "data/work").symlink_to("mock/work", target_is_directory=True)
-    setup_data(source, corpus)
+    setup_data(source, files)
     monkeypatch.setenv("AUTOML_STORE", str(source / "data/mock/store"))
     return source
 

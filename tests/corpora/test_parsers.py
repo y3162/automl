@@ -1,6 +1,7 @@
 import pytest
 
 from corpora.catalog import CATALOG
+from corpora.index import open_corpus, setup_audio
 
 
 def records(name, root):
@@ -101,6 +102,28 @@ def test_chime_track_and_microphone(tmp_path, write_audio):
         "isolated", "tr05", "bus", "simu",
     )
     assert (row["speaker_label"], row["utterance_id"], row["mic_channel"]) == ("F01", "001C0201", "2")
+
+
+def test_chime_embedded_environment_search(tmp_path, write_audio, caplog):
+    source = tmp_path / "recordings"
+    directory = source / "data/audio/16kHz/embedded"
+    scenes = {"BUS": 0, "CAF": 1, "PED": 5, "STR": 6}
+    for scene, mic in scenes.items():
+        write_audio(directory / f"F01_141107_020_{scene}.CH{mic}.wav")
+    for stem in ("F01_141107_020_SUBBUS.CH2", "F01_BROKEN_020_BUS.CH1", "F01_141107_020_CAF.CH9"):
+        write_audio(directory / f"{stem}.wav")
+    write_audio(source / "data/audio/16kHz/backgrounds/BGD_150203_010_CAF.CH0.wav")
+    setup_audio(tmp_path, {"chime_3": source}, 1)
+    with open_corpus(tmp_path, "chime_3") as (db, _):
+        for scene, mic in scenes.items():
+            rows = db.execute("""SELECT speaker_label, utterance_id, mic_channel, official_split
+                FROM corpora.chime_3 WHERE track='embedded' AND environment=?""", [scene.lower()]).fetchall()
+            assert rows == [("F01", "141107_020", str(mic), None)]
+        assert db.execute("SELECT count(*) FROM corpora.chime_3 WHERE environment IS NULL").fetchone() == (3,)
+        assert db.execute("SELECT mic_channel FROM corpora.chime_3 WHERE track='backgrounds'").fetchone() == (None,)
+    assert "Unknown CHiME embedded environment SUBBUS" in caplog.text
+    assert "Malformed CHiME embedded recording name" in caplog.text
+    assert "Invalid CHiME embedded mic_channel" in caplog.text
 
 
 def test_wham_audio_and_csv(tmp_path, write_audio):

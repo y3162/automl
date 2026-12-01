@@ -6,11 +6,14 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import traceback
 
+from . import checkpoint_writes
 from .errors import ExperimentError
 
 
@@ -54,13 +57,17 @@ def _alive(identity):
     if not isinstance(identity, dict) or type(identity.get("pid")) is not int or identity["pid"] <= 0:
         return None
     try:
-        if identity.get("boot"):
-            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            if boot != identity["boot"]:
-                return False
-        if identity.get("namespace") and os.readlink("/proc/self/ns/pid") != identity["namespace"]:
+        if not identity.get("boot"):
+            return None
+        if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != identity["boot"]:
+            # A hostname can be reused by a replacement host. A different boot
+            # cannot by itself prove the old writer is unable to continue.
+            return None
+        if not identity.get("namespace") or os.readlink("/proc/self/ns/pid") != identity["namespace"]:
             return None
     except OSError:
+        return None
+    if identity.get("start") is None:
         return None
     try:
         start, zombie = _process(identity["pid"])
@@ -73,8 +80,6 @@ def _alive(identity):
             pass
         return None
     except (OSError, ValueError, IndexError):
-        return None
-    if identity.get("start") is None:
         return None
     return not zombie and start == identity["start"]
 
@@ -160,18 +165,24 @@ def _outcome(run, code=None, *, problem=None, cancelled=False):
 def _observed(store, run):
     if run["status"] not in _ACTIVE:
         return {**run, "state_confirmed": True}
+    try:
+        if checkpoint_writes.in_progress(store.root, run):
+            return {**run, "state_confirmed": True}
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        return {**run, "state_confirmed": False, "checkpoint_writer_diagnostic": str(exc)}
     if run.get("execution_host") != socket.gethostname():
-        return {**run, "state_confirmed": False}
-
-    if run["status"] == "running":
+        # A copied exit receipt is portable. PIDs are meaningful only on the
+        # recorded execution host and in the matching PID namespace.
+        worker = alive = None
+    elif run["status"] == "running":
         worker = _alive(run.get("worker_process"))
         if worker is True:
             return {**run, "state_confirmed": True}
-        owner = run.get("recorder_process")
+        alive = _alive(run.get("recorder_process"))
     else:
         worker = False
         owner = run.get("recorder_process") or run.get("monitor_process") or run.get("launcher_process")
-    alive = _alive(owner)
+        alive = _alive(owner)
     # Inspect the receipt AFTER checking its writer. If the writer just exited,
     # its atomic rename has finished. A receipt proves the worker actually exited.
     try:
@@ -229,24 +240,57 @@ def _persist(store, db, run, outcome):
             paths = [str(path.relative_to(store.root)) for path in files.values()]
             store.event(db, run_id, "logs_save_failed", {"reason": str(exc), "paths": paths})
         else:
-            store.event(db, run_id, "logs_saved", {"artifact_id": artifact})
+            store.event(db, run_id, "logs_saved", {"artifact_id": artifact, "files": sorted(files)})
     return store.finish(db, run_id, outcome["status"], error=outcome["error"])
 
 
-def status(store, run_id, *, reconcile=False):
-    with store.transaction() as db:
+def status(store, run_id, *, reconcile=False, deadline=None):
+    from .recovery import describe_resume_candidate
+
+    with store.transaction(deadline=deadline) as db:
         run = store.run(db, run_id)
         observed = _observed(store, run)
-    if not reconcile or store.read_only or observed["status"] == run["status"]:
-        return observed
+        if not reconcile or store.read_only or observed["status"] == run["status"]:
+            return describe_resume_candidate(store, db, observed)
+        last_record = describe_resume_candidate(store, db, run)
+    try:
+        if deadline is None or time.monotonic() < deadline:
+            with store.transaction(write=True, deadline=deadline) as db:
+                if deadline is None or time.monotonic() < deadline:
+                    return describe_resume_candidate(store, db, _reconcile(store, db, run_id))
+    except sqlite3.OperationalError as exc:
+        from .store import sqlite_busy
+
+        if deadline is None or not sqlite_busy(exc):
+            raise
+    # A reader obtained the recorded state, but could not durably reconcile it.
+    return {**last_record, "state_confirmed": False}
+
+
+def _reconcile(store, db, run_id):
     # Re-read inside the write transaction. The monitor or another client may
     # already have committed the result and freed the branch.
+    run = store.run(db, run_id)
+    observed = _observed(store, run)
+    if observed["status"] == run["status"]:
+        return observed
+    return _persist(store, db, run, observed)
+
+
+def tracking_boundary(store, run_id):
+    """Read a projection head and the observation that applies to its saved state."""
+    with store.transaction() as db:
+        head = store._tracking_head(db, run_id)
+        if head["status"] not in _ACTIVE:
+            return {**head, "state_confirmed": True}
+        observed = _observed(store, store.run(db, run_id))
+        if observed["status"] == head["status"]:
+            return {**head, "state_confirmed": observed["state_confirmed"]}
+        if store.read_only:
+            return {**head, "state_confirmed": False}
     with store.transaction(write=True) as db:
-        run = store.run(db, run_id)
-        observed = _observed(store, run)
-        if observed["status"] == run["status"]:
-            return observed
-        return _persist(store, db, run, observed)
+        observed = _reconcile(store, db, run_id)
+        return {**store._tracking_head(db, run_id), "state_confirmed": observed["state_confirmed"]}
 
 
 def stop(store, run_id):
@@ -325,7 +369,12 @@ def _monitor(store, run_id, source, tree):
             return
         store.update_run(db, run_id, recorder_process=_identity(recorder.pid))
     recorder.wait()
-    status(store, run_id, reconcile=True)
+    # An independently reporting process may still own an accepted save.
+    # Wait outside SQLite; its writer needs a transaction to commit or fail.
+    result = status(store, run_id, reconcile=True)
+    while result.get("pending_checkpoints"):
+        checkpoint_writes.in_progress(store.root, result, wait=True)
+        result = status(store, run_id, reconcile=True)
 
 
 def _worker(store, run_id, source, tree):
@@ -336,9 +385,19 @@ def _worker(store, run_id, source, tree):
         store.update_run(db, run_id, status="running", worker_process=_identity(os.getpid()), pid=os.getpid())
         store.event(db, run_id, "worker_started", {"pid": os.getpid()})
     try:
-        from .worker import execute
+        from .replay import record_worker_environment, verify_source_tree
 
-        execute(store, run_id, source=source, tree=tree)
+        source_id = run.get("source_id")
+        if source_id is not None:
+            verify_source_tree(store.root, source_id, tree)
+            record_worker_environment(store, run)
+        try:
+            from .worker import execute
+
+            execute(store, run_id, source=source, tree=tree)
+        finally:
+            if source_id is not None:
+                verify_source_tree(store.root, source_id, tree)
     except BaseException as exc:
         trace = traceback.format_exc()
         print(trace, file=sys.stderr, flush=True)
@@ -346,6 +405,8 @@ def _worker(store, run_id, source, tree):
             run = store.run(db, run_id)
             failure = {"message": str(exc) or type(exc).__name__, "stage": _active_stage(run["stages"]),
                        "traceback": trace.encode(errors="replace")[-_TAIL_BYTES:].decode(errors="ignore")}
+            if isinstance(exc, ExperimentError):
+                failure.update(code=exc.code, details=exc.details)
             store.update_run(db, run_id, worker_error=failure)
         sys.exit(1)
 
@@ -355,5 +416,5 @@ def _main():
 
     role, root_arg, run_arg, source_arg, tree_arg = sys.argv[1:]
     {"monitor": _monitor, "worker": _worker}[role](
-        Store(Path(root_arg)), run_arg, Path(source_arg), Path(tree_arg)
+        Store(Path(root_arg), existing=True), run_arg, Path(source_arg), Path(tree_arg)
     )

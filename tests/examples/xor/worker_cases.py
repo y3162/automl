@@ -1,16 +1,22 @@
 """XOR components loaded by the isolated worker in failure and recovery tests."""
 
 import atexit
+import hashlib
 import json
 import os
 import time
+from copy import deepcopy
 from itertools import islice
 
+import numpy as np
+
 from automl.dataset import Dataset
+from automl.dataset.catalog import json_bytes
 from automl.evaluator import Evaluator
 from automl.experiment.runtime import Interrupted
+from automl.model import Model
 from automl.trainer import Trainer
-from automl.transform import Transform
+from automl.transform import Transform, TransformResult
 from examples.xor.components.learning import MiniBatch
 from examples.xor.components.scoring import Accuracy, ErrorRate
 
@@ -73,8 +79,8 @@ class StopAfterTwoResults(ErrorRate):
     def evaluate(self, components, context, model, *, predictions=None):
         record = context.record_result
 
-        def record_then_wait(result_id, target, value):
-            record(result_id, target, value)
+        def record_then_wait(result_id, target, value, **provenance):
+            record(result_id, target, value, **provenance)
             if result_id == "test/1":
                 wait_for_stop(context)
 
@@ -93,8 +99,8 @@ class InterimErrorRate(ErrorRate):
     def evaluate(self, components, context, model, *, predictions=None):
         record = context.record_result
 
-        def publish_first(result_id, target, value):
-            record(result_id, target, value)
+        def publish_first(result_id, target, value, **provenance):
+            record(result_id, target, value, **provenance)
             if result_id == "test/0":
                 ref = {"kind": "result", "run_id": context.run_id, "evaluation_id": context.evaluation_id,
                        "result_id": result_id}
@@ -112,12 +118,14 @@ class UnbatchedXor(Trainer):
         transform = components.create("transform", Transform)
         prepared = []
         for sample in islice(data.iter_samples(split="train"), 2):
-            scaled = transform.apply([sample.data])
+            scaled, stage = transform.apply_stage([sample.data], input={
+                "dataset_version": version, "sample_id": sample.sample_id,
+            })
             recipe = {
-                "input": [version, sample.sample_id], "transform": components.specs["transform"]["implementation"],
-                "transform_version": "1", "conditions": scaled.reproduction,
+                "stages": [stage], "batched": True,
+                "expected_sha256": hashlib.sha256(json_bytes(scaled)).hexdigest(),
             }
-            generated = catalog.register_generated(sample.sample_id, content=scaled.data.tolist(), recipe=recipe)
+            generated = catalog.register_generated(sample.sample_id, content=scaled.tolist(), recipe=recipe)
             prepared.append((generated, scaled, sample.metadata["label"]))
 
         model = context.prepare_model(components)
@@ -125,15 +133,112 @@ class UnbatchedXor(Trainer):
         generated, scaled, label = prepared[0]
         catalog.ensure_recipe(generated)
         for position in (1, 2):
-            model.update(scaled.data, [label], 0.1)
+            model.update(scaled, [label], 0.1)
             use = dict(usage_id=f"use-{position}", position=position, sample_ids=[generated],
-                       dataset_version=version, split="train", details={"reproduction": scaled.reproduction})
+                       dataset_version=version, split="train", generated={0: "dataset"})
             context.add(**use)
             context.add(**use)  # Lost acknowledgement of the same use.
             if position == 1:
                 context.save_checkpoint(model_state=model.state_dict(), training_state={},
                                         progress={"step": position}, usage_range=position)
         return {"usage_range": 2}
+
+
+class DrawScale(Transform):
+    stateful = True
+    reproduction_schema = "drawn-scale-v1"
+
+    def __init__(self, seed=17):
+        self.rng = np.random.default_rng(seed)
+
+    def export_state(self):
+        return self.rng.bit_generator.state
+
+    def import_state(self, state):
+        self.rng.bit_generator.state = state
+
+    def apply(self, data, *, reproduction=None):
+        value = int(self.rng.integers(1, 10)) if reproduction is None else reproduction["scale"]
+        return TransformResult(np.asarray(data) * value, {"scale": value})
+
+
+class IncompleteContinuation(DrawScale):
+    import_state = Transform.import_state
+
+
+class DrawWindow(DrawScale):
+    reproduction_schema = "window-v1"
+
+    def apply(self, data, *, reproduction=None):
+        inputs = np.asarray(data)
+        start = int(self.rng.integers(inputs.shape[1])) if reproduction is None else reproduction["start"]
+        return TransformResult(inputs[:, start:start + 1], {"start": start, "length": 1})
+
+
+class AddOffset(Transform):
+    def __init__(self, offset=1):
+        self.offset = offset
+
+    def apply(self, data, *, reproduction=None):
+        if reproduction is not None and reproduction != {"offset": self.offset}:
+            raise ValueError("Wrong offset")
+        return TransformResult(np.asarray(data) + self.offset, {"offset": self.offset})
+
+
+class RecordTrainingInputs(Model):
+    def __init__(self):
+        self.updates = []
+
+    def update(self, values, labels):
+        self.updates.append({"data": np.asarray(values).tolist(), "labels": labels.copy()})
+
+    def state_dict(self):
+        return {"updates": deepcopy(self.updates)}
+
+    def load_state_dict(self, state):
+        self.updates = deepcopy(state["updates"])
+
+
+class TransformedOccurrences(Trainer):
+    def train(self, components, context, *, start_method):
+        version, data = context.open_dataset(components)
+        catalog = components.create("dataset", Dataset)
+        components_by_stage = {name: components.create(name, Transform) for name in ("offset", "scale", "crop")}
+        offset, scale, crop = (components_by_stage[name] for name in ("offset", "scale", "crop"))
+        prepared = []
+        for sample in data.iter_samples(split="train"):
+            shifted, shift_stage = offset.apply_stage([sample.data], input={
+                "dataset_version": version, "sample_id": sample.sample_id,
+            })
+            value, scale_stage = scale.apply_stage(shifted, input={"stage": 0})
+            recipe = {"stages": [shift_stage, scale_stage], "batched": True,
+                      "expected_sha256": hashlib.sha256(json_bytes(value)).hexdigest()}
+            attach_later = sample.sample_id == "train/2"
+            identifier = catalog.register_generated(sample.sample_id, **(
+                {"content": value} if attach_later else {"recipe": recipe}
+            ))
+            prepared.append((identifier, value, sample.metadata["label"], recipe if attach_later else None))
+        model = context.prepare_model(components)
+        context.start_training(model_state=model.state_dict(), training_state={}, progress={"step": 0})
+        # Middle sample is prepared and registered, but never used for an update.
+        for position, (identifier, base, label, late_recipe) in enumerate([prepared[0], prepared[0], prepared[2]], 1):
+            window, crop_stage = crop.apply_stage(base, input={
+                "dataset_version": version, "generated_sample_id": identifier,
+            })
+            shifted, shift_stage = offset.apply_stage(window, input={"stage": 0})
+            values, scale_stage = scale.apply_stage(shifted, input={"stage": 1}, applied=position != 1)
+            model.update(values, [label])
+            submitted = dict(usage_id=str(position), position=position, sample_ids=[identifier],
+                             dataset_version=version, split="train", generated={0: "dataset"},
+                             details={"transform_stages": [crop_stage, shift_stage, scale_stage]})
+            recorded = context.add(**submitted)
+            if late_recipe is not None:
+                catalog.ensure_recipe(identifier, recipe=late_recipe)
+            assert context.add(**submitted) == recorded
+            if position == 2:
+                context.save_checkpoint(model_state=model.state_dict(), training_state={},
+                                        progress={"step": 2}, usage_range=2)
+        return {"usage_range": 3}
 
 
 class SavedAccuracy(Evaluator):

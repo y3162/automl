@@ -4,29 +4,40 @@
 
 ## 操作
 
-Pythonでは `Experiment(root, *, source=None, read_only=False)` を使う。パスには文字列または `Path` を指定できる。`root` は正本を保存するデータルート、`source` は実装の読み込みと YAML 内のパス解決の基準となるプロジェクトルートで、省略時はカレントディレクトリとする。CLI はカレントディレクトリをプロジェクトルートとし、共通オプション `--root ROOT` を省略すると `data/store/` を使う。 [config の詳細設計](02_configuration.md)
+Pythonでは `Experiment(root, *, source=None, read_only=False, existing=False)` を使う。パスには文字列または `Path` を指定できる。`root` は正本を保存するデータルート、`source` は実装の読み込みと YAML 内のパス解決の基準となるプロジェクトルートで、省略時はカレントディレクトリとする。CLI はカレントディレクトリをプロジェクトルートとし、共通オプション `--root ROOT` を省略すると `data/store/` を使う。 [config の詳細設計](02_configuration.md)
 
-XOR の通常実行例も標準の `data/store/` を使う。自動テストでは `root` または `--root` に `data/mock/store/` 配下のテスト専用ディレクトリを指定する。 [テスト用の正本](../90_operations_and_maintenance/01_data_and_backup.md#テスト用の正本)
+`existing=True` または `read_only=True` では既存の正本を使う。最初の `branch()` を分岐元の指定なしで呼ぶ操作は、初期化を許可した Experiment で新しい正本を作成できる。`history`、`status`、`wait`、`verify` など既存の履歴を扱う操作は、欠けた DB を作らず `not_found` を返す。形式の非対応は `unsupported_store`、対応形式の破損は `invalid_store` として区別する。[復元と確認](../90_operations_and_maintenance/01_data_and_backup.md#復元と確認)
+
+自動テストでは `root` または `--root` に `data/mock/store/` 配下の専用ディレクトリを指定する。作業領域と正本は別に扱う。[テスト用の正本](../90_operations_and_maintenance/01_data_and_backup.md#テスト用の正本)
 
 | Python API | CLI | 成功時の戻り値 |
 |---|---|---|
 | `branch(origin_run=None, *, checkpoint=None, request_id=None)` | `branch [--from-run RUN] [--checkpoint REF] [--request-id ID]` | Pythonは枝ID、CLIは `branch_id` を含むJSON |
 | `start(branch=None, config=None, *, initialize=None, evaluate=None, predictions=None, prediction_artifact=None, retain=None, fork=None, current_source=False, request_id=None)` | `start [CONFIG] (--branch BRANCH または --fork REF) [--initialize REF / --evaluate REF / --predictions PATH / --prediction-artifact ID] [--retain NAME ... / --retain-none] [--current-source] [--request-id ID]` | Pythonは既存の枝なら実行ID、`fork` を指定した場合は要求IDの有無にかかわらず `branch_id` と `run_id` を持つ辞書。CLIは `run_id`、`branch_id`、`origin_run`、`origin_checkpoint`、`initial_checkpoint` を含むJSON |
-| `resume(branch, *, checkpoint=None, request_id=None)` | `resume BRANCH [--checkpoint ID] [--request-id ID]` | 同じ枝に追加した実行のID。CLIは `run_id` を含むJSON |
+| `resume(branch, *, checkpoint=None, new_branch=False, request_id=None)` | `resume BRANCH [--checkpoint ID] [--new-branch] [--request-id ID]` | 同じ枝で復旧する場合は実行ID（CLI は `run_id` を含む JSON）。新しい枝に全状態を引き継ぐ場合は具体保存点 ID が必須で、`branch_id` と `run_id` を返す |
+| `label_checkpoint(run, label, checkpoint)` | `label-checkpoint RUN LABEL CHECKPOINT` | 同じ実行内で保持中の保存点にラベルを付けるか付け替え、具体保存点 ID を返す |
 | `stop(run)` | `stop RUN` | Pythonは `None`、CLIは `run_id` と `stop_requested: true` を含むJSON |
-| `status(run, *, reconcile=False)` | `status RUN` | 指定実行の状態 |
-| | `wait RUN [--timeout SECONDS]` | 終了または待ち時間の上限に達した時点の状態 |
+| `status(run, *, reconcile=False, verify_resume=False)` | `status RUN [--verify-resume]` | 実行状態と再開候補の状態。指定時は復元検証を行う |
+| `wait(run, *, timeout=None)` | `wait RUN [--timeout SECONDS]` | 終了または期限までに取得した最新の状態。取得前に期限を超えた場合は `deadline_exceeded` |
 | `delete_checkpoint(checkpoint_id)` | `delete-checkpoint CHECKPOINT_ID` | `checkpoint_id` と `result`。使用中は `in_use`、削除完了時と削除済みのIDへの再依頼は `deleted` |
-| `record_decision(run, evaluation, decision, *, aggregate_id=None, followup_run=None, request_id=None)` | `record-decision RUN EVALUATION DECISION [--aggregate-id ID] [--followup-run RUN] [--request-id ID]` | Pythonは判断ID、CLIは `decision_id` を含むJSON |
+| `cleanup_checkpoint_writes(run)` | `cleanup-checkpoint-writes RUN` | 終了確認済みで未公開・未参照の保存試行ファイルを確認・回収した結果 |
+| `record_decision(run, evaluation, decision, *, aggregate_id=None, followup_run=None, evidence=None, corrects=None, request_id=None)` | `record-decision RUN [EVALUATION] DECISION [--aggregate-id ID] [--followup-run RUN] [--evidence JSON] [--corrects ID] [--request-id ID]` | Python は判断 ID、CLI は `decision_id` を含む JSON |
 | `history(run=None, *, summary=False)` | `history [--run RUN] [--summary]` | 枝、実行、イベント、成果物の記録 |
 | `training_usage(run, *, checkpoint=None, process=None, batch_id=None)` | | 受領した行と確定区分、バッチの参加者、使用済みサンプル数。保存点の指定時はその確定範囲 |
-| `tracking_revisions()` | | 実行IDごとの同期用の変更識別子 |
-| `tracking_snapshot(run)` | | 同一時点の詳細履歴（処理状態、実際に使った保存点IDを含む） |
+| `search_training_usage(run, *, condition, minimum=None, maximum=None, checkpoint=None, include_provisional=False)` | | 指定条件と範囲に一致した使用記録 |
+| `tracking_revisions()` | | 各実行の変更番号。正本のコピー間で履歴の継続を判定するには、対応する履歴の識別情報も必要 |
+| `tracking_boundary(run)` | | 同期対象の履歴の識別情報、実行状態、`state_confirmed`。進行中なら終了証跡を照合し、書き込み可能な場合は確定した状態を正本に保存する |
+| `tracking_snapshot(run, *, after=None)` | | 同一時点の実行・成果物・評価来歴とイベント。`after` 省略時はこの実行の全イベントを含み、イベント ID 指定時は来歴用の情報と、その ID より後の同期用指標を含む |
 | `verify(run=None)` | `verify [--run RUN]` | プロジェクト全体では検証件数、不整合の一覧 `issues`、削除未完了の保存点ID一覧 `pending_deletions`。両方に `ready`・`issues`・`warnings` を含む |
+| `gc_sources(*, quiescent=False, apply=False)` | `gc-sources --quiescent [--apply]` | 書き込み停止中の正本で未参照ソースの候補、適用結果、照合できない参照を報告 |
+| `backup(destination, *, quiescent=False)` | `backup BUNDLE --quiescent` | 書き込み停止中の正本のバックアップと、正本外のマニフェスト・Reader |
+| `Experiment.check_backup(bundle, *, expected=None)` | `check-backup BUNDLE [--expect POINT または --expected-manifest PATH]` | マニフェスト、期待時点の確認結果、形式の対応有無 |
+| `Experiment.restore_backup(bundle, destination, *, expected=None)` | `restore BUNDLE [--expect POINT または --expected-manifest PATH]` | 照合したバックアップから、新設または空の正本を復元した結果。CLI の復元先は `--root` で指定 |
+| `recover(run, *, checkpoint, reason, verify_isolation, request_id=None)` | `recover RUN --checkpoint ID --reason REASON --isolation-verifier EXECUTABLE [--request-id ID]` | 隔離を検証した管理復旧による枝の解放と、選択保存点の記録 |
 
-実行に属する評価の検索、測定や集計の個別・分割取得には評価履歴の参照APIを使う。`list_uses` は、指定した測定を直接使った集計、または指定した集計を直接使った集計・判断を返す。[評価履歴の参照API](10_evaluation_history_api.md#判断と集計の逆引き)
+評価、測定、集計、根拠から判断をたどる操作には評価履歴の参照 API を使う。バックアップの `expected` には、選んだ時点の識別子または独立して保存したマニフェストへの `Path` を指定する。管理復旧で隔離を検証する契約は運用手順に定める。[評価履歴の参照 API](10_evaluation_history_api.md)・[バックアップと復元](../90_operations_and_maintenance/01_data_and_backup.md)
 
-枝ID・実行ID・成果物IDは文字列として扱う。`REF` にはチェックポイントの成果物ID、実行ID、または `RUN:latest` を指定できる。実行IDだけを指定した場合は `RUN:latest` として扱う。`latest` は対象の実行で保持している再開可能な保存点のうち学習順で最後のものを指す。成績に基づく選択は個別実装が行い、保存点IDを指定する。参照が解決された先の成果物IDを履歴に残す。分岐元の実行とチェックポイントを両方指定する場合は、チェックポイントがその実行の成果物であることを確認する。[チェックポイントと学習再開](../20_basic_design/05_checkpoints_and_resume.md)
+枝ID・実行ID・成果物IDは文字列として扱う。`REF` は具体保存点ID、実行ID、または `RUN:label` を受け付ける。実行IDだけを渡すと、その実行の保持中の保存点から学習順で最後の有効な地点を選ぶ。`RUN:label` はその実行に明示的に付けたラベルに限る。ラベル名にはコロンを含まない空でない文字列を使う。たとえば `exp.label_checkpoint(run, "best", checkpoint_id)` の後は `evaluate=f"{run}:best"` でその点を選べる。`latest` も同じ方法で付ける。操作ごとに選択した時点の具体IDを記録する。分岐元の実行とチェックポイントを両方指定する場合は、チェックポイントがその実行の成果物であることを確認する。[チェックポイントと学習再開](../20_basic_design/05_checkpoints_and_resume.md)
 
 `delete_checkpoint("C200")` の受付時に評価側がその保存点をコピーしている途中なら、通常の戻り値 `{"checkpoint_id": "C200", "result": "in_use"}` を返し、削除依頼はそこで終了する。コピーの完了後、管理側は同じIDで改めて削除を依頼できる。削除途中で停止した場合も同じIDで続行できる。[使用中の保存点と削除](04_checkpoint_management.md#使用中の保存点と削除)
 
@@ -41,14 +52,16 @@ XOR の通常実行例も標準の `data/store/` を使う。自動テストで�
 | 枝の学習履歴 | 学習の起動方法 |
 |---|---|
 | 一度も学習を開始していないことが確認できた | 同じ枝で新たに `start` できる。最初の実行が `launch_failed`、起動前の取消、モデル構築失敗で終わった場合を含む。元の実行と終了理由は履歴に残る |
-| 学習を開始した実行がある | 続きは `resume` で依頼する。最後に学習開始を記録した実行を選び、今回の受付時点で有効な `latest` の保存点IDと再開元の実行IDを記録する。後続の評価のみの実行や学習開始前に失敗した再開試行は読み飛ばす。再開元が条件を満たさなければ理由を返す |
+| 学習を開始した実行がある | 続きは `resume` で依頼する。最後に学習開始を記録した実行を選び、その実行の学習順で最後の利用可能な状態を選び、そのIDと再開元の実行IDを記録する。後続の評価のみの実行や学習開始前に失敗した再開試行は読み飛ばす。再開元が条件を満たさなければ理由を返す |
 | 学習開始後に最初からやり直す | 同じ枝への新規学習の `start` は受け付けない。新しい枝で `start` する |
 
 ## 要求の再送
 
 個々の評価開始に指定する `request_id` は、その評価が属する実行IDの中で照合する。学習中のTrainerからの再送も、同じ依頼なら初回の評価IDを返す。[評価開始の再送](09_evaluator.md#評価開始の再送)
 
-枝作成・起動・再開では、同じプロジェクト内で受付済みの `request_id` を照合する。操作と指定内容が同じなら、枝の占有や再開可否を改めて判定せず、初回に受け付けた枝・実行のIDを返す。たとえば `resume` の応答を失い、再開した実行の終了後に再送しても、初回の再開で作成した実行IDを返す。初回に `latest` などの参照を解決した場合も、そのときの受付結果を使う。
+枝作成・起動・再開では、同じプロジェクト内で受付済みの `request_id` を照合する。操作と指定内容が同じなら、枝の占有や再開可否を改めて判定せず、初回に受け付けた枝・実行のIDを返す。たとえば `resume` の応答を失い、再開した実行の終了後に再送しても、初回の再開で作成した実行IDを返す。初回にラベルを解決した場合も、そのときの受付結果を使う。
+
+保存点参照を使う起動では、選択した具体 ID の使用を保護してから、構成を検証し入力をコピーする。親のログ・判断の追記や選択後のラベル移動では、入力選択も準備もやり直さない。削除が保護より先なら選択した ID を理由に拒否する。最後に受付トランザクションで、要求の重複・枝の占有・同一枝の再開元など受付に関わる条件を照合する。
 
 同じIDで操作・対象・設定の指定などを変えた場合は `invalid_request` とし、要求IDと食い違った内容を示す。意図して同じ条件の実験をもう一度依頼する場合は、新しい要求IDを使う。要求IDを省略した場合は従来どおり新規要求として扱う。[受付と枝の占有](03_execution_state_and_processes.md#受付と枝の占有)
 
@@ -70,7 +83,7 @@ configの `plan` に実行する処理を順に指定する。`[train]`、`[eval
 
 `--evaluate REF` ではconfigを省略できる。保存点を直接指定すると、その生成元の実行からモデル、データ版、分割、前処理、Evaluatorのコード版と設定を引き継ぐ。評価のみの実行を分岐元にして同じ保存点を指定したときは、その評価で実際に使ったEvaluatorの版と評価条件を引き継ぐ。どちらの場合も、比較用の設定は、この条件を土台に親YAML、子YAMLの順で明示項目を上書きする。[設定の継承と上書き](02_configuration.md#継承と上書き)
 
-XOR CSV の版を変えるときは新しい SHA-256 を指定する。新しいファイルから版を確定する場合は `dataset.settings` に `path` と `sha256: null` を指定する。前処理を外すには `automl.transform.Identity` を指定する。`evaluation_conditions` には元の run と変更した部品の設定を残す。明示的に変更したモデルは受付前に保存済みの重みを復元して互換性を検査する。
+`evaluation_conditions` には元の実行と、変更した部品の設定を残す。通常の再評価では保存点を生成した Model の構成を使い、その構成を変更する評価設定は拒否する。別の評価を分岐元にした場合も Model のソースは保存点に従う。
 
 保存後に追加・編集した部品を試す場合は `--evaluate REF --current-source` で現在のプロジェクトソースを指定する。変更前後のソースの識別子を記録し、指定した重みを各 Model が復元できることを受付前に確認する。
 
@@ -78,11 +91,13 @@ XOR CSV の版を変えるときは新しい SHA-256 を指定する。新しい
 
 `--fork` または `--initialize` を指定した学習では、保持指定を省略すると `retain=None` でModel既定の初期化を使う。反復可能な `--retain NAME` は指定部分を引き継ぐ。`--retain-none` は `retain=[]` を渡し、そのModelの定義と設定に従って初期化する。二つのオプションは排他で、空リストにも初期化元が必要になる。非対応のModelは理由を返す。由来の保存点・分岐・データ版と、Modelが報告した保持・初期化の内訳を履歴から参照できる。
 
-`resume(branch, checkpoint=ID)` は最後に学習を開始した実行に属する保存点を明示する。省略時は同じ実行内の有効な最新候補を選ぶ。新しい保存点を作る前に再開実行が失敗した場合は、検証済みの学習開始状態も回復地点になる。[同じ枝での再開](../20_basic_design/05_checkpoints_and_resume.md#同じ枝での再開)
+`resume(branch)` はその枝で最後に学習を開始した実行から、学習順で最後の利用可能な状態を選ぶ。`checkpoint=ID` を明示した場合、その点がこの復旧地点に一致することを確認する。再開実行が学習を開始してから保存点を一つも確定せずに失敗・中断した場合は、その実行自身の検証済み開始状態が復旧地点になり得る。
+
+健全な保存点が4・8・12更新にあるとき、同じ枝は12から続ける。4から全状態を引き継ぐには `exp.resume(branch, checkpoint=id_at_4, new_branch=True)` を使う。CLI は `resume BRANCH --checkpoint ID --new-branch`。新しい枝は元の学習設定・データ版・モデル・Trainerの状態を引き継ぐ。 [新しい枝での試行](../20_basic_design/05_checkpoints_and_resume.md#新しい枝での試行)
 
 ## 状態と履歴の戻り値
 
-`record_decision` は、`run` 内の評価 `evaluation` の結果を根拠とした判断内容を一件記録する。特定の集計値を使った場合は、その評価内の `aggregate_id` を任意で指定できる。同じ評価を指定して別の判断も記録できる。指標の計算前に失敗した評価IDも根拠にできる。`request_id` と内容が同じ再送には元の判断IDを返し、同じIDの内容が変われば `invalid_request` を返す。対応する後続の実行がある場合は、その実行IDを `followup_run` に指定できる。指定した実行・評価・集計が見つからない場合は `not_found` を返す。`history(run)` の `events` から、判断ID、内容、評価への参照、指定された集計IDや後続の実行IDを確認できる。
+`record_decision` は、実行、評価、集計を複数の根拠として一件の判断を記録する。`run` は判断を記録する実行、`evaluation` と `aggregate_id` はその実行で直接指定する任意の根拠、`followup_run` は後続実行とする。追加の `evidence` と訂正元の `corrects` を含め、実際の参照先と要求内容を一括で検証・記録する。同じ要求 ID・内容の再送には元の判断 ID を返す。`history(run)` のイベントと根拠ごとの逆引きから判断を参照できる。[判断と集計の逆引き](10_evaluation_history_api.md#判断と集計の逆引き)
 
 `status` は実行IDの `id`、枝IDの `branch`、実行全体の `status`、処理ごとの `stages` を返す。`status` は `accepted`、`running`、`succeeded`、`failed`、`interrupted` のいずれかとする。`stages` にはconfigで実行を指定した `train` や `evaluate` の状態が入る。開始待ちは `pending` とする。逐次計画で学習が失敗または中断し、後続評価を開始しないことが確定した場合は、評価の状態 `skipped` と、その理由「前段の学習が失敗したため」または「前段の学習が中断されたため」を返す。並行実行中の一方が失敗し、他方が続行中の場合、該当する処理の状態はそれぞれ `failed` と `running`、実行全体は `running` とする。学習中にTrainerが呼んだ個々の評価は、学習実行から参照できる評価として履歴に記録する。
 
@@ -90,7 +105,11 @@ XOR CSV の版を変えるときは新しい SHA-256 を指定する。新しい
 
 状態を確認できない間は、最後に確認した状態を返し、`state_confirmed` を `false` とする。確認できる場合は `true` とする。失敗時の `error` には、エラーコードと原因を含める。[実行状態とプロセス管理](03_execution_state_and_processes.md)
 
-読み取り専用の Experiment では、`status` はその時点の観測を返す。書き込み可能な Experiment で `reconcile=True` を指定すると、受付・実行中の実行について、実行ホストの起動・終了情報と記録済みの処理結果を照合し、状態遷移表に従って確認できた遷移をDBに記録する。起動や終了の有無を確認できない間は枝の占有を維持する。CLIの `status` と `wait` はこの動作を使う。実行中の `execution_host` は状態を確認するためのホスト名を示す。
+書き込み可能な Experiment の `status(..., reconcile=True)` は、起動・終了情報と記録済みの結果を照合して確認できた遷移を正本に記録する。CLI の `status` と `wait` はこの動作を使う。実行ホストの `execution_host` は状態確認の情報を示す。管理復旧で解放した実行は、`termination=admin_cut_off` と `termination_confirmed=false` で、終了未確認の管理操作を示す。
+
+再開可否の `resume_availability.state` は候補の `candidate_unverified`、復元確認済みの `restore_verified`、利用不能の `unusable`、探索未完了の `search_incomplete` を区別する。`verify_resume=True` では再開操作と同じ Model・Trainer の復元検査を行い、確認済みの ID を `resume_checkpoint_available` に返す。保存点は最後に学習を開始した実行の新しい方から調べ、候補を尽くしてから利用不能と判断する。
+
+`wait` の `timeout=None` は無期限、有限の 0 以上の値は秒単位の期限とする。DB のロック待ちと状態照合にも期限を適用する。`0` では待たず一度状態の取得を試す。期限までに取得した状態があれば最後の状態を返し、一度も取得できなければ `deadline_exceeded` に `operation=wait` を含める。実行の停止は `stop` を使う。
 
 `history` は `branches`、`runs`、`events`、`artifacts` を返す。実行IDを指定した場合は、その実行、所属する枝、関連するイベントと成果物を返す。`artifacts` の各保存点には `checkpoint_state` があり、`retained`、`deleting`、`deleted` のいずれかを返す。コピー中に削除依頼へ `in_use` を返した保存点は `retained` のままである。削除後も同じIDから過去の進捗、評価結果、使用履歴をたどれる。分岐元や別の実行の成果物は、その参照を通じてたどれる。指標、評価結果、生成されたログはイベントに含まれる。[履歴と成果物](../20_basic_design/02_history_and_artifacts.md)
 
@@ -98,11 +117,11 @@ XOR CSV の版を変えるときは新しい SHA-256 を指定する。新しい
 
 公開APIから再開経路の各区間と全実行の記録を取得できる。進行中の評価を複数回に分けて読む場合も、一連の取得では読み出し開始時点の確定範囲を保つ。続行・訂正・保存した再集計は新しい評価IDから入力の評価と採用した結果をたどれる。[学習履歴の経路](../20_basic_design/02_history_and_artifacts.md#再開分岐後の学習履歴)・[評価中の記録](09_evaluator.md#評価中の記録)
 
-`history --summary` は run ごとに分岐元・初期化元・ステージ状態と各評価部品の直近の評価を返す。評価ID、保存点ID、進捗、分割、集計値、およびタスクが報告した選択基準を確認できる。サンプル ID と例外の詳細は `history --run RUN` の対応するイベントから取得する。
+`history --summary` は分岐元・初期化元・ステージ状態と、部品ごとに開始順で最新の評価を要約専用の問い合わせで取得する。最新が失敗・進行中ならその評価を返す。評価 ID、保存点 ID、進捗、分割、集計値、タスクが報告した選択基準を確認できる。詳細は `history --run RUN` で取得し、来歴の整合性は `verify` で検証する。
 
 ### 再開前後の履歴の取得例
 
-XORの学習実行 `R1` を更新120で中断し、同じ枝の `R2` で学習を再開して更新200に達したとする。次の順に履歴を読むと、`R2` がどの時点のモデルを引き継いだかが分かる。
+学習実行 `R1` を更新120で中断し、同じ枝の `R2` で学習を再開して更新200に達したとする。以下では実行と保存点の ID を短縮して示す。
 
 | 呼び出し | 読み取る記録 | この例で得られる内容 |
 |---|---|---|
@@ -111,26 +130,32 @@ XORの学習実行 `R1` を更新120で中断し、同じ枝の `R2` で学習�
 
 最終モデルに反映されたのは、`R1` の更新1〜100と `R2` の更新101〜200の計200更新である。`R1` の更新101〜120の記録も元の実行に残るため、実際に計算した更新は `R1` の120回と `R2` の100回を合わせて220回と分かる。
 
-同じ例で、最初の再開試行 `R2` がモデル復元中に失敗し、学習を開始できなかった場合を考える。同じ要求IDでの再送には失敗した `R2` のIDを返す。枝が空いた後、新しい要求IDで `resume` すると、`R1` の現在の `latest` を改めて選ぶ。`C100` が残っていれば新しい実行 `R3` は更新101から始まり、`history(R3)` の再開元は `R1` と `C100` になる。`R2` の失敗理由は `history(R2)` に残る。`C100` が削除されていれば `R1` の残る有効な保存点を学習順で選び、候補がなければ再開できない理由を返す。
+同じ例で、最初の再開試行 `R2` がモデル復元中に失敗し、学習を開始できなかった場合を考える。同じ要求IDでの再送には失敗した `R2` のIDを返す。枝が空いた後、新しい要求IDで `resume` すると、`R1` に残る利用可能な状態を学習順で選ぶ。`C100` が残っていれば新しい実行 `R3` は更新101から始まり、`history(R3)` の再開元は `R1` と `C100` になる。`R2` の失敗理由は `history(R2)` に残る。`C100` が削除されていれば `R1` の残る有効な保存点を学習順で選び、候補がなければ再開できない理由を返す。
 
 ## 成果物の整合性検証
 
-`verify()` は保存済みの記録と成果物を読み取り、プロジェクト全体で各実行の由来と保持する成果物の内容を検証する。検証件数に加え、見つかった不整合をすべて `issues` に返す。各項目には対象を特定する実行IDや成果物IDと理由を含める。たとえば、ある実行の保存点の欠落と別の実行の予測ファイルの破損は同じ応答で確認できる。
+`verify()` は履歴から成果物の登録、実体、関係を辿って検証する。たとえば `logs_saved` が指す登録行の欠落や、登録された成果物の破損を検出し、実行 ID、成果物 ID と理由を `issues` に返す。検証は異常の診断を行い、修復は明示的な別操作で行う。
 
 既存の保存点を使った場合は、実行履歴に記録した成果物IDから元の保存点の記録と生成元の実行をたどれることを確認する。以下は、モデル・学習の開始状態または入力予測の実体を保存する実行について、保存完了と学習・評価の開始の記録を照合する規則である。保存済み測定だけを使った再集計の入力は、集計 ID から元の評価と採用した結果をたどる。 [保存点と実行開始状態](04_checkpoint_management.md)・[集計値と入力](10_evaluation_history_api.md#集計値と入力をたどる)
 
 | 実行履歴 | 開始状態の判定 |
 |---|---|
-| 保存完了前に失敗し、学習・評価も始まっていない | コピーがなくても履歴は整合する。実行の状態は `failed` |
-| 起動前の停止要求で起動を取り消し、開始状態の保存も始まっていない | コピーがなくても履歴は整合する。実行の状態は `interrupted` |
+| 保存完了前に失敗し、学習・評価も始まっていない | 復元後の開始状態は要求しない。受付時に選んだ保存点・予測の入力コピーは検証する。実行の状態は `failed` |
+| 起動前の停止要求で起動を取り消し、開始状態の保存も始まっていない | 受付時の入力を検証する。復元後の開始状態がないのは正常で、実行の状態は `interrupted` |
 | 保存完了を記録した | 利用側のコピーがすべて揃い、利用側で保存した時点の内容と一致することを確認する。その後に実行が失敗した場合も同じ判定を行う |
 | 学習・評価の開始記録があり、それに先立つ保存完了記録がない | 記録順序の不整合として検証失敗とする |
 
-たとえば親の保存点 A から子を開始し、親の A が削除済みであっても、由来の記録と子のコピーが揃い、内容が一致していれば、この検証は成功する。由来をたどれない場合や、子のコピーに欠落・内容の不一致がある場合は失敗する。親に A のファイルが残っていても子のコピーの欠落は検出する。
+全体と実行別の検証では、履歴が指定する具体保存点と、利用側の入力コピーの保存元ID・生成元の実行・種別・状態のSHA-256・長さを照合する。コピーの所有者は利用側の実行である。入力の生成元と枝の分岐元は別々に確認できる。同じ実行内の別保存点に参照を書き換えると、重みが一致しても不整合になる。
+
+保存元を正規に削除しても、保存元の識別記録と利用側の `input_checkpoint` が残れば、その利用履歴を検証できる。復元後に改めて保存する `start_state` は、その開始状態自身の公開時の識別情報と照合する。削除済みの保存点を指定した新規の評価・分岐・再開は拒否する。
 
 `verify()` は移行先でも保存点の `checkpoint_state` を照合する。`deleting` の保存点IDは `pending_deletions` に含める。削除途中のファイルだけが残っていても、ほかに不整合がなければ `issues` は空で、CLIの終了コードは `0` となる。`deleted` の記録と実体の削除が一致すれば正常とする。`retained` の保存点や利用側の独立した開始状態に欠落・破損があれば `issues` に含める。CLIは全体の照合結果を返し、`issues` が1件以上あれば終了コードを `1` とする。
 
-全体の `verify()` は正本の Dataset カタログを読み取り専用で開き、SQLite の整合性、未使用を含む登録済み版・生成レシピ・保持した入力への参照を調べる。`verify(run)` では固定コードによる外部データ・実行環境の照合も行う。DBの確定設定と `config.yaml` の正規化内容が受付時のダイジェストと一致することを検証し、再開には検証済みの設定を使う。版差は `warnings`、実行を妨げる不整合は `issues` に返す。検証操作は実行やデータ版の履歴を書き換えない。
+全体の `verify()` は正本の履歴・保持ファイルに加え、未使用の版も含めて登録版・生成レシピ・固定入力の整合性を調べる。カタログごとに登録済みの監査関数と `source_id` を照合し、その保存ソース専用の子プロセスで補助モジュールも読み込む。`read_only=True` での監査では読み取りトランザクションのスナップショットを渡す。展開キャッシュと監査用の一時 DB は正本に対応する作業領域に置く。保存コードや依存環境の不足、監査関数による拒否は `issues` に理由を記録し、`ready=False` を返す。[Dataset の監査と登録](05_dataset.md#カタログの登録と監査)
+
+`verify(run)` は確定設定の DB・YAML・受付時ダイジェストを照合し、Dataset 版を必要な外部入力で読み出せるか調べる。保存点による評価は保持入力・固定ソース・確定設定を再評価と同じ経路で Model に復元させ、予測による評価は実際の入力成果物を検証する。新しい評価は作成しない。worker が記録した依存と現在の版を照合し、部品が実行不能と判断した差は構造化した `issues`、それ以外の版差は `warnings` に返す。[実行環境と再現](../20_basic_design/06_execution_and_replay.md)
+
+いずれも保存元のコードを信頼できるストアで実行する。import 時の初期化も含めて、保存済み Python コードは実行者の権限で動く。検証フックは読み取り専用が契約で、`read_only=True` の制約は AutoML が管理する正本への書き込みに限る。OS が任意コードのファイルアクセスや副作用を隔離する機能はない。`ready=True` は実施した検証範囲で問題が見つからなかったことを示す。SHA-256 は内容を照合する値で、配布元の署名、コードの安全性、以後の学習成功を証明するものではない。
 
 ## エラー
 
@@ -140,7 +165,10 @@ Pythonで操作を拒否するときは `ExperimentError` を送出する。CLI�
 |---|---|---|
 | `branch_busy` | 対象の枝ですでに実行を受け付けている | `active_run_id` |
 | `invalid_config` | configの解決・検証や指定された実装の読み込みに失敗した | 特定できる場合は対象の設定項目や実装 |
-| `not_found` | 指定された枝、実行、成果物を特定できない | 対象の種類と参照 |
+| `not_found` | 指定された正本、枝、実行、成果物を特定できない | 対象の種類と参照 |
+| `unsupported_store` | Reader が正本の形式に対応していない | ストア形式 |
+| `invalid_store` | 対応形式の正本に不整合がある | 破損の理由 |
+| `deadline_exceeded` | `wait` の期限までに一度も状態を取得できない | `operation=wait`、実行 ID |
 | `invalid_request` | 実行計画と起動時の指定が適合しない、または現在の状態では操作できない | 対象の操作や実行の状態 |
 
 CLI の必須引数の欠落も標準エラーの JSON と終了コード 1 で返す。受付前に拒否された要求には新しい実行IDを割り当てない。受付後の失敗は、発行済みの実行IDの状態と `error` に記録する。起動の失敗には `launch_failed`、起動後の処理の失敗には `execution_failed` を使い、失敗した処理が分かる場合は `details` に含める。

@@ -172,39 +172,59 @@ def resolve_config(raw: dict, source: str | Path) -> dict:
 class Components:
     """A factory bound to a run's resolved settings and data path base."""
 
-    def __init__(self, config: dict, root: str | Path, *, versions: dict | None = None):
+    def __init__(self, config: dict, root: str | Path, *, versions: dict | None = None,
+                 source_id: str | None = None):
         self.specs = config["components"]
         self.root = Path(root)
-        self.versions = dict(versions or {})
+        self.source_id = source_id
+        # The caller's explicit selection is part of evaluation request identity.
+        # Versions discovered later while opening data must not change a retry.
+        self.fixed_versions = dict(versions or {})
+        self.versions = self.fixed_versions.copy()
 
     def __contains__(self, name: str) -> bool:
         return name in self.specs
 
-    def create(self, name: str, expected: type[T], **arguments: Any) -> T:
+    def _implementation(self, name: str, expected: type[T]) -> tuple[type[T], dict]:
         if name not in self.specs:
             raise ExperimentError("invalid_config", f"component {name!r} was not configured", component=name)
         spec = self.specs[name]
         cls = load_implementation(spec["implementation"])
         if not issubclass(cls, expected):
             raise ExperimentError("invalid_config", f"{name} must implement {expected.__name__}", component=name)
-        result = cls.build(copy.deepcopy(spec["settings"]), root=self.root, **arguments)
+        return cls, spec
+
+    def create(self, name: str, expected: type[T], **arguments: Any) -> T:
         from automl.model import Model
+        from automl.transform import Transform
+
+        cls, spec = self._implementation(name, expected)
+        result = cls.build(copy.deepcopy(spec["settings"]), root=self.root, **arguments)
         if isinstance(result, Model):
-            result._automl_definition = copy.deepcopy(spec)
+            result._bind_model_implementation(spec["implementation"])
+        if self.source_id is not None and isinstance(result, Transform):
+            result._bind_component_reference(name, spec, self.source_id)
         return result
+
+    def validate_model_state(self, name: str, state):
+        from automl.model import Model
+
+        cls, spec = self._implementation(name, Model)
+        return cls.validate_checkpoint(state, settings=copy.deepcopy(spec["settings"]), root=self.root)
 
 
 def validate_config(raw: dict, source: str | Path, *, code_source: str | Path | None = None,
                     models: dict | None = None, store_root: str | Path | None = None,
                     evaluation_input: str | None = None, resume_state: dict | None = None,
-                    dependencies: set | None = None) -> tuple[dict, list]:
+                    required_dependencies=()) -> tuple[dict, list, dict]:
     """Validate inside the fixed code tree, without reusing imports from another run."""
     from .replay import process_environment
 
     source = Path(source).resolve()
     project = Path(code_source or source).resolve()
     env = process_environment(project, root=store_root)
-    request = {"raw": raw, "source": str(source), "evaluation_input": evaluation_input}
+    request = {"raw": raw, "source": str(source), "evaluation_input": evaluation_input,
+               "required_dependencies": sorted(required_dependencies)}
     if models:
         from .state import encode_states
 
@@ -218,38 +238,19 @@ def validate_config(raw: dict, source: str | Path, *, code_source: str | Path | 
     try:
         result = subprocess.run(command, cwd=project, env=env, input=json.dumps(request, allow_nan=False),
                                 capture_output=True, text=True, encoding="utf-8")
-    except (OSError, ValueError, TypeError) as exc:
+    except OSError as exc:
+        raise ExperimentError("invalid_config", f"cannot start component validation: {exc}",
+                              validation_incomplete=True) from exc
+    except (ValueError, TypeError) as exc:
         raise ExperimentError("invalid_config", f"cannot start component validation: {exc}") from exc
     try:
         response = json.loads(result.stdout)
     except ValueError as exc:
         reason = result.stderr.strip()[-4096:] or f"exit code {result.returncode}"
-        raise ExperimentError("invalid_config", f"component validation failed: {reason}") from exc
+        raise ExperimentError("invalid_config", f"component validation did not complete: {reason}",
+                              validation_incomplete=True) from exc
     if result.returncode or "error" in response:
         error = response.get("error", {})
         raise ExperimentError(error.get("code", "invalid_config"), error.get("message", "component validation failed"),
                               **error.get("details", {}))
-    required = set(response.get("dependencies", ()))
-    # Versioned implementations can opt in to checking older snapshots whose
-    # base Component predates the metadata hooks. Only inspect declared policy;
-    # model/trainer construction and state restoration stay in the fixed tree.
-    for name in response.get("legacy", ()):
-        spec = response["config"]["components"][name]
-        try:
-            current = load_implementation(spec["implementation"])
-        except ExperimentError:
-            continue
-        if not getattr(current, "checks_legacy_environment", False):
-            continue
-        try:
-            from importlib.metadata import version
-            args = (name, response["config"]["components"], response["config"]["plan"])
-            current.validate_execution(*args)
-            for package in current.dependencies(*args):
-                version(package)
-                required.add(package)
-        except Exception as exc:
-            raise ExperimentError("invalid_config", f"invalid environment for {name}: {exc}", component=name) from exc
-    if dependencies is not None:
-        dependencies.update(required)
-    return response["config"], response["inputs"]
+    return response["config"], response["inputs"], response["environment"]

@@ -75,8 +75,13 @@ class Accuracy(Evaluator):
             sample_id = sample.sample_id
             if sample_id in observed:
                 raise ValueError(f"duplicate sample ID {sample_id!r} in MNIST split {self.split!r}")
+            stages = []
             if saved is None:
-                features = transform.apply([sample.data]).data
+                features, stage = transform.apply_stage([sample.data], input={
+                    "kind": "dataset_batch", "component": "dataset", "dataset_version": version,
+                    "sample_ids": [sample_id],
+                })
+                stages.append(stage)
                 prediction = np.asarray(model.predict(features)).item()
             elif sample_id in saved:
                 prediction = saved[sample_id]
@@ -88,7 +93,8 @@ class Accuracy(Evaluator):
             matched = prediction == label
             correct += matched
             context.record_result(sample_id, {"sample_id": sample_id, "dataset_version": version, "split": self.split},
-                                  {"label": label, "prediction": prediction, "correct": matched})
+                                  {"label": label, "prediction": prediction, "correct": matched},
+                                  **({"transform_stages": stages} if stages else {}))
             observed[sample_id] = prediction
         if not observed:
             raise ValueError(f"empty MNIST evaluation split {self.split!r}")

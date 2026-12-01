@@ -1,7 +1,6 @@
 """Subprocess entry point for validating components from a specific code revision."""
 import base64
 import json
-import importlib.metadata
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -12,6 +11,7 @@ from automl.trainer import Trainer
 
 from automl.experiment.config import Components, load_implementation, resolve_config
 from automl.experiment.errors import ExperimentError
+from automl.experiment.replay import _environment
 
 
 def _validate(request):
@@ -23,52 +23,54 @@ def _validate(request):
         if not evaluator.uses_saved_measurements:
             raise ExperimentError("invalid_request", "evaluation requires a checkpoint or predictions",
                                   component="evaluator")
-    if "resume" in request:
+    resume = request.get("resume")
+    if resume is not None:
         trainer = components.create("trainer", Trainer)
         if not trainer.supports_resume:
             raise ExperimentError("invalid_request", f"cannot resume trainer: {type(trainer).__name__} does not support resuming training",
                                   component="trainer")
-        training = request["resume"]["training"]
-        if isinstance(training, str):
-            training = base64.b64decode(training, validate=True)
-        try:
-            trainer.validate_resume(training, request["resume"]["progress"])
-        except Exception as exc:
-            raise ExperimentError("invalid_request", f"cannot resume trainer: {exc}", component="trainer", restore_error=True) from exc
+    restored_models = {}
     if "states" in request:
         from automl.experiment.state import decode_states
 
         states = decode_states(base64.b64decode(request["states"], validate=True))
         for name, state in states["models"].items():
             try:
-                components.create(name, Model, mode="restore", state=state)
-            except Exception as exc:
+                restored_models[name] = components.create(name, Model, mode="restore", state=state)
+            except (ValueError, KeyError, TypeError) as exc:
                 raise ExperimentError("invalid_config", f"cannot restore model {name!r}: {exc}", component=name, restore_error=True) from exc
+    if resume is not None:
+        training = resume["training"]
+        if isinstance(training, str):
+            training = base64.b64decode(training, validate=True)
+        try:
+            validate_checkpoint = getattr(trainer, "validate_restored_checkpoint", None)
+            if validate_checkpoint is None:
+                trainer.validate_resume(training, resume["progress"])
+            else:
+                validate_checkpoint(restored_models, training, resume["progress"])
+            validate_transforms = getattr(trainer, "validate_transform_resume", None)
+            if validate_transforms is not None:
+                validate_transforms(components, training)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ExperimentError("invalid_request", f"cannot resume trainer: {exc}", component="trainer", restore_error=True) from exc
 
     inputs = []
-    dependencies = set()
-    legacy = []
+    dependencies = set(request.get("required_dependencies", ()))
     for name, spec in components.specs.items():
         cls = load_implementation(spec["implementation"])
         if name != "trainer" or "train" in resolved["plan"]:
-            if hasattr(cls, "dependencies"):
-                dependencies.update(cls.dependencies(name, components.specs, resolved["plan"]))
-            else:
-                legacy.append(name)
+            dependencies.update(cls.dependencies(name, components.specs, resolved["plan"]))
         if issubclass(cls, Dataset):
             try:
                 for digest, path in cls.replay_files(spec["settings"], source).items():
                     inputs.append({"component": name, "sha256": digest, "path": str((source / path).resolve())})
             except Exception as exc:
                 raise ExperimentError("invalid_config", f"cannot locate inputs for {name}: {exc}", component=name) from exc
-    # Include transitive packages actually loaded by validation (e.g. scipy via nnAudio).
-    for module, dist in (("scipy", "scipy"), ("torch", "torch"), ("nemo", "nemo_toolkit"),
-                         ("mamba_ssm", "mamba-ssm"), ("torchaudio", "torchaudio")):
-        if module in sys.modules:
-            dependencies.add(dist)
-    for dist in dependencies:
-        importlib.metadata.version(dist)
-    return {"config": resolved, "inputs": inputs, "dependencies": sorted(dependencies), "legacy": legacy}
+    environment = _environment(dependencies)
+    if missing := [name for name, version in environment.items() if version is None]:
+        raise ExperimentError("invalid_config", "Missing required dependencies", dependencies=missing)
+    return {"config": resolved, "inputs": inputs, "environment": environment}
 
 
 def main():
