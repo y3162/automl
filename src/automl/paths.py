@@ -3,6 +3,7 @@
 import os
 import tempfile
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 
 
@@ -12,6 +13,17 @@ def work_directory(store: Path, *, fallback: Path) -> Path:
         if parent.name == "store":
             return parent.parent / "work" / store.relative_to(parent)
     return fallback
+
+
+def store_work_directory(store: Path | str) -> Path:
+    """Find the work area for a normalized Store path without creating it."""
+    store = Path(store).resolve()
+    digest = sha256(os.fsencode(store)).hexdigest()
+    fallback = store.parent / "work" / ".stores" / digest
+    directory = work_directory(store, fallback=fallback)
+    if directory.resolve().is_relative_to(store):
+        return store.parent / f".automl-work-{digest}"
+    return directory
 
 
 @contextmanager

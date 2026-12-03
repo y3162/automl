@@ -15,7 +15,7 @@ from examples.xor.components.catalog import json_bytes
 from examples.xor.components.data import CsvDataset, InlineDataset, ScaleFeatures
 
 
-FIXTURE = Path(__file__).resolve().parents[3] / "configs/examples/xor/samples.csv"
+FIXTURE = Path(__file__).resolve().parents[3] / "src/examples/xor/samples.csv"
 
 
 def test_reapply_xor_transforms_to_unlabeled_features():
@@ -209,7 +209,7 @@ def test_reevaluating_an_xor_checkpoint_with_a_corrected_csv_label(workspace):
     csv.write_bytes(rows + b"104,1,-1,1\n")
     first_version = hashlib.sha256(csv.read_bytes()).hexdigest()
     (source / "train.yaml").write_text(yaml.safe_dump({
-        "extends": "configs/examples/xor/full_batch.yaml", "components": {
+        "extends": "tests/examples/xor/legacy/full_batch.yaml", "components": {
             "dataset": {"settings": {"path": csv.name}},
             "trainer": {"settings": {"rounds": 1}},
         },

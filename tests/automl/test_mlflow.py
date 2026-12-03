@@ -47,7 +47,7 @@ def test_export_retry_and_projection_rebuild(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     original = tmp_path / "original"
     original.mkdir()
-    recipe = Path(__file__).resolve().parents[2] / "configs/examples/xor/full_batch.yaml"
+    recipe = Path(__file__).resolve().parents[2] / "tests/examples/xor/legacy/full_batch.yaml"
     config = yaml.safe_load(recipe.read_bytes())
     config["components"]["dataset"]["settings"]["path"] = "samples.csv"
     config["components"]["trainer"]["settings"].update(rounds=1, save_every=1)

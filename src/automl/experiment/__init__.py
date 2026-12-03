@@ -1,13 +1,25 @@
-"""Public API for local machine-learning experiments."""
+"""Local machine-learning experiments and their recorded facts."""
 
-from .api import Experiment
-from .config import Components
-from .errors import ExperimentError
-
-__all__ = ["Components", "Experiment", "ExperimentError", "Interrupted", "RunContext"]
+__all__ = ["Store", "Error", "Result"]
 
 
 def __getattr__(name):
+    if name == "Store":
+        from .public import Store
+        return Store
+    if name in {"Error", "Result"}:
+        from . import values
+        return getattr(values, name)
+    # Existing projects can still import the pre-Store Python interfaces explicitly.
+    if name == "Experiment":
+        from .api import Experiment
+        return Experiment
+    if name == "Components":
+        from .config import Components
+        return Components
+    if name == "ExperimentError":
+        from .errors import ExperimentError
+        return ExperimentError
     if name in {"Interrupted", "RunContext"}:
         from . import runtime
         return getattr(runtime, name)

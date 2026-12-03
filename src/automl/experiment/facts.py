@@ -1,0 +1,325 @@
+"""Write data versions, usage, checkpoints, and logs under the writer's transaction."""
+
+from .records import read_payload
+from .values import (
+    Error,
+    digest_bytes,
+    digest_text,
+    integer,
+    invalid,
+    json_text,
+    nonempty,
+    object_fields,
+    stored_json,
+)
+
+
+RESERVED_LOGS = frozenset({"stdout", "stderr", "evaluators"})
+
+
+def _array(value, field):
+    if not isinstance(value, list):
+        raise invalid(f"{field} must be an array.")
+    return value
+
+
+def _parent_id(value, field, expected):
+    if field in value and value[field] != expected:
+        raise invalid(f"{field} must match the enclosing record.")
+
+
+def _unique(records, fields, name):
+    keys = {tuple(record[field] for field in fields) for record in records}
+    if len(keys) != len(records):
+        raise invalid(f"{name} must have unique {', '.join(fields)} values.")
+
+
+def _version_input(version_id, value):
+    object_fields(
+        value, "Version input", required=("ordinal", "kind"),
+        optional=("version_id", "input_version_id", "corpus_id", "corpus_digest"),
+    )
+    _parent_id(value, "version_id", version_id)
+    ordinal = integer(value["ordinal"], "Version input ordinal")
+    kind = value["kind"]
+    input_id = value.get("input_version_id")
+    corpus_id = value.get("corpus_id")
+    corpus_digest = value.get("corpus_digest")
+    if kind == "version":
+        nonempty(input_id, "Input version ID")
+        if corpus_id is not None or corpus_digest is not None:
+            raise invalid("A version input may only specify input_version_id.")
+    elif kind == "corpus":
+        nonempty(corpus_id, "Corpus ID")
+        digest_text(corpus_digest, "Corpus digest")
+        if input_id is not None:
+            raise invalid("A corpus input may only specify corpus_id and corpus_digest.")
+    else:
+        raise invalid("Version input kind must be version or corpus.")
+    return {
+        "version_id": version_id,
+        "ordinal": ordinal,
+        "kind": kind,
+        "input_version_id": input_id,
+        "corpus_id": corpus_id,
+        "corpus_digest": corpus_digest,
+    }
+
+
+def _sample_input(version_id, sample_id, value):
+    object_fields(
+        value, "Sample input", required=("input_ordinal", "external_sample_id"),
+        optional=("version_id", "sample_id"),
+    )
+    _parent_id(value, "version_id", version_id)
+    _parent_id(value, "sample_id", sample_id)
+    return {
+        "version_id": version_id,
+        "sample_id": sample_id,
+        "input_ordinal": integer(value["input_ordinal"], "Sample input ordinal"),
+        "external_sample_id": nonempty(value["external_sample_id"], "External sample ID"),
+    }
+
+
+def _sample(version_id, kind, value, blobs):
+    required = ["sample_id", "split", "sample_inputs"]
+    optional = ["version_id"]
+    if kind == "bytes":
+        required.append("content")
+    else:
+        optional.append("digest")
+    object_fields(value, "Sample", required=required, optional=optional)
+    _parent_id(value, "version_id", version_id)
+    sample_id = nonempty(value["sample_id"], "Sample ID")
+    split = nonempty(value["split"], "Sample split")
+    digest = None
+    if kind == "bytes":
+        content = value["content"]
+        digest = digest_bytes(content, "Sample content")
+        blobs[digest] = content
+    elif value.get("digest") is not None:
+        raise invalid("A recipe sample cannot retain a content digest.")
+    inputs = [
+        _sample_input(version_id, sample_id, item)
+        for item in _array(value["sample_inputs"], "Sample inputs")
+    ]
+    _unique(inputs, ("input_ordinal", "external_sample_id"), "Sample inputs")
+    inputs.sort(key=lambda item: (item["input_ordinal"], item["external_sample_id"]))
+    return {
+        "version_id": version_id,
+        "sample_id": sample_id,
+        "split": split,
+        "digest": digest,
+        "sample_inputs": inputs,
+    }
+
+
+def _version(value):
+    object_fields(
+        value, "Version", required=("version_id", "kind", "version_inputs", "samples"),
+        optional=("recipe", "criteria"),
+    )
+    version_id = nonempty(value["version_id"], "Version ID")
+    kind = value["kind"]
+    if kind not in ("recipe", "bytes"):
+        raise invalid("Version kind must be recipe or bytes.")
+    payload = {"version_id": version_id, "kind": kind}
+    if kind == "recipe":
+        object_fields(
+            value, "Recipe version",
+            required=("version_id", "kind", "version_inputs", "samples", "recipe", "criteria"),
+        )
+        payload.update(recipe=value["recipe"], criteria=value["criteria"])
+    elif "recipe" in value or "criteria" in value:
+        raise invalid("A byte version cannot have a recipe or criteria.")
+    inputs = [
+        _version_input(version_id, item)
+        for item in _array(value["version_inputs"], "Version inputs")
+    ]
+    _unique(inputs, ("ordinal",), "Version inputs")
+    blobs = {}
+    samples = [
+        _sample(version_id, kind, item, blobs) for item in _array(value["samples"], "Samples")
+    ]
+    _unique(samples, ("sample_id",), "Samples")
+    payload["version_inputs"] = sorted(inputs, key=lambda item: item["ordinal"])
+    payload["samples"] = sorted(samples, key=lambda item: item["sample_id"])
+    return payload, blobs
+
+
+def require_sample(db, version_id, sample_id):
+    if db.execute(
+        "SELECT 1 FROM samples WHERE version_id = ? AND sample_id = ?", (version_id, sample_id)
+    ).fetchone() is None:
+        raise Error("not_found", f"Sample {sample_id!r} in version {version_id!r} does not exist.")
+
+
+def _check_version_references(db, run_id, version):
+    inputs = {item["ordinal"]: item for item in version["version_inputs"]}
+    corpus_ids = {item["corpus_id"] for item in inputs.values() if item["kind"] == "corpus"}
+    if corpus_ids:
+        receipt = db.execute(
+            "SELECT arguments FROM requests WHERE operation = 'start' "
+            "AND json_extract(result, '$.run_id') = ?", (run_id,)
+        ).fetchone()
+        declared = {
+            item["corpus_id"]
+            for item in stored_json(receipt["arguments"], "start arguments")["external_corpora"]
+        } if receipt else set()
+        if not corpus_ids <= declared:
+            names = ", ".join(repr(name) for name in sorted(corpus_ids - declared))
+            raise invalid(f"The run's start request must declare corpora {names}.")
+    for item in inputs.values():
+        input_id = item["input_version_id"]
+        if item["kind"] == "version" and db.execute(
+            "SELECT 1 FROM versions WHERE version_id = ?", (input_id,)
+        ).fetchone() is None:
+            raise Error("not_found", f"Input version {input_id!r} does not exist.")
+    for sample in version["samples"]:
+        for reference in sample["sample_inputs"]:
+            item = inputs.get(reference["input_ordinal"])
+            if item is None:
+                raise invalid("Sample input ordinal must identify an input of the same version.")
+            if item["kind"] == "version":
+                require_sample(db, item["input_version_id"], reference["external_sample_id"])
+
+
+def register_version(database, db, run_id, component_name, version):
+    """Return the version ID and retain the original registrar on repeat submissions."""
+    nonempty(component_name, "Data component name")
+    component = db.execute(
+        "SELECT role FROM components WHERE run_id = ? AND name = ?", (run_id, component_name)
+    ).fetchone()
+    if component is None or component["role"] != "data":
+        raise invalid("Version registration requires a data component of this run.")
+    payload, blobs = _version(version)
+    version_id = payload["version_id"]
+    recipe = json_text(payload["recipe"]) if "recipe" in payload else None
+    criteria = json_text(payload["criteria"]) if "criteria" in payload else None
+    if db.execute("SELECT 1 FROM versions WHERE version_id = ?", (version_id,)).fetchone():
+        previous = read_payload(db, {"record": "version", "version_id": version_id})
+        for field in ("commit_order", "run_id", "component_name"):
+            del previous[field]
+        if json_text(previous) != json_text(payload):
+            raise invalid(f"Version {version_id!r} already has different content.")
+        return version_id
+
+    _check_version_references(db, run_id, payload)
+    for content in blobs.values():
+        database.put_blob(db, content)
+    db.execute(
+        "INSERT INTO versions (version_id, run_id, component_name, kind, recipe, criteria) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (version_id, run_id, component_name, payload["kind"], recipe, criteria),
+    )
+    db.executemany(
+        "INSERT INTO version_inputs (version_id, ordinal, kind, input_version_id, corpus_id, corpus_digest) "
+        "VALUES (:version_id, :ordinal, :kind, :input_version_id, :corpus_id, :corpus_digest)",
+        payload["version_inputs"],
+    )
+    db.executemany(
+        "INSERT INTO samples (version_id, sample_id, split, digest) "
+        "VALUES (:version_id, :sample_id, :split, :digest)",
+        payload["samples"],
+    )
+    db.executemany(
+        "INSERT INTO sample_inputs (version_id, sample_id, input_ordinal, external_sample_id) "
+        "VALUES (:version_id, :sample_id, :input_ordinal, :external_sample_id)",
+        (reference for sample in payload["samples"] for reference in sample["sample_inputs"]),
+    )
+    return version_id
+
+
+_OMITTED = object()
+
+
+def record_usage(_database, db, run_id, process, position, version_id, sample_id, conditions=_OMITTED):
+    """Append the next position or accept an identical retry of an old one."""
+    process = integer(process, "Usage process", minimum=0)
+    position = integer(position, "Usage position", minimum=1)
+    version_id = nonempty(version_id, "Usage version ID")
+    sample_id = nonempty(sample_id, "Usage sample ID")
+    conditions = json_text({} if conditions is _OMITTED else conditions)
+    existing = db.execute(
+        "SELECT version_id, sample_id, conditions FROM usages "
+        "WHERE run_id = ? AND process = ? AND position = ?", (run_id, process, position)
+    ).fetchone()
+    if existing is not None:
+        if tuple(existing) != (version_id, sample_id, conditions):
+            raise invalid(f"Usage process {process} position {position} already has different content.")
+        return
+    previous_position = db.execute(
+        "SELECT MAX(position) FROM usages WHERE run_id = ? AND process = ?", (run_id, process)
+    ).fetchone()[0]
+    if position != (previous_position or 0) + 1:
+        raise invalid(f"Usage position must immediately follow the recorded usage of process {process}.")
+    require_sample(db, version_id, sample_id)
+    db.execute(
+        "INSERT INTO usages (run_id, process, position, version_id, sample_id, conditions) "
+        "VALUES (?, ?, ?, ?, ?, ?)", (run_id, process, position, version_id, sample_id, conditions)
+    )
+
+
+def record_checkpoint(database, db, run_id, ordinal, progress, state, extents):
+    """Record state with the usage prefixes it includes."""
+    ordinal = integer(ordinal, "Checkpoint ordinal")
+    progress = json_text(progress)
+    digest = digest_bytes(state, "Checkpoint state")
+    ends = {}
+    for extent in _array(extents, "Checkpoint extents"):
+        object_fields(extent, "Checkpoint extent", required=("process", "end_position"))
+        process = integer(extent["process"], "Checkpoint extent process", minimum=0)
+        end = integer(extent["end_position"], "Checkpoint extent end position", minimum=1)
+        if process in ends:
+            raise invalid("Checkpoint extents must have unique process numbers.")
+        ends[process] = end
+    ordered_ends = sorted(ends.items())
+
+    existing = db.execute(
+        "SELECT id, progress, original_state_digest FROM checkpoints WHERE run_id = ? AND ordinal = ?",
+        (run_id, ordinal)
+    ).fetchone()
+    if existing is not None:
+        original_ends = [tuple(row) for row in db.execute(
+            "SELECT process, end_position FROM checkpoint_extents WHERE checkpoint_id = ? ORDER BY process",
+            (existing["id"],)
+        )]
+        if (existing["progress"], existing["original_state_digest"], original_ends) != (
+            progress, digest, ordered_ends
+        ):
+            raise invalid(f"Checkpoint ordinal {ordinal} already has different content.")
+        return existing["id"]
+
+    for process, end in ordered_ends:
+        count = db.execute(
+            "SELECT COUNT(*) FROM usages WHERE run_id = ? AND process = ? AND position <= ?",
+            (run_id, process, end)
+        ).fetchone()[0]
+        if count != end:
+            raise invalid(f"Checkpoint extent for process {process} requires usage through position {end}.")
+    database.put_blob(db, state)
+    checkpoint_id = db.execute(
+        "INSERT INTO checkpoints (run_id, ordinal, original_state_digest, state_digest, progress) "
+        "VALUES (?, ?, ?, ?, ?)", (run_id, ordinal, digest, digest, progress)
+    ).lastrowid
+    db.executemany(
+        "INSERT INTO checkpoint_extents (checkpoint_id, process, end_position) VALUES (?, ?, ?)",
+        ((checkpoint_id, process, end) for process, end in ordered_ends),
+    )
+    return checkpoint_id
+
+
+def record_log(database, db, run_id, name, content, *, reserved=False):
+    nonempty(name, "Log name")
+    if name in RESERVED_LOGS and not reserved:
+        raise invalid(f"Log name {name!r} is reserved for the writer.")
+    digest = digest_bytes(content, "Log content")
+    existing = db.execute("SELECT id, digest FROM logs WHERE run_id = ? AND name = ?", (run_id, name)).fetchone()
+    if existing is not None:
+        if existing["digest"] != digest:
+            raise invalid(f"Log {name!r} already has different content.")
+        return existing["id"]
+    database.put_blob(db, content)
+    return db.execute(
+        "INSERT INTO logs (run_id, name, digest) VALUES (?, ?, ?)", (run_id, name, digest)
+    ).lastrowid

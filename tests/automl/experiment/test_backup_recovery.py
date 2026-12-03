@@ -18,7 +18,7 @@ from automl.experiment import Experiment, ExperimentError
 
 
 PROJECT = Path(__file__).resolve().parents[3]
-CONFIG = "configs/examples/xor/inline.yaml"
+CONFIG = "tests/examples/xor/legacy/inline.yaml"
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ def store_area():
 
 def cli(cwd, root, *args, exit_code=0, reader=PROJECT / "src"):
     completed = subprocess.run(
-        [sys.executable, "-P", "-m", "automl", "--root", str(root), *map(str, args)],
+        [sys.executable, "-P", "-m", "automl.legacy_cli", "--root", str(root), *map(str, args)],
         cwd=cwd, env={**os.environ, "PYTHONPATH": str(reader)},
         capture_output=True, text=True, timeout=90,
     )

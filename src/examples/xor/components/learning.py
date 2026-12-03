@@ -85,6 +85,19 @@ class FullBatch(Trainer):
 
     def _train_round(self, context, model, transform, version, features, labels, ids, rng,
                      round_number, position):
+        def record_batch(sample_ids, details):
+            nonlocal position
+            position += 1
+            context.add(usage_id=str(position), position=position, sample_ids=sample_ids,
+                        dataset_version=version, split="train", batch_id=str(position), details=details)
+
+        loss = self.update_round(model, transform, version, features, labels, ids, rng,
+                                 round_number, record_batch)
+        return position, loss
+
+    def update_round(self, model, transform, version, features, labels, ids, rng,
+                     round_number, record_batch):
+        """Update in batch order and pass each batch's actual inputs to the caller."""
         total_loss = 0.0
         for batch in self.batches(len(ids), rng):
             inputs = features[batch]
@@ -99,13 +112,11 @@ class FullBatch(Trainer):
                     raise ValueError(f"XOR transform changed the number of samples in batch {sample_ids}")
                 details["transform_stages"] = [stage]
             loss = model.update(inputs, labels[batch], self.rate)
-            position += 1
-            context.add(usage_id=str(position), position=position, sample_ids=sample_ids,
-                        dataset_version=version, split="train", batch_id=str(position), details=details)
+            record_batch(sample_ids, details)
             if not math.isfinite(loss):
                 raise ValueError(f"non-finite XOR training loss at round {round_number}")
             total_loss += loss * len(batch)
-        return position, total_loss / len(ids)
+        return total_loss / len(ids)
 
     def _validate(self, components, context, model, completed):
         if "validation" not in components:

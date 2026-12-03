@@ -5,7 +5,7 @@ from pathlib import Path
 
 from corpora.catalog import CATALOG
 from corpora.index import setup_audio
-from examples.mnist.prepare import DEPLOYMENT, IDX_ENV, setup_data as setup_mnist
+from examples.mnist.prepare import CORPUS_PATH, IDX_ENV, setup_data as setup_mnist
 
 
 def configured_sources(project, env):
@@ -54,7 +54,7 @@ def main():
         except (OSError, ValueError) as exc:
             failures.append(f"mnist: {exc}")
         else:
-            print(f"{DEPLOYMENT}: {counts['train']} training and {counts['test']} test images")
+            print(f"{CORPUS_PATH}: {counts['train']} training and {counts['test']} test images")
     try:
         setup_audio(project, sources, jobs)
     except (OSError, RuntimeError) as exc:

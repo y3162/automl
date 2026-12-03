@@ -18,7 +18,7 @@ from automl.experiment import Experiment, ExperimentError, engine
 
 
 PROJECT = Path(__file__).resolve().parents[3]
-INLINE = "configs/examples/xor/inline.yaml"
+INLINE = "tests/examples/xor/legacy/inline.yaml"
 TERMINAL = {"succeeded", "failed", "interrupted"}
 
 
@@ -36,7 +36,7 @@ def wait(experiment, run, *, until=None, timeout=60):
 
 def cli(root, source, *args, exit_code=0):
     proc = subprocess.run(
-        [sys.executable, "-P", "-m", "automl", "--root", str(root), *args],
+        [sys.executable, "-P", "-m", "automl.legacy_cli", "--root", str(root), *args],
         env={**os.environ, "PYTHONPATH": str(PROJECT / "src")},
         cwd=source, capture_output=True, text=True, timeout=90,
     )
@@ -163,14 +163,14 @@ def test_cancel_before_launch_then_retry_training(workspace):
 def test_fork_with_empty_retain_trains_the_csv_product_model_from_scratch(workspace):
     root, source = workspace
     (source / "one-round.yaml").write_text(yaml.safe_dump({
-        "extends": "configs/examples/xor/train.yaml",
+        "extends": "tests/examples/xor/legacy/train.yaml",
         "components": {"trainer": {"settings": {"rounds": 1}}},
     }))
     exp = Experiment(root, source=source)
     parent = exp.start(exp.branch(), "one-round.yaml")
     assert wait(exp, parent)["status"] == "succeeded"
 
-    child = cli(root, source, "start", "configs/examples/xor/product_target.yaml", "--fork", parent,
+    child = cli(root, source, "start", "tests/examples/xor/legacy/product_target.yaml", "--fork", parent,
                 "--retain-none")["run_id"]
     with pytest.raises(ExperimentError, match="retain requires"):
         exp.start(exp.branch(), "fast.yaml", retain=[])

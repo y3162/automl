@@ -157,6 +157,7 @@ def test_tdt_only_skips_enhanced_recognition_and_retains_targets():
 def test_tdt_cpu_rejected_only_for_training(tmp_path):
     from automl.experiment.config import resolve_config
     from automl.experiment import ExperimentError
+    from methods.asr_guided_se.v1.trainer import GuidedSEMambaPPTrainer
     prefix = "methods.asr_guided_se.v1"
     manifest = tmp_path / "pairs"
     manifest.write_text("{}\n")
@@ -170,6 +171,10 @@ def test_tdt_cpu_rejected_only_for_training(tmp_path):
     with pytest.raises(ExperimentError, match="TDT training requires a CUDA"):
         resolve_config(raw, tmp_path)
     assert resolve_config({**raw, "plan": ["evaluate"]}, tmp_path)["plan"] == ["evaluate"]
+    trainer = GuidedSEMambaPPTrainer({"device": "cpu"})
+    model = SimpleNamespace(guidance=GuidanceV1(tdt_loss_enabled=True))
+    with pytest.raises(ValueError, match="TDT training requires a CUDA"):
+        trainer.run({"model": model})
 
 
 @pytest.mark.gpu

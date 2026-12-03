@@ -7,12 +7,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import yaml
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("nnAudio")
 pytest.importorskip("torchaudio")
 
-from automl.experiment.config import load_config, load_implementation
+from automl.experiment.config import load_implementation
 from methods.asr_guided_se.v1 import semambapp
 from methods.asr_guided_se.v1.data import WaveBatch
 from methods.asr_guided_se.v1.error_mask import centered_token_ids, crop_error_mask
@@ -50,10 +51,11 @@ class FrozenFixture(torch.nn.Module):
 
 def test_training_config_selects_the_versioned_backbone():
     root = Path(__file__).resolve().parents[2]
-    config = load_config("configs/asr_guided_se/v1/train.yaml", root)["components"]["model"]
-    component = load_implementation(config["implementation"])
+    config = yaml.safe_load((root / "configs/asr_guided_se/v1/train.yaml").read_text())
+    model = next(item for item in config["components"] if item["name"] == "model")
+    component = load_implementation(model["class_name"])
     assert component is SpeechEnhancementModel
-    settings = component.resolve_settings(config["settings"], root)
+    settings = component.resolve_settings(model["settings"], root)
     assert settings["backbone"] == "semambapp"
     assert component.resolve_settings({}, root)["backbone"] == settings["backbone"]
     with pytest.raises(ValueError, match="Unknown speech backbone"):

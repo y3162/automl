@@ -15,7 +15,7 @@ import pytest
 
 from automl.experiment import Experiment
 from examples.mnist.data import MnistDataset
-from examples.mnist.prepare import DEPLOYMENT, IDX_ENV, deployed_files, setup_data
+from examples.mnist.prepare import CORPUS_PATH, DEPLOYMENT, IDX_ENV, corpus_files, deployed_files, setup_data
 
 
 def copy_files(project, directory):
@@ -38,6 +38,8 @@ def test_make_setup_data_redeploys_individual_files_with_the_same_identity(mnist
     settings = {"validation_size": 4}
     initial = MnistDataset.build(settings, root=mnist_project)
     first_id = initial.create_version("original IDX")
+    link = mnist_project / CORPUS_PATH
+    original = link.resolve(strict=True)
     # Keep a stale legacy WAL open while switching the deployment. The normal
     # reader must obtain labels and pixels from the explicitly configured IDX.
     legacy = mnist_project / DEPLOYMENT.with_name("metadata.sqlite3")
@@ -51,6 +53,9 @@ def test_make_setup_data_redeploys_individual_files_with_the_same_identity(mnist
                        cwd=mnist_project, check=True,
                        env={**os.environ, "PYTHONPATH": str(repo / "src")})
         assert deployed_files(mnist_project) == relocated
+        assert {role: path.resolve(strict=True) for role, path in corpus_files(link).items()} == relocated
+        assert original != link.resolve(strict=True)
+        assert all(path.is_file() for path in corpus_files(original).values())
         assert db.execute("SELECT label FROM samples").fetchone() == (9,)
         rebuilt = MnistDataset.build(settings, root=mnist_project)
         assert rebuilt.create_version("rebuilt IDX") == first_id
@@ -110,12 +115,14 @@ def test_missing_file_preserves_previous_setup(mnist_project, tmp_path):
 
 def test_failed_deployment_publication_preserves_original(mnist_project, tmp_path, monkeypatch):
     deployment = mnist_project / DEPLOYMENT
+    link = mnist_project / CORPUS_PATH
+    generation = link.resolve(strict=True)
     original = deployment.read_bytes()
     relocated = copy_files(mnist_project, tmp_path / "new")
     replace = os.replace
 
     def fail_replace(src, dst):
-        if dst == deployment:
+        if dst == link:
             raise OSError("deployment publication failed")
         return replace(src, dst)
 
@@ -123,6 +130,7 @@ def test_failed_deployment_publication_preserves_original(mnist_project, tmp_pat
     with pytest.raises(OSError, match="deployment publication failed"):
         setup_data(mnist_project, relocated)
     assert deployment.read_bytes() == original
+    assert link.resolve(strict=True) == generation
 
 
 def test_dataset_split_membership_and_pixel_lookup_survive_repartition(mnist_project):

@@ -60,20 +60,24 @@ def _catalog(store: Path) -> Path:
 
 
 class MnistVersion(DatasetVersion):
-    def __init__(self, paths: dict[str, Path], files: dict, validation_size: int):
+    def __init__(self, paths: dict[str, Path], files: dict | None, validation_size: int):
         self.images = {}
         self.labels = {}
         self.pixel_digests = {}
+        self.files = {}
         with ExitStack() as opened:
             for partition, (image_role, label_role) in PARTITIONS.items():
                 images = opened.enter_context(open_idx(paths[image_role]))
                 digests = []
                 with open_idx(paths[label_role]) as labels:
                     observed, values = read_idx_pair(partition, images, labels, pixel_digests=digests)
-                _compare(files, observed)
+                if files is not None:
+                    _compare(files, observed)
+                self.files.update(observed)
                 self.images[partition] = images
                 self.labels[partition] = values
                 self.pixel_digests[partition] = digests
+            _check_validation_size(self.files, validation_size)
             self._close_files = finalize(self, opened.pop_all().close)
         train_count = len(self.labels["train"])
         split_at = train_count - validation_size

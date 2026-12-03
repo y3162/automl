@@ -37,5 +37,7 @@ addopts = "-p pytest_workspace -p no:cacheprovider"
 markers = ["gpu: requires physical CUDA hardware. An unavailable device is a test environment error."]
 
 [tool.setuptools.package-data]
+"examples.xor" = ["samples.csv"]
+"automl.experiment" = ["schema.sql"]
 "methods.asr_guided_se.v1" = ["NOTICE"]
 "methods.asr_guided_se.v1.wer_normalization" = ["LICENSE"]

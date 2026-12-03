@@ -1,11 +1,33 @@
-extends: configs/examples/mnist/classifier/train.yaml
+plan: train_then_evaluate
+external_corpora:
+  - corpus_id: mnist
+    path: data/mnist
 components:
-  model:
-    implementation: examples.mnist.classifier.model.MLPClassifier
+  - name: dataset
+    role: data
+    class_name: examples.mnist.store_components.StoreMnistDataset
+  - name: transform
+    role: transform
+    class_name: examples.mnist.classifier.store_components.StoreFlattenImages
+  - name: model
+    role: model
+    class_name: examples.mnist.classifier.store_components.StoreMLPClassifier
     settings: {width: 128, seed: 7}
-  trainer:
-    settings: {epochs: 6, limit: 2048}
-  validation:
-    settings: {limit: 128}
-  evaluator:
-    settings: {limit: null}
+  - name: evaluator
+    role: evaluator
+    class_name: examples.mnist.classifier.store_components.StoreAccuracy
+    settings: {split: test, limit: null, save_predictions: true}
+  - name: trainer
+    role: trainer
+    class_name: examples.mnist.classifier.store_components.StoreMiniBatchSGD
+    settings:
+      epochs: 6
+      limit: 2048
+      batch_size: 32
+      learning_rate: 0.25
+      seed: 17
+      final_evaluators: [evaluator]
+  - name: validation
+    role: evaluator
+    class_name: examples.mnist.classifier.store_components.StoreAccuracy
+    settings: {split: validation, limit: 128}

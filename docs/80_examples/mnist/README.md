@@ -1,10 +1,10 @@
-# MNIST で AutoML の実行経路を試す
+# MNIST の CPU 実験
 
-[数字分類](classifier/README.md) と [GAN](gan/README.md) は、同じ MNIST 版を共有する CPU 実験。少数サンプルで学習し、データ使用履歴、保存点、評価集計、予測・生成物が実際につながるかを確認する。
+非圧縮の IDX を使い、NumPy で [数字分類](classifier/README.md) と [GAN](gan/README.md) を学習する。保存点を指定して評価し、使った画像、測定、集計、予測や生成画像を実行 ID から参照できる。
 
 ## 初回の準備
 
-プロジェクトルートで `make venv-examples` を実行する。`.env` がなければ `.env.example` をコピーし、非圧縮の IDX ファイルを一つずつ指定する。各ファイルの名前とディレクトリは任意。相対パスはプロジェクトルートを基準に解決する。
+プロジェクトルートで `make venv-examples` を実行する。`.env` がなければ `.env.example` をコピーし、4 ファイルのパスを指定する。ファイル名は任意で、相対パスはプロジェクトルートを基準に解決する。
 
 ```sh
 MNIST_TRAIN_IMAGES=/datasets/mnist/train-images-idx3-ubyte
@@ -19,45 +19,36 @@ make setup-data CORPUS=mnist
 export CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 ```
 
-`make setup-data` は各 IDX の形式、ファイル長、ラベル値、分割内の画像とラベルの件数を照合し、4 ファイルの配置を `data/work/mnist/idx_paths.json` に一括で反映する。配置は `.env` の指定から再生成できる。配布時の訓練データ 60,000 件のうち先頭 55,000 件が train、末尾 5,000 件が validation。公式テスト 10,000 件が test に対応する。設定の件数制限は各分割を開いた後に適用する。
+`make setup-data` は各 IDX の形式、ファイル長、ラベル値、画像とラベルの件数を照合する。検査に通った 4 ファイルを指すディレクトリへのリンクを `data/mnist` に反映する。学習と評価の設定はコーパス名 `mnist` とその相対パスを指定する。Start が解決したリンク先はその実行で使い続けるため、実行中は、その実行が参照する IDX と `data/work/mnist/` の配置を保持する。
 
-版 ID は 4 ファイルの役割・件数・SHA-256 と `validation_size` で決まる。これらを保存する正本カタログは `data/store/datasets/mnist/idx.sqlite3` にある。ファイルを移動しても、同じ役割に同じバイト列を指定すれば同じ版になる。sample ID の行番号は各画像・ラベルのペアで 0 から始まる。版を開くと 4 ファイルの構造と識別情報を照合する。取得時には検証したラベルを使い、読み出した画素のバイト列を行ごとのハッシュで照合してから `float32` の 0〜1 に復号する。`automl verify` は外部ファイルがない環境でも正本の版 ID と登録を確認できる。`automl verify --run RUN` では、その実行で使った版を現在の 4 ファイルから読めることも検証する。
+公式訓練分割の先頭 55,000 件が `train`、末尾 5,000 件が `validation`、公式テスト 10,000 件が `test` に対応する。各分割を開いてから設定の件数制限を適用する。
 
-## 学習と検証
+データ部品は、4 ファイルの役割・件数・SHA-256 と分割サイズ、画像の変換規則をレシピ版として `store.sqlite` に登録する。サンプル ID の行番号は公式分割ごとに 0 から始まる。保存点から評価すると、保存点に記録した版の基準で 4 ファイルを照合する。取得時には画素のバイト列を行ごとのハッシュで照合してから、0〜1 の `float32` に復号する。
 
-上の環境を有効にしたシェルで実行する。各タスクのモデル計算・乱数生成は NumPy を使う。実行 ID と段階ごとの状態が表示される。
+## 学習と評価
+
+プロジェクトルートで次を実行する。分類は `classifier/train.yaml`、GAN は `gan/train.yaml` を指定する。
 
 ```sh
-python - <<'PY'
-from automl.experiment import Experiment
-
-experiment = Experiment("data/store")
-for task in ("classifier", "gan"):
-    config = f"configs/examples/mnist/{task}/train.yaml"
-    run = experiment.start(experiment.branch(), config)
-    status = experiment.wait(run)
-    print(task, run, status["stages"])
-    if status["status"] != "succeeded":
-        raise SystemExit(f"{run} ended with {status['status']}: {status['error']}")
-    check = experiment.verify(run)
-    if not check["ready"]:
-        raise SystemExit(check["issues"])
-PY
+automl start --request-id mnist-classifier-1 --config configs/examples/mnist/classifier/train.yaml
 ```
 
-`automl history --summary` で分岐元・評価に使った保存点・集計値を一覧できる。`automl verify` は正本全体の履歴と成果物を照合する。復元時は `data/store/` をコピーし、同じ版の外部 IDX を復元先の `.env` に設定して `make setup-data` を実行する。各実行の `automl verify --run RUN` が `ready: true` を返すことを確認する。
+結果の `run_id` を `RUN` に設定する。新しく実行する場合は新しい要求 ID を使う。同じ要求 ID と引数の再送は、受領済みの実行 ID を返す。
 
-`datasets/mnist/catalog.sqlite3` に登録した旧版には、旧正本に紐づく Reader と、その Reader が要求する外部データの配置を使う。新しい登録は `datasets/mnist/idx.sqlite3` に記録する。[正本のバックアップと復元](../../90_operations_and_maintenance/01_data_and_backup.md)
+```sh
+automl wait --request-id mnist-classifier-1-wait --run-id "$RUN"
+automl read --read-only --record checkpoints --run-id "$RUN"
+automl read --read-only --record evaluations --run-id "$RUN"
+```
 
-MNIST ディレクトリ内の回帰試験は `.venvs/examples/bin/python -m pytest -q tests/examples/mnist` で実行する。共通の停止・保存・再開試験も含む examples 全体は `.venvs/examples/bin/python -m pytest -q tests/examples` を使う。[テスト手順](../../50_unit_testing/01_unit_test_design.md#実行方法)
+`wait` の `state` と `stages` に実行と各段階の結果が入る。`read --record usages` では各実行で使った画像を順に参照する。評価 ID を `evaluation` の一件取得に渡すと、入力の保存点 ID、画像ごとの測定結果、測定を参照する集計、名前付きバイト列を確認できる。[公開 API](../../30_detailed_design/01_experiment_api.md)
 
-正本を MLflow に同期してから、同じ表示用 DB で UI を起動する。分類では訓練損失と正解率、GAN では生成器・識別器それぞれの訓練損失と、検証・テストの識別器損失を比較できる。 [同期コマンドと UI の起動](../../90_operations_and_maintenance/02_make_and_scripts.md#mlflow-の同期と閲覧)
+## 別の場所で同じデータ版を使う
+
+実行と書き込みが終わったら `store.sqlite` と `blobs/` を一緒にコピーする。コピー先の `.env` に同じ 4 ファイルを設定し、`make setup-data CORPUS=mnist` でリンクを生成する。パスが変わっても同じ役割のファイルが同じバイト列なら元の版を使える。Store の記録は外部データの準備前でも読める。新規実行の受付には解決できるリンクが必要で、保存点を使う評価では IDX の照合も行う。[正本の移行手順](../../90_operations_and_maintenance/01_data_and_backup.md)
+
+MNIST のテストは `.venvs/examples/bin/python -m pytest -q tests/examples/mnist` で実行する。テストは小さな IDX を作り、分類、GAN、停止と続き、データ版の照合、結果の読み出しを検査する。[テスト手順](../../50_unit_testing/01_unit_test_design.md#実行方法)
 
 ## 公表比較の正本
 
-分類と GAN の比較表は、過去の正本のバックアップ（`project_id=e8fcdc353848802363f92721a5b293c8`）に属する。両タスクの Dataset 版は `9f53140433a2804dd6bcac35ee4b50ab929a4a570e26d3a7d2c7c7fb92b37e05`。各表に記した ID と値は、この正本の履歴・保持された実体との読み取り照合による。新しい実験ではそこで発行された ID を使う。[分類の比較](classifier/README.md#線形モデルと-mlp-の比較)・[GAN の比較](gan/README.md#更新数と学習率の比較)
-
-## 次に追加したい機能
-
-- **評価結果の一括登録**。全件評価すると、現在の `record_result` は画像ごとに書き込みトランザクションを開く。バッチ単位で登録でき、再送時も各測定 ID で重複を判定できれば、10,000 件の公式テストにも同じ履歴を残しやすい。
-- **MLflow に表示する成果物の選択**。GAN は検証用とテスト用の生成画像を正本に保存する。設定で `generated.pgm` のような少数の出力を選んでプレビューできると、実行間で生成結果を比較しやすい。
+分類と GAN の比較表は、過去の正本のバックアップ（`project_id=e8fcdc353848802363f92721a5b293c8`）に属する。両タスクのデータ版は `9f53140433a2804dd6bcac35ee4b50ab929a4a570e26d3a7d2c7c7fb92b37e05`。各表の Run・評価・保存点 ID と値は当時の記録で参照した。Store で再実行した際は、今回の実行で発行された整数 ID を使う。[分類の比較](classifier/README.md#線形モデルと-mlp-の比較)・[GAN の比較](gan/README.md#更新数と学習率の比較)

@@ -17,12 +17,15 @@ If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is 
 
 ## 実装と設定
 
+- 差分レビューで合意した Q1〜Q33 を反映した実験基盤の契約に従う。論理的な事実、`store.sqlite` の表定義、公開 API、子プロセスの規則は、プロジェクト共通要件から参照できる。[プロジェクト共通要件](docs/10_requirements/00_project_requirements.md)
 - 共通の実行基盤と公開 API は `src/automl/`、手法固有の実装は `src/methods/`、コーパスの読み取りと索引作成は `src/corpora/`、小さな実行例は `src/examples/` に置く。
 - 学習率や更新回数を変えるときは、まず `configs/` の対象 YAML で該当する部品の `settings` を調べる。新旧の実装を選んで比較する場合は、既存の設定から従来の版を指定できる形で新しい版を追加する。[手法の配置と版管理](docs/90_operations_and_maintenance/03_source_layout_and_versions.md)
 
 ## 実験とテスト
 
-- 実験の起動・再開・評価と履歴の参照には `automl` CLI または `automl.experiment.Experiment` を使う。結果を報告するときは実行 ID を添え、比較では評価に使ったデータ分割、保存点、指標を確認する。[Experiment の公開 API](docs/30_detailed_design/01_experiment_api.md)
+- 実験の開始・続き・評価と履歴の参照には `automl` CLI または `automl.experiment.Store` を使う。結果を報告するときは実行 ID を添え、比較では評価に使ったデータ分割、保存点、指標を確認する。[Store の公開 API](docs/30_detailed_design/01_experiment_api.md)
+- `start` で外部コーパスを使う場合は、`external_corpora` に識別子と `data/` 配下の相対パスを渡す。外部コーパスを使わない学習では空の一覧を使い、入力を持たないレシピ版でも生成規則、乱数シードなどの生成条件、照合基準を記録する。[外部データ](docs/20_basic_design/06_execution_and_replay.md#パス外部データソース)・[データ版](docs/30_detailed_design/05_dataset.md#データ版)
 - 履歴と保持する成果物の正本は `data/store/`、再生成できる索引や中間ファイルは `data/work/` に置く。外部コーパスのパスは計算機ごとの `.env` に設定する。[データの配置とバックアップ](docs/90_operations_and_maintenance/01_data_and_backup.md)
+- store をディレクトリコピーで移行するときは、全実行と書き込み操作を終え、SQLite の回復と本体への反映を済ませた `store.sqlite` と `blobs/` をコピーする。[バックアップ](docs/90_operations_and_maintenance/01_data_and_backup.md#バックアップ)
 - VoiceBank+DEMAND の SNR shift は `recipes/` の Git 管理 JSONL と `.env` で指定した原音から再現する。[音源の準備](docs/80_examples/asr_guided_se/README.md#環境と音源の準備)
 - 変更した領域は対応する `tests/` 配下のテストで確認する。テスト用の履歴や成果物には `data/mock/store/`、中間ファイルには `data/mock/work/` を使う。examples だけを試すときは `make venv-examples`（`make venv` はその別名）の後、`.venvs/examples/bin/python -m pytest -q tests/examples` を実行する。CPU プロファイルは `make venv-examples venv-mlflow venv-speech-cpu` で3環境を準備し、`make test-cpu`（別名 `make test`）で実行する。GPU 固有の試験は `make test-gpu` で別に実行する。テストのコピー元・先、一時ファイル、依存ライブラリのキャッシュも `data/mock/` の各試験専用領域に置き、片付けは自分が作った領域に限る。[テスト設計](docs/50_unit_testing/01_unit_test_design.md)

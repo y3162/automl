@@ -1,6 +1,6 @@
 # Makefile と運用スクリプト
 
-Makefile は、人がプロジェクトルートで定型作業を実行するための入口とする。通常の操作はターゲット名だけで完結し、その計算機の仮想環境と標準のデータ配置を使う。実験ごとの起動・再開や条件の指定には、Experiment の公開 CLI・Python API を使う。 [Experiment の公開インターフェース](../30_detailed_design/01_experiment_api.md)
+Makefile は、人がプロジェクトルートで定型作業を実行するための入口とする。通常の操作はターゲット名だけで完結し、その計算機の仮想環境と標準のデータ配置を使う。実験ごとの起動・再開や条件の指定には、Store の公開 CLI・Python API を使う。 [Store の公開 API](../30_detailed_design/01_experiment_api.md)
 
 ## Make ターゲット
 
@@ -9,14 +9,14 @@ Makefile は、人がプロジェクトルートで定型作業を実行する�
 | 操作 | 内容 |
 | --- | --- |
 | `make venv` / `make venv-examples` | XOR・MNIST と共通基盤のテスト用に `.venvs/examples` を作る。 |
-| `make venv-mlflow` | MLflow の同期・閲覧・テスト用に `.venvs/mlflow` を作る。 |
+| `make venv-mlflow` | 旧形式の正本の MLflow 同期・閲覧・テスト用に `.venvs/mlflow` を作る。 |
 | `make venv-speech-cpu` | `uv` で Python 3.12 と CPU 版 PyTorch を使う音声テスト環境 `.venvs/speech-cpu` を準備する。 |
 | `make setup-data` | `.env` に実体パスを設定したコーパスの配置情報と、必要な作業用メタデータを作る。 |
 | `make test` / `make test-cpu` | CPU で完結する試験を実行する。 |
 | `make test-gpu` | `gpu` マーカー付きの試験を CUDA 環境で実行する。必要な GPU 台数を利用できないときは環境エラーを返す。 |
 | `make clean-mock` | テスト用の `data/mock/` を削除する。 |
 
-コーパスを準備する場合は `make venv-examples` を実行する。`.env.example` をひな形に `.env` を記入し、`make setup-data` を実行する。音声コーパスのディレクトリへのリンクは `data/corpora/` に作る。MNIST は 4 ファイルのパスを個別に指定し、`make setup-data CORPUS=mnist` で一つの配置情報として反映できる。再構築できる索引と配置情報は `data/work/` に置き、`data/store/` に確定したデータセット版、登録済みレシピ、人手による訂正を保持する。[MNIST のファイル設定と検証](../80_examples/mnist/README.md#初回の準備)
+コーパスを準備する場合は `make venv-examples` を実行する。`.env.example` をひな形に `.env` を記入し、`make setup-data` を実行する。音声コーパスのディレクトリへのリンクは `data/corpora/` に作る。MNIST は 4 ファイルのパスを個別に指定する。`make setup-data CORPUS=mnist` はファイルを照合し、その組に対応する `data/mnist` のリンクを作る。実験では利用するコーパスへのリンクを `external_corpora` に指定する。再構築できる索引と配置情報は `data/work/` に置く。 [外部コーパスの指定](../20_basic_design/06_execution_and_replay.md#パス外部データソース)・[MNIST の準備](../80_examples/mnist/README.md)
 
 `make setup-data` は既定で `.venvs/examples` を使い、`VENV` で変更できる。`make test-cpu` は共通基盤・コーパス・examples を `.venvs/examples`、MLflow を `.venvs/mlflow`、音声手法を `.venvs/speech-cpu` で実行する。初回は `make venv-examples venv-mlflow venv-speech-cpu` で準備する。試験開始前に3環境の依存と PyTorch のビルド種別を確認する。CPU プロファイルは NeMo の読み込み前から Numba の CUDA バックエンドを無効にする。CUDA ドライバ、GPU 可用性照会、Mamba 等の CUDA 拡張は不要。CPU の前処理試験で使う NeMo の配布メタデータに従い、`cuda-bindings` パッケージも仮想環境に入る。examples のみなら `make venv-examples` と `.venvs/examples/bin/python -m pytest -q tests/examples` で確認できる。`make venv` は `make venv-examples` の別名である。
 
@@ -24,31 +24,19 @@ GPU プロファイルは `scripts/setup_speech_v0.sh` で準備した `.venvs/s
 
 テストで使う小さな入力例は Git で管理する。`make test` は各環境の準備後、実データ用の `.env` を設定する前でも実行できる。pytest は一時ファイル、`tmp_path`、ライブラリのキャッシュに `data/mock/work/` の起動ごとに異なるディレクトリを使う。正本にはケース専用の `data/mock/store/` 配下、またはケース専用の一時プロジェクト配下を使う。 [テスト用の正本](01_data_and_backup.md#テスト用の正本)
 
-## MLflow の同期と閲覧
+## 旧形式の正本の MLflow 表示
 
-実験を実行済み、またはバックアップから `data/store/` を復元済みのプロジェクトルートで実行する。同期コマンドが成功したら、同じディレクトリでサーバーを起動する。
+旧形式の実験記録を表示するときは、その形式に対応する `automl.mlflow` に旧正本のパスを渡す。Store の履歴参照は `read` を使う。 [Store の公開 API](../30_detailed_design/01_experiment_api.md)
 
 ```sh
 make venv-mlflow
-.venvs/mlflow/bin/python -m automl.mlflow --root data/store
+.venvs/mlflow/bin/python -m automl.mlflow --root data/legacy/store
 .venvs/mlflow/bin/mlflow server \
-  --backend-store-uri sqlite:///data/work/mlflow/tracking.db \
+  --backend-store-uri sqlite:///data/legacy/work/mlflow/tracking.db \
   --host 127.0.0.1 --port 5000
 ```
 
-サーバーを起動した計算機のブラウザーで `http://127.0.0.1:5000` を開き、実験 `AutoML` を選ぶ。別の計算機からはそのホストの画面またはポート転送を使う。標準配置では同期先の SQLite DB が `data/work/mlflow/tracking.db`、成果物のコピーが `data/work/mlflow/artifacts/` にできる。空の作業領域でも、復元した正本だけを指定すれば表示用の DB を構築できる。
-
-同期は一度の反映で終了する。履歴を追加したら同期コマンドを再実行する。通常同期では同期先を確認し、完全反映済みの時点から正本の指標の追記を取り込む。`--full` は一つの正本スナップショットから指標履歴、MLflow に表示される最新値、設定と来歴を全件照合する。`--root` は対象とする一つの対応形式の正本を指す。別の SQLite DB を使う場合は同期の `--tracking-uri` と、UI 起動時の `--backend-store-uri` を同じ URI に揃える。別のディレクトリから起動する場合は SQLite の絶対パスを使う。稼働中のリモート Tracking サーバーを使う場合は、その URL を `--tracking-uri` で指定し、同じサーバーの UI を開く。リモート同期では、その同期先に書くすべてのコピーが共有するロックファイルを `--lock-path` で指定する。[同期の前後関係と診断](../20_basic_design/02_history_and_artifacts.md#mlflow-trackingへの記録)
-
-`automl/lineage.json` には、固定したデータ版、各評価が開いた版・使用した分割、採点した予測の生成元、診断履歴が含まれる。指標キーは `automl.mlflow.decode_metric_key()` で元のフィールドに戻せる。
-
-旧形式や指標履歴と表示値に矛盾がある同期先を再構築するには、同じ正本を指定し、新しい MLflow 実験名で同期する。同期が成功したら UI で新しい実験を開く。
-
-```sh
-.venvs/mlflow/bin/python -m automl.mlflow --root data/store --experiment AutoML-rebuilt --full
-```
-
-以前のバックアップの結果を閲覧する場合も、選んだ復元時点を新しい同期先へ同期する。表示 DB と表示用成果物は `work` の派生データである。
+同期に使った表示 DB を指定してサーバーを起動し、ブラウザーで `http://127.0.0.1:5000` の実験 `AutoML` を開く。
 
 ## 音声コーパスの準備
 
@@ -90,7 +78,7 @@ with open_corpus(Path.cwd(), "librispeech") as (db, source):
         samples, sample_rate = sf.read(source / row[0])
 ```
 
-固定済みの Dataset 版から読む実装では、正本に記録した相対パスとハッシュを使う。`open_corpus(..., retained=True)` で実体パスを確定し、有効期間内に照合と読取を行う。派生索引の再構築前にもこの入口を使える。索引と音声を組み合わせる準備処理は通常の `open_corpus()` を使う。
+実行時は作業ディレクトリに用意したコーパスへのリンクから素材を取得し、データ部品が保存したレシピと照合基準を使って内容を確かめる。索引と音声を組み合わせる準備処理には `open_corpus()` を使う。 [外部コーパスの指定](../20_basic_design/06_execution_and_replay.md#パス外部データソース)
 
 各コーパスを一時 DB に読み込み、完成したテーブルと検証した実体へのリンクを反映する。公開前に素材の読取に失敗した場合は、従来のリンクとテーブルを保持する。公開中に中断した場合は未完了印が残り、そのコーパスを `open_corpus()` で開く操作が失敗する。`make setup-data CORPUS=<corpus_id>` で再構築し、索引とリンク先の照合が成功すると印を解除する。リンク先の変更にも同じコマンドを使う。
 

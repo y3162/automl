@@ -11,7 +11,7 @@ import pytest
 
 from corpora.catalog import CATALOG
 from corpora.index import INDEX, setup_audio
-from examples.mnist.prepare import DEPLOYMENT, IDX_ENV, deployed_files
+from examples.mnist.prepare import CORPUS_PATH, DEPLOYMENT, IDX_ENV, deployed_files
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -58,6 +58,11 @@ def test_make_dispatches_and_rebuilds_only_selected_corpus(make_project, write_a
     result = make("JOBS=2")
     assert result.returncode == 0, result.stderr
     assert (project / DEPLOYMENT).is_file()
+    mnist_link = project / CORPUS_PATH
+    assert mnist_link.is_symlink()
+    assert mnist_link.resolve().is_relative_to((project / "data/work").resolve())
+    for role in IDX_ENV:
+        assert (mnist_link / f"{role}.idx").resolve() == mnist / role
     links = project / "data/corpora"
     assert deployed_files(project) == {role: mnist / role for role in IDX_ENV}
     assert (links / "babble").resolve() == project / "first corpus"

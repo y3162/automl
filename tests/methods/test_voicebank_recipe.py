@@ -8,13 +8,12 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+import yaml
 
 pytest.importorskip("torch")
 pytest.importorskip("torchaudio")
 
 from automl.experiment import Experiment
-from automl.experiment.config import load_config, resolve_config
-from automl.experiment.errors import ExperimentError
 from corpora.index import setup_audio
 from methods.asr_guided_se.v1 import data as voicebank_data
 from methods.asr_guided_se.v1.catalog import audit_catalog
@@ -49,14 +48,24 @@ def test_local_recipe_reproduces_the_recorded_version_and_changes_only_the_shift
 
     directory = Path("configs/asr_guided_se/v1/ablation")
     shutil.copytree(source / directory, tmp_path / directory)
-    for config in sorted((tmp_path / directory).glob("A*.yaml")):
-        parts = load_config(config, tmp_path)["components"]
+    ablations = [(False, False, False), (True, False, False), (False, True, False), (False, False, True),
+                 (True, True, False), (True, False, True), (False, True, True), (True, True, True)]
+    for path, enabled in zip(sorted((tmp_path / directory).glob("A*.yaml")), ablations, strict=True):
+        config = yaml.safe_load(path.read_text())
+        assert config["plan"] == "train"
+        assert {item["corpus_id"] for item in config["external_corpora"]} == {
+            "vctk_0_80", "demand_48khz", "babble", "ssn",
+        }
+        parts = {item["name"]: item for item in config["components"]}
         assert parts["dataset"]["settings"]["sha256"] == expected_version
-        resolved = VoiceBankPairs.resolve_settings(parts["dataset"]["settings"], tmp_path)
-        assert tmp_path / resolved["manifest"] == minus15
+        assert parts["dataset"]["settings"]["recipe"] == str(SNR_RECIPE)
+        assert parts["dataset"]["settings"]["snr_shift_db"] == -15
+        guidance = parts["model"]["settings"]["guidance"]
+        assert (guidance["asr_features_enabled"], guidance["tdt_loss_enabled"], guidance["error_weight_enabled"]) == enabled
         assert parts["validation"]["settings"] == {"split": "test", "limit": None, "test_material": True,
                                                   "device": "cuda"}
         assert parts["trainer"]["settings"]["train_split"] == "train"
+        assert parts["trainer"]["settings"]["micro_batch_size"] == (4 if path.stem in {"A1", "A3", "A5"} else 8)
     with recipe.open("r+") as stream:
         duplicated = stream.readline()
         stream.seek(0, 2)
@@ -65,8 +74,9 @@ def test_local_recipe_reproduces_the_recorded_version_and_changes_only_the_shift
         prepare_snr_manifest(tmp_path, -15)
     assert hashlib.sha256(minus15.read_bytes()).hexdigest() == expected_version
     minus15.write_text(minus10.read_text())
-    with pytest.raises(ExperimentError, match="manifest checksum mismatch"):
-        resolve_config(load_config(directory / "A7.yaml", tmp_path), tmp_path)
+    dataset = VoiceBankPairs({"manifest": str(minus15.relative_to(tmp_path)), "sha256": expected_version}, root=tmp_path)
+    with pytest.raises(ValueError, match="manifest checksum mismatch"):
+        dataset.open_for_run("dataset")
 
 
 def test_source_paths_follow_corpus_links_and_explicit_recordings_root(tmp_path):
@@ -137,6 +147,21 @@ def test_prepare_manifest_checks_candidate_before_replacing_a_valid_manifest(tmp
     dataset = VoiceBankPairs.build({}, root=tmp_path)
     version = dataset.create_version("prepared")
     assert version == hashlib.sha256(original).hexdigest()
+
+    def register(component_name, definition):
+        assert component_name == "dataset"
+        assert definition["version_id"] == version
+        assert definition["kind"] == "recipe"
+        assert definition["criteria"]["manifest_sha256"] == version
+        corpus_input, = definition["version_inputs"]
+        assert corpus_input["corpus_id"] == "voicebank_demand"
+        sample, = definition["samples"]
+        assert sample["sample_id"] == "p001_001" and sample["split"] == "train"
+        assert len(sample["sample_inputs"]) == 2
+        return version
+
+    monkeypatch.setattr(voicebank_data.runtime, "register_version", register)
+    assert dataset.open_for_run("dataset")[1].sample_ids("train") == ["p001_001"]
 
     add_pair("testset", "p001_001")
     setup_audio(tmp_path, {"voicebank_demand": corpus}, jobs=1)

@@ -34,7 +34,7 @@ def mnist_project(tmp_path, monkeypatch):
 @pytest.fixture
 def recovery_experiment(mnist_project):
     examples_tests = Path(__file__).resolve().parent
-    configs = Path("configs/examples")
-    shutil.copytree(examples_tests.parents[1] / configs, mnist_project / configs)
+    shutil.copytree(examples_tests / "mnist/legacy", mnist_project / "configs/examples/mnist")
+    shutil.copytree(examples_tests / "xor/legacy", mnist_project / "tests/examples/xor/legacy")
     shutil.copy(examples_tests / "recovery_cases.py", mnist_project)
     return Experiment(mnist_project / "data/mock/store", source=mnist_project)

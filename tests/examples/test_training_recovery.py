@@ -204,10 +204,13 @@ class ApplyBeforeOrAfterResume(Trainer):
 
 def training_config(experiment, task, trainer=None):
     configs = {
-        "xor": ("xor/inline", {"rounds": 4, "save_every": 2, "batch_size": 4,
-                               "selection_metric": "error_rate", "minimize": True}),
-        "classifier": ("mnist/classifier/train", {"epochs": 3, "limit": 4, "batch_size": 4}),
-        "gan": ("mnist/gan/train", {"steps": 4, "save_every": 2, "train_limit": 2, "batch_size": 3}),
+        "xor": ("tests/examples/xor/legacy/inline.yaml", {
+            "rounds": 4, "save_every": 2, "batch_size": 4, "selection_metric": "error_rate", "minimize": True,
+        }),
+        "classifier": ("configs/examples/mnist/classifier/train.yaml", {"epochs": 3, "limit": 4, "batch_size": 4}),
+        "gan": ("configs/examples/mnist/gan/train.yaml", {
+            "steps": 4, "save_every": 2, "train_limit": 2, "batch_size": 3,
+        }),
     }
     base, settings = configs[task]
     components = {"trainer": {"settings": settings}}
@@ -220,7 +223,7 @@ def training_config(experiment, task, trainer=None):
         components["evaluator"] = {"settings": {"count": 4}}
     name = f"{trainer or task}.yaml"
     (experiment.source / name).write_text(yaml.safe_dump({
-        "extends": f"configs/examples/{base}.yaml", "components": components,
+        "extends": base, "components": components,
     }))
     return name
 

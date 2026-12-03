@@ -15,8 +15,9 @@ def workspace():
     with TemporaryDirectory(prefix="xor-api-", dir=store_parent) as scratch:
         work = mock / "work" / Path(scratch).name
         source = work / "project"
-        configs = Path("configs/examples/xor")
+        configs = Path("tests/examples/xor/legacy")
         shutil.copytree(project / configs, source / configs)
+        shutil.copyfile(project / "src/examples/xor/samples.csv", source / configs / "samples.csv")
         fast = {"extends": (configs / "inline.yaml").as_posix(),
                 "components": {"trainer": {"settings": {"rounds": 2, "save_every": 1}}}}
         (source / "fast.yaml").write_text(yaml.safe_dump(fast))

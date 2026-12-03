@@ -1,9 +1,33 @@
-extends: configs/examples/mnist/classifier/evaluate.yaml
-plan: [train, evaluate]
+plan: train_then_evaluate
+external_corpora:
+  - corpus_id: mnist
+    path: data/mnist
 components:
-  trainer:
-    implementation: examples.mnist.classifier.trainer.MiniBatchSGD
-    settings: {epochs: 2, limit: 256, batch_size: 32, learning_rate: 0.25, seed: 17, selection_metric: accuracy}
-  validation:
-    implementation: examples.mnist.classifier.evaluation.Accuracy
+  - name: dataset
+    role: data
+    class_name: examples.mnist.store_components.StoreMnistDataset
+  - name: transform
+    role: transform
+    class_name: examples.mnist.classifier.store_components.StoreFlattenImages
+  - name: model
+    role: model
+    class_name: examples.mnist.classifier.store_components.StoreSoftmaxClassifier
+    settings: {seed: 7}
+  - name: evaluator
+    role: evaluator
+    class_name: examples.mnist.classifier.store_components.StoreAccuracy
+    settings: {split: test, limit: 64, save_predictions: true}
+  - name: trainer
+    role: trainer
+    class_name: examples.mnist.classifier.store_components.StoreMiniBatchSGD
+    settings:
+      epochs: 2
+      limit: 256
+      batch_size: 32
+      learning_rate: 0.25
+      seed: 17
+      final_evaluators: [evaluator]
+  - name: validation
+    role: evaluator
+    class_name: examples.mnist.classifier.store_components.StoreAccuracy
     settings: {split: validation, limit: 32}

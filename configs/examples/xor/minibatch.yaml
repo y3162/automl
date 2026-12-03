@@ -1,9 +1,39 @@
-extends: configs/examples/xor/full_batch.yaml
+plan: train_then_evaluate
+external_corpora: []
 components:
-  trainer:
-    implementation: examples.xor.components.learning.MiniBatch
+  - name: dataset
+    role: data
+    class_name: examples.xor.store_components.data.CsvDataset
+    settings:
+      path: src/examples/xor/samples.csv
+  - name: transform
+    role: transform
+    class_name: examples.xor.store_components.data.ScaleFeatures
+    settings:
+      scale: 0.5
+  - name: model
+    role: model
+    class_name: examples.xor.store_components.model.TinyMLP
+    settings:
+      width: 8
+      seed: 7
+  - name: trainer
+    role: trainer
+    class_name: examples.xor.store_components.learning.MiniBatch
     settings:
       rounds: 20
       rate: 0.35
       batch_size: 32
       save_every: 5
+      final_evaluators: [evaluator]
+  - name: validation
+    role: evaluator
+    class_name: examples.xor.store_components.scoring.Accuracy
+    settings:
+      split: validation
+  - name: evaluator
+    role: evaluator
+    class_name: examples.xor.store_components.scoring.Accuracy
+    settings:
+      split: test
+      on_error: continue

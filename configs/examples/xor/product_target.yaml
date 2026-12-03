@@ -1,8 +1,30 @@
-extends: configs/examples/xor/train.yaml
+plan: train
+external_corpora: []
 components:
-  model:
-    implementation: examples.xor.components.model.ProductLogistic
-  trainer:
+  - name: dataset
+    role: data
+    class_name: examples.xor.store_components.data.CsvDataset
     settings:
+      path: src/examples/xor/samples.csv
+  - name: transform
+    role: transform
+    class_name: examples.xor.store_components.data.ScaleFeatures
+    settings:
+      scale: 0.5
+  - name: model
+    role: model
+    class_name: examples.xor.store_components.model.ProductLogistic
+    settings: {}
+  - name: trainer
+    role: trainer
+    class_name: examples.xor.store_components.learning.FullBatch
+    settings:
+      rounds: 100
+      rate: 0.8
       save_every: 1
       target_score: 1.0
+  - name: validation
+    role: evaluator
+    class_name: examples.xor.store_components.scoring.Accuracy
+    settings:
+      split: validation

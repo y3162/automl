@@ -1,0 +1,8 @@
+extends: tests/examples/xor/legacy/train.yaml
+components:
+  model:
+    implementation: examples.xor.components.model.ProductLogistic
+  trainer:
+    settings:
+      save_every: 1
+      target_score: 1.0

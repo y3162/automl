@@ -1,30 +1,38 @@
-plan: [train, evaluate]
+plan: train_then_evaluate
+external_corpora: []
 components:
-  dataset:
-    implementation: examples.xor.components.data.CsvDataset
+  - name: dataset
+    role: data
+    class_name: examples.xor.store_components.data.CsvDataset
     settings:
-      path: configs/examples/xor/samples.csv
-  transform:
-    implementation: examples.xor.components.data.ScaleFeatures
+      path: src/examples/xor/samples.csv
+  - name: transform
+    role: transform
+    class_name: examples.xor.store_components.data.ScaleFeatures
     settings:
       scale: 0.5
-  model:
-    implementation: examples.xor.components.model.TinyMLP
+  - name: model
+    role: model
+    class_name: examples.xor.store_components.model.TinyMLP
     settings:
       width: 8
       seed: 7
-  trainer:
-    implementation: examples.xor.components.learning.FullBatch
+  - name: trainer
+    role: trainer
+    class_name: examples.xor.store_components.learning.FullBatch
     settings:
       rounds: 100
       rate: 0.8
       save_every: 25
-  validation:
-    implementation: examples.xor.components.scoring.Accuracy
+      final_evaluators: [evaluator]
+  - name: validation
+    role: evaluator
+    class_name: examples.xor.store_components.scoring.Accuracy
     settings:
       split: validation
-  evaluator:
-    implementation: examples.xor.components.scoring.Accuracy
+  - name: evaluator
+    role: evaluator
+    class_name: examples.xor.store_components.scoring.Accuracy
     settings:
       split: test
       on_error: continue

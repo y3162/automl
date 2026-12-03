@@ -1,8 +1,10 @@
+import json
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from automl import runtime
 from automl.dataset import Sample
 from automl.experiment.runtime import Interrupted
 from methods.asr_guided_se.v1.evaluation import WordErrorRate
@@ -69,6 +71,36 @@ def test_partial_wer_cannot_complete(failure, fixed_speech_model):
     assert context.record_result.call_count == 1
     context.publish_aggregate.assert_not_called()
     assert fixed_speech_model.generator.training
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_store_wer_confirms_each_measurement_before_later_failure(interrupted, fixed_speech_model, monkeypatch):
+    wave = torch.zeros(16)
+    pairs = Mock()
+    pairs.sample_ids.return_value = ["first", "second"]
+    pairs.get_sample.side_effect = [
+        Sample("first", (wave, wave), {"transcript": "cat"}),
+        FileNotFoundError("second"),
+    ]
+    components = {"dataset": Mock(open_for_run=Mock(return_value=("v1", pairs)))}
+    stop = Mock(side_effect=[False, interrupted])
+    log, record, aggregate = Mock(), Mock(), Mock()
+    monkeypatch.setattr(runtime, "stop_requested", stop)
+    monkeypatch.setattr(runtime, "record_log", log)
+    monkeypatch.setattr(runtime, "record_measurement", record)
+    monkeypatch.setattr(runtime, "record_aggregate", aggregate)
+    evaluator = WordErrorRate({"device": "cpu"})
+    with pytest.raises(runtime.Interrupted if interrupted else FileNotFoundError):
+        evaluator.measure(components, fixed_speech_model, 9)
+    first, last = log.call_args_list
+    assert first.args[0] == "evaluation_targets-9"
+    assert json.loads(first.args[1])["sample_ids"] == ["first", "second"]
+    assert last.args[0] == "wer_processed-9"
+    assert json.loads(last.args[1]) == {"utterances": 1}
+    record.assert_called_once_with(9, "v1", "first", {
+        "hypothesis": "cat", "errors": 0, "words": 1, "split": "test", "inference_mode": "enhance",
+    })
+    aggregate.assert_not_called()
 
 
 @pytest.mark.parametrize("limit", [False, True, 0, -1, 1.5, "2"])

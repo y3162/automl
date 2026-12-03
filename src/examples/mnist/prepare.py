@@ -5,16 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import struct
 from collections.abc import Mapping
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import mkdtemp
 from typing import BinaryIO
 
 from automl.paths import sync_path
 
 
-DEPLOYMENT = Path("data/work/mnist/idx_paths.json")
+CORPUS_PATH = Path("data/mnist")
+WORK_PATH = Path("data/work/mnist")
+DEPLOYMENT = CORPUS_PATH / "idx_paths.json"
 PARTITIONS = {
     "train": ("train_images", "train_labels"),
     "test": ("test_images", "test_labels"),
@@ -94,28 +97,46 @@ def _read_paths(path: Path) -> dict[str, Path]:
 
 def deployed_files(project: Path) -> dict[str, Path]:
     try:
-        return _read_paths(project / DEPLOYMENT)
+        if (project / CORPUS_PATH).is_symlink():
+            return _read_paths(project / DEPLOYMENT)
+        return _read_paths(project / WORK_PATH / DEPLOYMENT.name)
     except FileNotFoundError as exc:
         raise FileNotFoundError("MNIST files are not configured. Run make setup-data CORPUS=mnist") from exc
 
 
 def setup_data(project: Path, files: Mapping[str, Path]) -> dict[str, int]:
-    """Publish one validated, disposable mapping, with no independent index or journal."""
+    """Publish one directory of validated file links for Store to resolve at reception."""
     if not isinstance(files, Mapping) or files.keys() != IDX_ENV.keys():
         raise ValueError(f"Expected a path for each MNIST IDX file ({', '.join(IDX_ENV)})")
-    paths = {role: str((project / files[role]).resolve(strict=True)) for role in IDX_ENV}
-    destination = project / DEPLOYMENT
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
-        draft = Path(stream.name)
-        try:
-            stream.write(json.dumps(paths, sort_keys=True).encode() + b"\n")
-            stream.flush()
-            # Use the same mapping parser and IDX validation as consumers, before the atomic publication.
-            identities = inspect_files(_read_paths(draft))
-            os.fsync(stream.fileno())
-            os.replace(draft, destination)
-            sync_path(destination.parent)
-        finally:
-            draft.unlink(missing_ok=True)
+    paths = {role: (project / files[role]).resolve(strict=True) for role in IDX_ENV}
+    destination = project / CORPUS_PATH
+    if destination.exists() and not destination.is_symlink():
+        raise ValueError(f"Expected an MNIST corpus link at {destination}")
+    work = project / WORK_PATH
+    work.mkdir(parents=True, exist_ok=True)
+    generation = Path(mkdtemp(dir=work, prefix="idx-")).resolve()
+    published = False
+    try:
+        for role, target in paths.items():
+            (generation / f"{role}.idx").symlink_to(target)
+        identities = inspect_files(corpus_files(generation))
+        # The legacy deployment reader obtains the same four paths through this directory.
+        mapping = generation / DEPLOYMENT.name
+        mapping.write_text(json.dumps({role: str(path) for role, path in paths.items()}, sort_keys=True) + "\n",
+                           encoding="utf-8")
+        sync_path(mapping)
+        draft = generation / "current"
+        draft.symlink_to(os.path.relpath(generation, destination.parent.resolve()), target_is_directory=True)
+        sync_path(generation)
+        sync_path(work)
+        os.replace(draft, destination)
+        published = True
+        sync_path(destination.parent)
+    finally:
+        if not published:
+            shutil.rmtree(generation)
     return {partition: identities[image_role]["count"] for partition, (image_role, _) in PARTITIONS.items()}
+
+
+def corpus_files(directory: Path = CORPUS_PATH) -> dict[str, Path]:
+    return {role: directory / f"{role}.idx" for role in IDX_ENV}

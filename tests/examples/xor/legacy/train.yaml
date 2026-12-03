@@ -1,0 +1,2 @@
+extends: tests/examples/xor/legacy/full_batch.yaml
+plan: [train]

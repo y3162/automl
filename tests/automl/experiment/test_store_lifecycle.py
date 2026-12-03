@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from automl.cli import main
+from automl.legacy_cli import main
 from automl.experiment import Experiment, ExperimentError
 
 

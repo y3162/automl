@@ -1,13 +1,16 @@
 """Logical-batch FP32 SEMamba++ training with ASR-guided objectives."""
 
+import json
 import math
 import random
-from itertools import chain
 from contextlib import nullcontext
+from itertools import chain
 
 import numpy as np
 import torch
 
+from automl import runtime
+from automl.experiment import Error
 from automl.experiment.config import Components
 from automl.experiment.errors import TrainingUsageError
 from automl.experiment.runtime import Interrupted
@@ -15,7 +18,7 @@ from automl.trainer import Trainer, optional_stop_checkpoint
 
 from .data import VoiceBankPairs, WaveBatch, WaveCrop
 from .loss import discriminator_loss, frame_denominators, generator_loss, guidance_labels
-from .model import SpeechEnhancementModel, load_tensors, require_finite_state, save_tensors
+from .model import SpeechEnhancementModel, load_tensors, read_checkpoint, require_finite_state, save_tensors
 from .random import mix_seed, seed_training_stream, set_determinism
 
 
@@ -217,25 +220,37 @@ class GANUpdate:
             torch.cuda.set_rng_state(state["cuda"], device)
 
 
+_TRAINER_DEFAULTS = {
+    "epochs": 100, "max_steps": None, "batch_size": 8, "micro_batch_size": 8, "window": 48000,
+    "seed": 42, "device": "cuda", "learning_rate": 0.0002, "gamma": 0.99, "grad_clip": None,
+    "valid_frame_aggregation": False, "save_every": None, "selection_metric": None, "train_split": "train",
+    "evaluators": None,
+}
+
 class GuidedSEMambaPPTrainer(Trainer):
     supports_resume = True
 
-
-    def __init__(self, epochs=100, max_steps=None, batch_size=8, micro_batch_size=8, window=48000,
-                 seed=42, device="cuda", learning_rate=0.0002, gamma=0.99, grad_clip=None,
-                 valid_frame_aggregation=False, save_every=None, selection_metric=None, train_split="train"):
-        self.epochs, self.max_steps = epochs, max_steps
-        self.batch_size, self.micro_batch_size, self.window = batch_size, micro_batch_size, window
+    def __init__(self, settings=None, /, **overrides):
+        values = self.resolve_settings(overrides if settings is None else settings, None)
+        self.epochs, self.max_steps = values["epochs"], values["max_steps"]
+        self.batch_size = values["batch_size"]
+        self.micro_batch_size = values["micro_batch_size"]
+        self.window = values["window"]
+        device = values["device"]
         self.devices = [torch.device(d) for d in (device if isinstance(device, list) else [device])]
-        self.seed, self.device = seed, self.devices[0]
-        self.learning_rate, self.gamma, self.grad_clip = learning_rate, gamma, grad_clip
-        self.valid_frame_aggregation = valid_frame_aggregation
-        self.save_every, self.selection_metric = save_every, selection_metric
-        self.train_split = train_split
+        self.seed, self.device = values["seed"], self.devices[0]
+        self.learning_rate, self.gamma, self.grad_clip = (values[key] for key in ("learning_rate", "gamma", "grad_clip"))
+        self.valid_frame_aggregation = values["valid_frame_aggregation"]
+        self.save_every, self.selection_metric = values["save_every"], values["selection_metric"]
+        self.train_split = values["train_split"]
+        self.evaluators = values["evaluators"]
 
     @classmethod
     def resolve_settings(cls, settings, root):
-        values = super().resolve_settings(settings, root)
+        unknown = settings.keys() - _TRAINER_DEFAULTS.keys()
+        if unknown:
+            raise ValueError(f"Unknown speech trainer settings {sorted(unknown)}")
+        values = _TRAINER_DEFAULTS | settings
         for key in ("epochs", "batch_size", "micro_batch_size", "window", "max_steps", "save_every"):
             if values[key] is None and key in {"max_steps", "save_every"}:
                 continue
@@ -261,6 +276,11 @@ class GuidedSEMambaPPTrainer(Trainer):
             raise ValueError("train_split must be a nonempty string")
         if values["selection_metric"] not in {None, "wer"}:
             raise ValueError("selection_metric must be wer or null")
+        evaluators = values["evaluators"]
+        if evaluators is not None and (
+            not isinstance(evaluators, list) or any(not isinstance(name, str) or not name for name in evaluators)
+        ):
+            raise ValueError("evaluators must be an array of evaluator names or null")
         return values
 
     @classmethod
@@ -273,10 +293,14 @@ class GuidedSEMambaPPTrainer(Trainer):
     def validate_execution(cls, name, components, plan):
         settings = components[name]["settings"]
         guidance = components["model"]["settings"]["guidance"]
-        devices = settings["device"] if isinstance(settings["device"], list) else [settings["device"]]
+        cls._validate_devices(settings["device"], tdt=guidance["tdt_loss_enabled"])
+
+    @staticmethod
+    def _validate_devices(devices, *, tdt):
+        devices = devices if isinstance(devices, list) else [devices]
         for name in devices:
             device = torch.device(name)
-            if guidance["tdt_loss_enabled"] and device.type != "cuda":
+            if tdt and device.type != "cuda":
                 raise ValueError("NeMo warprnnt_numba TDT training requires a CUDA device")
             if device.type == "cuda" and (not torch.cuda.is_available() or
                                           device.index is not None and device.index >= torch.cuda.device_count()):
@@ -300,6 +324,175 @@ class GuidedSEMambaPPTrainer(Trainer):
         return GANUpdate(model, replicas=replicas, learning_rate=self.learning_rate, gamma=self.gamma,
                          grad_clip=self.grad_clip, valid_frame_aggregation=self.valid_frame_aggregation,
                          prepare_recognizers=prepare_recognizers)
+
+    def _step(self, cropped, update):
+        # Assign disjoint slices of the one shuffled logical batch.
+        chunk = min(self.micro_batch_size, math.ceil(len(cropped.clean) / len(self.devices)))
+        batches = []
+        for start in range(0, len(cropped.clean), chunk):
+            cut = slice(start, start + chunk)
+            device = self.devices[(start // chunk) % len(self.devices)]
+            batches.append(WaveBatch(cropped.clean[cut].to(device), cropped.noisy[cut].to(device),
+                                     cropped.references[cut], cropped.spans[cut]))
+        return update.step(batches, accumulation=len(batches))
+
+    def _measure_saved_model(self, components, model, checkpoint_id, step):
+        evaluation_id = runtime.record_evaluation(step + 1, checkpoint_id=checkpoint_id)
+        numpy_rng, python_rng = np.random.get_state(), random.getstate()
+        validation = components["validation"]
+        device = torch.device(validation.device)
+
+        def concrete(device):
+            if device.type == "cuda" and device.index is None:
+                return torch.device("cuda", torch.cuda.current_device())
+            return device
+
+        train_device, evaluation_device = concrete(self.device), concrete(device)
+        devices = sorted({device.index for device in (train_device, evaluation_device) if device.type == "cuda"})
+        with torch.random.fork_rng(devices=devices):
+            try:
+                evaluation_model = model
+                if train_device != evaluation_device:
+                    evaluation_model = model.replica()
+                    evaluation_model.load_state_dict(model.state_dict())
+                return evaluation_id, validation.measure(components, evaluation_model, evaluation_id)
+            finally:
+                np.random.set_state(numpy_rng)
+                random.setstate(python_rng)
+
+    @staticmethod
+    def _log(name, **fields):
+        runtime.record_log(name, json.dumps(fields, ensure_ascii=False, sort_keys=True, allow_nan=False).encode())
+
+    def run(self, components):
+        """Train in a Store child and choose a saved state for any planned evaluation."""
+        model = components["model"]
+        self._validate_devices(self.devices, tdt=model.guidance.tdt_loss_enabled)
+        cuda = self.device.type == "cuda"
+        set_determinism(True, cuda=cuda)
+        if cuda and self.device.index is not None:
+            torch.cuda.set_device(self.device)
+        version, dataset = components["dataset"].open_for_run("dataset")
+        ids = dataset.sample_ids(self.train_split)
+        if not ids:
+            raise ValueError("The training split is empty")
+        crop = components["wave_crop"]
+        step = epoch = offset = position = 0
+        relation = runtime.link()
+        state = None
+        if relation is not None:
+            progress, state = read_checkpoint(relation["link_checkpoint_id"])
+            if relation["link_kind"] == "initialization":
+                if set(relation["initial_components"]) - {"model"}:
+                    raise ValueError("Speech initialization can load the model component")
+            else:
+                if state["version_id"] != version or state["train_split"] != self.train_split:
+                    raise ValueError("Speech continuation requires the saved data version and training split")
+                step, epoch, offset = (progress[key] for key in ("step", "epoch", "offset"))
+            model.load_state_dict(state["model"])
+        model.to(self.device)
+        replicas = [model.replica().to(device) for device in self.devices[1:]]
+        update = self._build_update(model, replicas)
+        seed_training_stream(self.seed, cuda=cuda)
+        if relation is not None and relation["link_kind"] == "continuation":
+            update.restore_training(self._resume_state(state["training"], progress), self.device)
+            if offset > len(ids):
+                raise ValueError("Checkpoint sample offset exceeds training split size")
+
+        ordinal = 0
+        latest = None
+        scored = []
+
+        def save():
+            nonlocal ordinal, latest
+            progress = {"step": step, "epoch": epoch, "offset": offset}
+            snapshot = save_tensors({
+                "model": model.state_dict(), "training": update.training_state(self.device),
+                "version_id": version, "train_split": self.train_split,
+            })
+            extents = [{"process": 0, "end_position": position}] if position else []
+            latest = runtime.record_checkpoint(ordinal, progress, snapshot, extents)
+            ordinal += 1
+            return latest
+
+        def check_stop():
+            if not runtime.stop_requested():
+                return
+            if latest is None:
+                try:
+                    save()
+                except (OSError, Error) as error:
+                    if isinstance(error, Error) and error.code != "invalid_store":
+                        raise
+                    self._log("interruption_checkpoint_failed", step=step, epoch=epoch, offset=offset,
+                              reason=str(error))
+            raise runtime.Interrupted("Speech training stopped between optimizer updates")
+
+        base_order = torch.randperm(len(ids), generator=torch.Generator().manual_seed(
+            mix_seed("per_rank", self.seed, 0))).tolist()
+        while epoch < self.epochs:
+            order = torch.randperm(len(ids), generator=torch.Generator().manual_seed(epoch)).tolist()
+            while offset < len(ids) and (self.max_steps is None or step < self.max_steps):
+                check_stop()
+                batch_ids = [ids[base_order[i]] for i in order[offset:offset + self.batch_size]]
+                samples = [dataset.get_sample(sample_id) for sample_id in batch_ids]
+                transformed = crop.apply((samples, epoch))
+                metrics = self._step(transformed.data, update)
+                step += 1
+                offset += len(batch_ids)
+                latest = None
+                for uid, reproduction in zip(batch_ids, transformed.reproduction, strict=True):
+                    position += 1
+                    runtime.record_usage(0, position, version, uid, {
+                        "epoch": epoch, "step": step, "split": self.train_split, "transform": "wave_crop",
+                        "reproduction_schema": crop.reproduction_schema, "crop": reproduction,
+                    })
+                self._log(f"training_progress-{step}", step=step, epoch=epoch, **metrics)
+                if self.save_every and step % self.save_every == 0 and offset < len(ids):
+                    try:
+                        save()
+                    except (OSError, Error) as error:
+                        if isinstance(error, Error) and error.code != "invalid_store":
+                            raise
+                        self._log(f"intermediate_checkpoint_save_error-{step}", step=step, epoch=epoch,
+                                  reason=str(error))
+            check_stop()
+            if offset < len(ids):
+                break
+            update.end_epoch()
+            epoch += 1
+            offset = 0
+            checkpoint_id = save()
+            if "validation" in components:
+                try:
+                    evaluation_id, report = self._measure_saved_model(components, model, checkpoint_id, step)
+                except runtime.Interrupted:
+                    raise
+                except Exception as error:
+                    self._log(f"validation_unavailable-{step}", step=step, reason=str(error),
+                              checkpoint_id=checkpoint_id)
+                else:
+                    score = report.get(self.selection_metric)
+                    if report["complete"] and type(score) in (int, float) and math.isfinite(score):
+                        scored.append((score, checkpoint_id, evaluation_id))
+            if self.max_steps is not None and step >= self.max_steps:
+                break
+
+        if latest is None:
+            save()
+        if self.selection_metric is None:
+            return None if self.evaluators is None else {"checkpoint_id": latest, "evaluators": self.evaluators}
+        for score, checkpoint_id, evaluation_id in sorted(scored):
+            checkpoint = runtime.read("checkpoint", checkpoint_id=checkpoint_id).payload
+            if checkpoint["state_digest"] is not None:
+                self._log("checkpoint_selection", checkpoint_id=checkpoint_id, evaluation_id=evaluation_id,
+                          metric=self.selection_metric, direction="min", score=score)
+                return None if self.evaluators is None else {
+                    "checkpoint_id": checkpoint_id, "evaluators": self.evaluators,
+                }
+        reason = f"No retained checkpoint received a completed {self.selection_metric} score"
+        self._log("checkpoint_selection", checkpoint_id=None, reason=reason)
+        return None if self.evaluators is None else {"skipped": reason}
 
     def validate_restored_checkpoint(self, models, training_state, progress):
         state = self._resume_state(training_state, progress)
@@ -393,20 +586,11 @@ class GuidedSEMambaPPTrainer(Trainer):
                     save_at_stop()
                     raise Interrupted("Speech training stopped between optimizer updates")
                 batch_ids = [ids[base_order[i]] for i in order[offset:offset + self.batch_size]]
-                # Assign disjoint slices of the one shuffled logical batch. A short
-                # last batch never repeats a sample to fill a device.
-                chunk = min(self.micro_batch_size, math.ceil(len(batch_ids) / len(self.devices)))
                 samples = [dataset.get_sample(sample_id) for sample_id in batch_ids]
                 cropped, stage = crop.apply_stage((samples, epoch), input={
                     "dataset_version": version, "sample_ids": batch_ids,
                 })
-                batches = []
-                for offset_in_batch in range(0, len(batch_ids), chunk):
-                    cut = slice(offset_in_batch, offset_in_batch + chunk)
-                    device = self.devices[(offset_in_batch // chunk) % len(self.devices)]
-                    batches.append(WaveBatch(cropped.clean[cut].to(device), cropped.noisy[cut].to(device),
-                                             cropped.references[cut], cropped.spans[cut]))
-                metrics = update.step(batches, accumulation=len(batches))
+                metrics = self._step(cropped, update)
                 step += 1
                 position += 1
                 offset += len(batch_ids)

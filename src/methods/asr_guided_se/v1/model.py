@@ -6,6 +6,7 @@ from io import BytesIO
 
 import torch
 
+from automl import runtime
 from automl.model import Model
 
 from . import semambapp
@@ -13,6 +14,7 @@ from .config import GuidanceV1
 
 
 _BACKBONES = {"semambapp": semambapp}
+_SETTINGS = {"backbone", "architecture", "guidance", "seed"}
 
 
 def _backbone(name):
@@ -29,6 +31,14 @@ def save_tensors(state):
 
 def load_tensors(state):
     return torch.load(BytesIO(state), map_location="cpu", weights_only=True)
+
+
+def read_checkpoint(checkpoint_id):
+    result = runtime.read("checkpoint", checkpoint_id=checkpoint_id)
+    digest = result.payload["state_digest"]
+    if digest is None or result.blobs.get(digest) is None:
+        raise ValueError(f"Speech checkpoint {checkpoint_id} has no retained state")
+    return result.payload["progress"], load_tensors(result.blobs[digest])
 
 
 def require_finite_state(value, name):
@@ -49,11 +59,17 @@ def require_finite_state(value, name):
 class SpeechEnhancementModel(Model):
     """Own enhancement inference and the selected backbone's named checkpoint modules."""
 
-
     def __init__(self, architecture=None, guidance=None, seed=42, *, backbone="semambapp", asr=None):
+        if isinstance(architecture, dict) and architecture.keys() & _SETTINGS:
+            settings = architecture
+        else:
+            settings = {"architecture": architecture or {}, "guidance": guidance or {},
+                        "seed": seed, "backbone": backbone}
+        self._model_settings = settings = self.resolve_settings(settings, None)
+        backbone, seed = settings["backbone"], settings["seed"]
         implementation = _backbone(backbone)
-        self.guidance = GuidanceV1(**(guidance or {}))
-        config = implementation.Architecture(**(architecture or {}))
+        self.guidance = GuidanceV1(**settings["guidance"])
+        config = implementation.Architecture(**settings["architecture"])
         modules = implementation.build_modules(config, self.guidance, seed, asr=asr)
         self._module_names = tuple(modules)
         for name, module in modules.items():
@@ -61,7 +77,7 @@ class SpeechEnhancementModel(Model):
 
     @classmethod
     def resolve_settings(cls, settings, root):
-        unknown = set(settings) - {"backbone", "architecture", "guidance", "seed"}
+        unknown = set(settings) - _SETTINGS
         if unknown:
             raise ValueError(f"Unknown speech model settings {sorted(unknown)}")
         backbone = settings.get("backbone", "semambapp")
@@ -84,6 +100,9 @@ class SpeechEnhancementModel(Model):
         if GuidanceV1(**settings["guidance"]).uses_asr:
             packages.extend(("nemo_toolkit", "numba"))
         return packages
+
+    def replica(self):
+        return type(self)(self._model_settings)
 
     def to(self, device):
         for name in self._module_names:

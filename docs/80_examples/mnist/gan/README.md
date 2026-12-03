@@ -1,27 +1,24 @@
 # MNIST の GAN
 
-[共通手順](../README.md)の GAN 設定は、訓練分割の先頭 512 枚から毎回 32 枚を復元抽出して、識別器と生成器を交互に 24 回更新する。8 更新ごとに両モデルの重み・進捗・乱数状態を一緒に保存する。最終保存点の validation と test ではそれぞれ実画像 16 枚と、固定シードから生成した 16 枚の組を測定する。評価器は実画像・生成画像に対する識別器の二値交差エントロピーの平均と、保存画像を使う平均画像 MAE を記録する。[学習設定](../../../../configs/examples/mnist/gan/train.yaml)・[評価設定](../../../../configs/examples/mnist/gan/evaluate.yaml)
+[共通手順](../README.md)の GAN 設定は、訓練分割の先頭 512 枚から毎回 32 枚を復元抽出し、識別器と生成器を交互に 24 回更新する。使った画像を重複も含めて順に記録し、同じ更新の使用記録に更新番号とノイズのシードを入れる。初期状態、8 更新ごとの状態、最終状態に両モデルの重み、進捗、乱数状態を保存する。[学習設定](../../../../configs/examples/mnist/gan/train.yaml)
+
+学習段階では最終保存点を validation の 16 枚で検証する。続く評価段階では test の 16 枚を測る。実画像の順に固定シードで生成した画像を一対ずつ測定し、識別器の二値交差エントロピーと、保存した生成画像を用いた平均画像 MAE を集計する。
 
 ## テストの生成画像を開く
 
-共通手順で表示された GAN の実行 ID をシェル変数 `RUN` に設定する。テスト評価の成果物 ID から、16 枚を並べたグレースケール画像のパスを取得できる。
+`automl read --read-only --record evaluations --run-id "$RUN"` の結果から、テスト用の評価 ID を `EVAL` に設定する。標準の学習設定ではテストの `ordinal` が 0 になる。
 
 ```sh
-python - "$RUN" <<'PY'
-import sys
-from automl.experiment import Experiment
-
-ex = Experiment("data/store", read_only=True)
-run = sys.argv[1]
-evaluations = ex.list_evaluations(run, limit=100)["evaluations"]
-test = next(e for e in evaluations if e["conditions"].get("split") == "test")
-grid_id = test["result"]["sample_grid"]
-artifact = next(a for a in ex.history(run)["artifacts"] if a["id"] == grid_id)
-print(test["target"]["checkpoint_id"], ex.root / artifact["files"]["generated.pgm"]["path"])
-PY
+automl read --read-only --record evaluation_blob --evaluation-id "$EVAL" --name generated.pgm --blob-dir data/work/mnist/exports
 ```
 
-別の枝で同じ保存点から再生成するには、表示した保存点 ID を `CHECKPOINT` に、`automl branch` で得た枝 ID を `BRANCH` に設定し、`automl start --branch "$BRANCH" --evaluate "$CHECKPOINT"` を実行する。`automl wait` の後に同じ手順で結果を参照できる。
+出力の `digest` がグレースケール画像のファイル名になる。評価の一件取得で `input_checkpoint_id` を読み、その保存点から再生成できる。再生成するときは `gan/evaluate.yaml` を読み、開始時の `evaluation_input` の種別に `checkpoint` を、その種別に対応する ID に保存点 ID を指定する。[評価設定](../../../../configs/examples/mnist/gan/evaluate.yaml)・[評価入力の指定](../../../30_detailed_design/01_experiment_api.md#公開-api)
+
+分割の画像数が指定件数を下回ったときは、測れた画像の測定、集計、生成画像を確定してから失敗を返す。集計値の `provisional` が `true` になり、評価を必要な件数でやり直せる。
+
+## 続きと初期化
+
+続きには元の実行と保存点を指定する。学習手順は保存点の両モデルの重みと乱数状態を復元し、元と同じ設定なら次の更新で同じ画像順とノイズを使う。別の試行を初期化する場合は `link_kind="initialization"` と保存点を指定する。`initial_components=["generator"]` なら生成器の状態を引き継ぎ、識別器は指定した初期設定で作る。初期化の進捗と学習用乱数は新しい設定から始める。[続きと初期化の規則](../../../20_basic_design/05_checkpoints_and_resume.md)
 
 ## 学習更新の数値回帰
 
@@ -29,7 +26,7 @@ CPU の NumPy で SGD 1 回を検査する。識別器は実画像と生成画�
 
 ## 更新数と学習率の比較
 
-初期化、訓練画像512枚、バッチサイズ32を固定した。生成器の比較には、実画像と生成画像をそれぞれ平均し、2枚の平均画像の対応する784画素について平均絶対誤差（MAE）を求めた。生成側は保存した PGM を28×28の画像に切り分け、画素値を255で割った。検証には先頭16枚と乱数シード11を使った。
+以下は過去の正本で実行した比較である。初期化、訓練画像512枚、バッチサイズ32を固定した。生成器の比較には、実画像と生成画像をそれぞれ平均し、2枚の平均画像の対応する784画素について平均絶対誤差（MAE）を求めた。生成側は保存した PGM を28×28の画像に切り分け、画素値を255で割った。検証には先頭16枚と乱数シード11を使った。
 
 | 更新数 | 学習率 | 保存間隔（更新） | 検証の識別器損失 | 検証の平均画像 MAE |
 |---:|---:|---:|---:|---:|
@@ -67,15 +64,15 @@ CPU の NumPy で SGD 1 回を検査する。識別器は実画像と生成画�
 
 ## 新しい保存点で比較を実行する
 
-共通の初回準備を済ませ、プロジェクトルートで次を実行する。各条件の学習が成功するまで待ち、24更新と384更新の学習終了時の具体保存点を取得する。両方の保存点に同じ追加評価を実行するため、24更新の初期設定で測る test 16枚に加え、比較用の test 64枚の結果が残る。
+共通の初回準備を済ませ、プロジェクトルートで次を実行する。24 更新と 384 更新の学習が成功するまで待ち、それぞれの最終保存点を同じ条件で評価する。
 
 ```sh
 CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
   .venvs/examples/bin/python -m examples.mnist.gan.compare --root data/store
 ```
 
-追加評価では評価器の split・件数・シードだけを指定し、保存点の2モデル・設定・固定ソース・Dataset 版を引き継ぐ。検証は validation の先頭16枚とシード11、テストは test の先頭64枚とシード12。各評価の先頭で NumPy の `default_rng(seed)` を作り、実画像1枚ごとに順番に `standard_normal((1, 16), dtype=np.float32)` を1回呼ぶ。比較手順は両条件で実画像の版・IDと順序、生成インデックス、潜在次元、NumPy 版、乱数生成器、形状、型、呼出順が一致することを確かめる。[比較コマンド](../../../../src/examples/mnist/gan/compare.py)・[検証条件](../../../../configs/examples/mnist/gan/comparison_validation.yaml)・[テスト条件](../../../../configs/examples/mnist/gan/comparison_test.yaml)
+検証は validation の先頭 16 枚とシード 11、テストは test の先頭 64 枚とシード 12 を使う。各評価の先頭で `default_rng(seed)` を作り、実画像 1 枚ごとに順番に `standard_normal((1, 16), dtype=np.float32)` を 1 回呼ぶ。比較コマンドは、両条件でデータ版、画像 ID と順序、生成インデックス、潜在次元、NumPy 版、乱数生成器、乱数の形状と型が揃っていることを確かめる。[比較コマンド](../../../../src/examples/mnist/gan/compare.py)・[検証条件](../../../../configs/examples/mnist/gan/comparison_validation.yaml)・[テスト条件](../../../../configs/examples/mnist/gan/comparison_test.yaml)
 
-出力される4行は今回の測定で、各行に学習 run・更新数・学習率・保存点、評価 run・evaluation ID、データ版・分割・件数・シード、画像の成果物 ID、識別器損失と平均画像 MAE がある。評価結果の `sample_grid` は保存した `generated.pgm` を指す。`get_aggregate(run, evaluation_id, "mean_image_mae")` の `conditions` から画像 ID と計算条件を、`read_aggregate_inputs` から実画像に対応する測定 ID を順に取得できる。
+出力される 4 行には学習と評価の実行 ID、保存点 ID、評価 ID、データ版、分割、件数、シード、画像のダイジェスト、識別器損失と平均画像 MAE が入る。評価の一件取得に含まれる各集計の `aggregate_inputs` が、計算に使った測定を指す。
 
-平均画像 MAE には、保存した P5 PGM のバイト列を使う。28×28画素のタイルを左上から行優先で実画像数だけ取り出し、末尾の未使用タイルを除く。生成画像の uint8 画素を浮動小数で平均して255で割り、実画像も0〜1の尺度でサンプル方向に平均する。得られた2枚の平均画像の画素ごとの差の絶対値を784画素で平均する。識別器損失は個々の実・生成画像の logits から集計する。24更新・学習率0.05と384更新・学習率0.2では更新数と学習率の両方が変わる。この MAE が表すのは平均画像の近さで、個々の生成画像の品質や多様性は直接測れない。[算出実装](../../../../src/examples/mnist/gan/experiment.py)・[既知画像と保存画像による照合](../../../../tests/examples/mnist/test_gan.py)
+平均画像 MAE には保存済みの P5 PGM を使う。28×28 画素のタイルを左上から行優先で実画像数だけ取り出す。生成画像の画素を浮動小数で平均して 255 で割り、実画像も 0〜1 の尺度でサンプル方向に平均する。得られた 2 枚の平均画像の画素ごとの差の絶対値を 784 画素で平均する。識別器損失は個々の実・生成画像の logits から集計する。平均画像 MAE が測るのは平均画像の画素値の近さである。[計算の実装](../../../../src/examples/mnist/gan/experiment.py)・[既知画像と保存画像による照合](../../../../tests/examples/mnist/test_mnist_store.py)

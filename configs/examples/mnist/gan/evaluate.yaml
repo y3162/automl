@@ -1,2 +1,20 @@
-extends: configs/examples/mnist/gan/train.yaml
-plan: [evaluate]
+plan: evaluate
+external_corpora:
+  - corpus_id: mnist
+    path: data/mnist
+components:
+  - name: dataset
+    role: data
+    class_name: examples.mnist.store_components.StoreMnistDataset
+  - name: generator
+    role: model
+    class_name: examples.mnist.gan.store_components.StoreGenerator
+    settings: {latent_dim: 16, seed: 1}
+  - name: discriminator
+    role: model
+    class_name: examples.mnist.gan.store_components.StoreDiscriminator
+    settings: {seed: 2}
+  - name: evaluator
+    role: evaluator
+    class_name: examples.mnist.gan.store_components.StoreAdversarialEvaluation
+    settings: {split: test, count: 16, seed: 12}

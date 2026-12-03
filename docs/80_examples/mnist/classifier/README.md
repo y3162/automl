@@ -1,33 +1,61 @@
 # MNIST の数字分類
 
-[共通手順](../README.md)の分類設定は、訓練分割の先頭 256 枚をエポックごとにシャッフルし、32 枚ずつ 2 エポック学習する。画像を 784 次元に展開し、10 クラスのソフトマックス回帰をミニバッチ SGD で更新する。各エポックで validation の 32 件を測定し、正解率が最も高い保存点を test の 64 件に適用する。実際に使ったサンプル ID はミニバッチごとに記録する。[学習設定](../../../../configs/examples/mnist/classifier/train.yaml)・[評価設定](../../../../configs/examples/mnist/classifier/evaluate.yaml)
+[共通手順](../README.md)の分類設定は、訓練分割の先頭 256 枚をエポックごとにシャッフルし、32 枚ずつ 2 エポック学習する。画像を 784 次元に展開し、10 クラスのソフトマックス回帰をミニバッチ SGD で更新する。使用記録には画像 ID、エポック、ミニバッチ、変換の再現条件を残す。[学習設定](../../../../configs/examples/mnist/classifier/train.yaml)
+
+更新後の状態を保存してから、各エポックで validation の 32 件を測る。最も高い正解率を記録した保存点を選び、同点の場合は先に測定した保存点を選ぶ。選んだ保存点を最後の評価段階で test の 64 件に適用し、`predictions.json` を評価に残す。各評価の `input_checkpoint_id` から測定対象を確認できる。[評価設定](../../../../configs/examples/mnist/classifier/evaluate.yaml)
 
 ## 保存した予測を再採点する
 
-共通手順で表示された分類実行の ID をシェル変数 `RUN` に設定する。次の例は、テストで保存した予測 JSON の成果物 ID を使って再採点する。
+共通手順で表示された分類実行の ID を `RUN` に設定する。この例は評価の `predictions.json` をバイト版として取り込み、同じサンプルを採点する。
 
 ```sh
 python - "$RUN" <<'PY'
 import sys
-from automl.experiment import Experiment
+from pathlib import Path
+from uuid import uuid4
 
-ex = Experiment("data/store")
-run = sys.argv[1]
-evaluations = ex.list_evaluations(run, limit=100)["evaluations"]
-test = next(e for e in evaluations if e["result"].get("prediction_artifact"))
-again = ex.start(ex.branch(), "configs/examples/mnist/classifier/evaluate.yaml",
-                 prediction_artifact=test["result"]["prediction_artifact"])
-status = ex.wait(again)
-assert status["status"] == "succeeded", status["error"]
-print(ex.history(again, summary=True)["runs"][0]["evaluations"])
+import yaml
+
+from automl.experiment import Store
+
+store = Store("data/store")
+reader = Store("data/store", read_only=True)
+run = int(sys.argv[1])
+rows = reader.read(record="evaluations", run_id=run).payload["evaluations"]
+test = next(row for row in rows if row["ordinal"] == 0)
+evaluation_id = test["evaluation_id"]
+details = reader.read(record="evaluation", evaluation_id=evaluation_id).payload
+saved = reader.read(record="evaluation_blob", evaluation_id=evaluation_id, name="predictions.json")
+config = yaml.safe_load(Path("configs/examples/mnist/classifier/evaluate.yaml").read_text())
+version_id = details["measurements"][0]["version_id"]
+version = reader.read(record="version", version_id=version_id).payload
+for component in config["components"]:
+    if component["name"] == "dataset":
+        component.setdefault("settings", {})["validation_size"] = version["recipe"]["validation_size"]
+    if component["name"] == "evaluator":
+        component["settings"]["limit"] = len(details["measurements"])
+key = uuid4().hex
+again = store.start(request_id=key, project_root=Path.cwd(), **config, prediction={
+    "component_name": "dataset", "version_id": "predictions-" + key,
+    "sample_id": "predictions.json", "split": "test", "content": saved.blobs[saved.payload["digest"]],
+}).payload["run_id"]
+status = store.wait(request_id=uuid4().hex, run_id=again).payload
+print(status)
+assert status["state"] == "succeeded", status
 PY
 ```
 
-保存点から学習条件を変えて試す場合は `automl start configs/examples/mnist/classifier/train.yaml --fork "$RUN"` で枝を作る。`automl stop` で学習途中に停止したら、`automl wait` で中断状態と保存点を確認し、`automl resume BRANCH` で同じ枝の学習を続けられる。
+予測が途中の画像で欠けていると、評価は `failed` になり、それまでの測定は残る。数字の範囲外の値と重複キーは入力を読むときに検査する。正常な再採点では保存点を使った評価と画像ごとの予測と正解数が一致する。
+
+## 停止した学習の続きを実行する
+
+`automl stop --request-id mnist-stop-1 --run-id "$RUN"` を送った後、`wait` で `interrupted` を確認する。`automl read --read-only --record checkpoints --run-id "$RUN"` で保持されている保存点を確認する。その実行の ID を `origin_run_id`、選んだ保存点 ID を `link_checkpoint_id`、関係を `link_kind="continuation"` として、学習設定を新しい `start` に渡す。
+
+続きでは保存点の画像版を開き、保存点のエポックの検証から再開する。次の更新に使う順序はシードとエポックから復元する。続きの使用位置は 1 から始まる。[続きと初期化の規則](../../../20_basic_design/05_checkpoints_and_resume.md)
 
 ## 線形モデルと MLP の比較
 
-各試行は新しい枝で初期化した。モデルのシードを7、シャッフルのシードを17、学習率を0.25、バッチサイズを32に固定し、毎エポック、同じ検証分割の先頭128枚で正解率を測った。MLP は784次元の入力と10クラスの出力の間に、幅128の ReLU 隠れ層を持つ。
+以下は過去の正本で実行した比較である。各試行は独立した初期状態から学習した。モデルのシードを7、シャッフルのシードを17、学習率を0.25、バッチサイズを32に固定し、毎エポック、同じ検証分割の先頭128枚で正解率を測った。MLP は784次元の入力と10クラスの出力の間に、幅128の ReLU 隠れ層を持つ。
 
 | モデル | 訓練枚数 | 学習エポック数 | 選ばれたエポック | 検証正解数 |
 |---|---:|---:|---:|---:|

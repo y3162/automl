@@ -47,7 +47,7 @@ def test_store_transfer_keeps_committed_usage_and_supports_reevaluation(workspac
         "    pass\n"
     )
     (source / "portable.yaml").write_text(yaml.safe_dump({
-        "extends": "configs/examples/xor/full_batch.yaml",
+        "extends": "tests/examples/xor/legacy/full_batch.yaml",
         "components": {
             "dataset": {"settings": {"path": "fixture.csv"}},
             "model": {"implementation": "portable_model.PortableLogistic"},

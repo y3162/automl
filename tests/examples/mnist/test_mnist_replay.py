@@ -10,8 +10,7 @@ from examples.mnist.prepare import DEPLOYMENT, deployed_files, setup_data
 
 def test_restored_run_requires_its_external_idx_version(mnist_project, tmp_path):
     configs = Path("configs/examples/mnist/classifier")
-    repo = Path(__file__).resolve().parents[3]
-    shutil.copytree(repo / configs, mnist_project / configs)
+    shutil.copytree(Path(__file__).with_name("legacy") / "classifier", mnist_project / configs)
     (mnist_project / "small.yaml").write_text(yaml.safe_dump({
         "extends": (configs / "train.yaml").as_posix(),
         "components": {

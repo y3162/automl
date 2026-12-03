@@ -1,12 +1,19 @@
-plan: [evaluate]
+plan: evaluate
+external_corpora:
+  - corpus_id: mnist
+    path: data/mnist
 components:
-  dataset:
-    implementation: examples.mnist.data.MnistDataset
-  transform:
-    implementation: examples.mnist.classifier.model.FlattenImages
-  model:
-    implementation: examples.mnist.classifier.model.SoftmaxClassifier
+  - name: dataset
+    role: data
+    class_name: examples.mnist.store_components.StoreMnistDataset
+  - name: transform
+    role: transform
+    class_name: examples.mnist.classifier.store_components.StoreFlattenImages
+  - name: model
+    role: model
+    class_name: examples.mnist.classifier.store_components.StoreSoftmaxClassifier
     settings: {seed: 7}
-  evaluator:
-    implementation: examples.mnist.classifier.evaluation.Accuracy
+  - name: evaluator
+    role: evaluator
+    class_name: examples.mnist.classifier.store_components.StoreAccuracy
     settings: {split: test, limit: 64, save_predictions: true}

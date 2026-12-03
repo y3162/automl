@@ -18,6 +18,14 @@ def _require_models(implementations):
             raise ValueError(f"GAN requires {name} to implement {contract.__name__}")
 
 
+def adversarial_update(generator, discriminator, real, noise, rate):
+    fake = generator.generate(noise)
+    discriminator_loss = discriminator.update(real, fake, rate)
+    gradient, generator_loss = discriminator.generator_gradient(fake)
+    generator.update(noise, fake, gradient, rate)
+    return discriminator_loss, generator_loss
+
+
 class AdversarialTrainer(Trainer):
     """Each step samples a batch of training images and updates D, then G."""
 
@@ -96,10 +104,9 @@ class AdversarialTrainer(Trainer):
             noise_seed = int(rng.integers(2**63, dtype=np.uint64))
             noise = np.random.default_rng(noise_seed).standard_normal((self.batch_size, generator.latent_dim),
                                                                       dtype=np.float32)
-            fake = generator.generate(noise)
-            discriminator_loss = discriminator.update(images[indices], fake, self.rate)
-            gradient, generator_loss = discriminator.generator_gradient(fake)
-            generator.update(noise, fake, gradient, self.rate)
+            discriminator_loss, generator_loss = adversarial_update(
+                generator, discriminator, images[indices], noise, self.rate,
+            )
             step += 1
             position += 1
             context.add(usage_id=f"step-{step}", position=position, batch_id=step,

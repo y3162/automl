@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 import torch
 from torchaudio.functional import resample
 
+from automl import runtime
 from automl.dataset import DatasetVersion, Sample
 from automl.dataset.catalog import (
     CatalogDataset, check_digest, check_json_registration, matches_json,
@@ -23,7 +24,7 @@ from automl.dataset.lookup import VerifiedFile
 from automl.transform import Transform, TransformResult
 from corpora.index import open_corpus
 
-from .catalog import decode_manifest_row, manifest_rows, relative_asset_path, validate_manifest
+from .catalog import CORPUS_IDS, decode_manifest_row, manifest_rows, relative_asset_path, validate_manifest
 from .pair_index import index_path, open_pair_index
 from .random import mix_seed
 from .voicebank_recipe import open_audio, read_source, render_pair
@@ -203,6 +204,67 @@ class PairVersion(DatasetVersion):
             yield self.get_sample(uid)
 
 
+class RecipePairs(DatasetVersion):
+    """Use the portable recipe rows in manifest order inside a Store run."""
+
+    def __init__(self, rows, recordings):
+        self.rows = {row["id"]: row for row in rows}
+        self.recordings = recordings
+
+    def sample_ids(self, split):
+        ids = [uid for uid, row in self.rows.items() if row["split"] == split]
+        if not ids:
+            raise ValueError(f"Unknown VoiceBank split: {split!r}")
+        return ids
+
+    def get_sample(self, sample_id):
+        return self.recordings.sample(self.rows[sample_id])
+
+    def iter_samples(self, *, split):
+        for uid in self.sample_ids(split):
+            yield self.get_sample(uid)
+
+
+def _version_recipe(version_id, rows, corpus_id, generation):
+    # Corpus versions cover the source files referenced by this recipe. A file
+    # used by several utterances contributes once to its corpus digest.
+    assets = {}
+    sample_assets = {}
+    for row in rows:
+        if "sources" in row:
+            paths = []
+            for source in row["sources"].values():
+                _, corpus, *parts = relative_asset_path(source["asset"]).parts
+                paths.append((CORPUS_IDS[corpus], "/".join(parts), source["sha256"]))
+        else:
+            paths = [(corpus_id, row[name], row[name + "_sha256"]) for name in ("clean", "noisy")]
+        sample_assets[row["id"]] = set()
+        for name, path, digest in paths:
+            files = assets.setdefault(name, {})
+            if files.setdefault(path, digest) != digest:
+                raise ValueError(f"Conflicting checksums for VoiceBank source {name}/{path}")
+            sample_assets[row["id"]].add((name, path))
+
+    numbers = {name: i for i, name in enumerate(sorted(assets))}
+    version_inputs = []
+    for name, ordinal in numbers.items():
+        files = json.dumps(assets[name], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        version_inputs.append({"ordinal": ordinal, "kind": "corpus", "corpus_id": name,
+                               "corpus_digest": hashlib.sha256(files).hexdigest()})
+    return {
+        "version_id": version_id, "kind": "recipe",
+        "recipe": {"generator": "voicebank-pairs-v1", "generation": generation, "pairs": rows},
+        "criteria": {"manifest_sha256": version_id, "source_checksums": "sha256", "sample_rate": 16000},
+        "version_inputs": version_inputs,
+        "samples": [
+            {"sample_id": row["id"], "split": row["split"], "sample_inputs": [
+                {"input_ordinal": numbers[name], "external_sample_id": path}
+                for name, path in sorted(sample_assets[row["id"]])
+            ]} for row in rows
+        ],
+    }
+
+
 class VoiceBankPairs(CatalogDataset):
     catalog_reader = "methods.asr_guided_se.v1.catalog.audit_catalog"
     _check_recipe = staticmethod(check_json_registration)
@@ -243,14 +305,63 @@ class VoiceBankPairs(CatalogDataset):
 
     @classmethod
     def build(cls, settings, *, root):
-        return cls(root, *cls._settings(settings))
+        return cls(settings, root=root)
 
-    def __init__(self, root, manifest, corpus, sha256):
+    def __init__(self, settings, *, root=None):
+        settings = dict(settings)
+        self.recorded_version = settings.pop("version_id", None)
+        self.recipe = settings.pop("recipe", None)
+        self.shift = settings.pop("snr_shift_db", None)
+        self.corpus_id = settings.pop("corpus_id", "voicebank_demand")
+        if not isinstance(self.corpus_id, str) or not self.corpus_id:
+            raise ValueError("VoiceBank corpus_id must be a nonempty name")
+        if self.recorded_version is not None:
+            check_digest(self.recorded_version)
+            if set(settings) - {"corpus"} or self.recipe is not None or self.shift is not None:
+                raise ValueError("VoiceBank version_id requires a corpus path and no manifest generation settings")
+        if self.shift is not None:
+            if type(self.shift) not in (int, float) or not math.isfinite(self.shift):
+                raise ValueError("SNR shift must be finite")
+            if self.shift == int(self.shift):
+                self.shift = int(self.shift)
+            self.recipe = relative_asset_path(str(SNR_RECIPE) if self.recipe is None else self.recipe)
+            if "manifest" in settings:
+                raise ValueError("Choose a fixed manifest or an SNR shift")
+        elif self.recipe is not None:
+            raise ValueError("VoiceBank recipe requires snr_shift_db")
+
+        root = Path.cwd() if root is None else Path(root)
         super().__init__(_catalog(root), version=None)
         self.root = root
-        self.manifest = manifest
-        self.corpus = corpus
-        self.expected = sha256
+        self.manifest, self.corpus, self.expected = self._settings(settings)
+        self._run_version = None
+
+    def open_for_run(self, component_name):
+        if self._run_version is None:
+            recordings = _Recordings(self.root, self.corpus)
+            if self.recorded_version is not None:
+                version_id = self.recorded_version
+                saved = runtime.read("version", version_id=version_id).payload
+                recipe = saved.get("recipe")
+                if (saved["kind"] != "recipe" or not isinstance(recipe, dict)
+                        or recipe.get("generator") != "voicebank-pairs-v1"):
+                    raise ValueError(f"Version {version_id} is not a VoiceBank pairs recipe")
+                rows = recipe["pairs"]
+            else:
+                path = self.root / self.manifest
+                generation = {"manifest": self.manifest}
+                if self.shift is not None:
+                    path = prepare_snr_manifest(self.root, self.shift, self.recipe)
+                    generation = {"recipe": str(self.recipe), "snr_shift_db": self.shift}
+                try:
+                    checked = self.expected or _digest(path)
+                    rows = [row for _, row in manifest_rows(path, checked)]
+                except FileNotFoundError:
+                    raise FileNotFoundError(f"Missing VoiceBank manifest {path.relative_to(self.root)}") from None
+                definition = _version_recipe(checked, rows, self.corpus_id, generation)
+                version_id = runtime.register_version(component_name, definition)
+            self._run_version = version_id, RecipePairs(rows, recordings)
+        return self._run_version
 
     def _prepare_version(self):
         path = _manifest(self.root, self.manifest, self.expected)
@@ -295,9 +406,10 @@ class WaveCrop(Transform):
 
     reproduction_schema = "wave-crop-v1"
 
-    def __init__(self, window, seed):
-        self.window = window
-        self.seed = seed
+    def __init__(self, window, seed=None):
+        settings = window if isinstance(window, dict) and seed is None else {"window": window, "seed": seed}
+        values = self.resolve_settings(settings, None)
+        self.window, self.seed = values["window"], values["seed"]
 
     @classmethod
     def resolve_settings(cls, settings, root):
