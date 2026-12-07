@@ -1,6 +1,7 @@
 """Admission, recovery, and evaluation history with the four-point XOR task."""
 
 import json
+import math
 
 import pytest
 import yaml
@@ -138,7 +139,9 @@ def test_xor_result_pages_can_retry_after_invalid_limits_or_positions(incomplete
 def test_reaggregate_confirmed_predictions_without_a_model_or_new_measurements(incomplete_xor_evaluation):
     experiment, run, eid = incomplete_xor_evaluation
     before = experiment.get_aggregate(run, eid, "error_rate")
-    assert before["provisional"] and before["value"] == pytest.approx(1 / 3)
+    expected = 1 / 3
+    assert math.isfinite(expected) and math.isfinite(before["value"])
+    assert before["provisional"] and before["value"] == pytest.approx(expected)
 
     subset = ["test/2", "test/1"]
     (experiment.source / "subset.yaml").write_text(yaml.safe_dump({

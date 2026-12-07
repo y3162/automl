@@ -19,7 +19,7 @@ make setup-data CORPUS=mnist
 export CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 ```
 
-`make setup-data` は各 IDX の形式、ファイル長、ラベル値、画像とラベルの件数を照合する。検査に通った 4 ファイルを指すディレクトリへのリンクを `data/mnist` に反映する。学習と評価の設定はコーパス名 `mnist` とその相対パスを指定する。Start が解決したリンク先はその実行で使い続けるため、実行中は、その実行が参照する IDX と `data/work/mnist/` の配置を保持する。
+`make setup-data` は各 IDX の形式、ファイル長、ラベル値、画像とラベルの件数を照合する。検査に通った 4 ファイルを指すディレクトリへのリンクを `data/mnist` に反映する。学習と評価の `external_corpora` に `mnist` の相対パスを指定すると、データ部品はその宣言から読み取り先を取得する。実行中はその実行が参照する IDX と `data/work/mnist/` の配置を保持する。
 
 公式訓練分割の先頭 55,000 件が `train`、末尾 5,000 件が `validation`、公式テスト 10,000 件が `test` に対応する。各分割を開いてから設定の件数制限を適用する。
 
@@ -37,11 +37,12 @@ automl start --request-id mnist-classifier-1 --config configs/examples/mnist/cla
 
 ```sh
 automl wait --request-id mnist-classifier-1-wait --run-id "$RUN"
-automl read --read-only --record checkpoints --run-id "$RUN"
-automl read --read-only --record evaluations --run-id "$RUN"
+automl read --record checkpoints --run-id "$RUN" --limit 10
+automl read --record evaluations --run-id "$RUN"
+automl read --record evaluation_calls --run-id "$RUN"
 ```
 
-`wait` の `state` と `stages` に実行と各段階の結果が入る。`read --record usages` では各実行で使った画像を順に参照する。評価 ID を `evaluation` の一件取得に渡すと、入力の保存点 ID、画像ごとの測定結果、測定を参照する集計、名前付きバイト列を確認できる。[公開 API](../../30_detailed_design/01_experiment_api.md)
+`wait` の `state` と `stages` に実行と各段階の結果が入る。`evaluation_calls` では検証とテストの呼び出し記録を読める。`read --record usages` では各実行で使った画像を順に参照する。`--limit` を指定した一覧の続きは、応答の `page.next_after` と `page.through` をそれぞれ `--after` と `--through` に渡して取得する。評価 ID を `evaluation` の一件取得に渡すと、入力の保存点 ID、画像ごとの測定結果、測定を参照する集計、名前付きバイト列を確認できる。[公開 API](../../30_detailed_design/01_experiment_api.md)
 
 ## 別の場所で同じデータ版を使う
 

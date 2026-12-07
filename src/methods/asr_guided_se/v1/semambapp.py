@@ -14,6 +14,7 @@ from .discriminators import MultiResolutionDiscriminator, MultiScaleSubbandCQTDi
 from .fusion import fuse_asr_features, project_asr_features
 from .random import mix_seed, seed_model_init
 from .spectral import semamba_mag_phase_istft, semamba_mag_phase_stft
+from .waveform import require_finite, require_mono
 
 
 def _architecture_integer(name, value, minimum=1):
@@ -608,11 +609,14 @@ class GuidedSEMambaPPGenerator(nn.Module):
     def forward(self, clean, noisy, lengths=None):
         if clean.ndim != 2 or clean.shape != noisy.shape:
             raise ValueError("Expected matching [batch, time] clean and noisy waveforms")
+        require_finite(clean, "clean training waveform")
+        require_finite(noisy, "noisy training waveform")
         clean_mag, clean_phase, clean_complex = semamba_mag_phase_stft(clean, self.n_fft, self.hop, self.win)
         noisy_mag, noisy_phase, _ = semamba_mag_phase_stft(noisy, self.n_fft, self.hop, self.win)
         mag, phase = self._estimate(noisy, noisy_mag, noisy_phase, lengths)
         complex_spec = torch.stack((mag * torch.cos(phase), mag * torch.sin(phase)), dim=-1)
         audio = semamba_mag_phase_istft(mag, phase, self.n_fft, self.hop, self.win, length=noisy.shape[-1])
+        require_finite(audio, "enhanced training waveform")
         _, _, recomputed = semamba_mag_phase_stft(audio, self.n_fft, self.hop, self.win, addeps=True)
         return dict(clean_mag=clean_mag, clean_phase=clean_phase, clean_complex=clean_complex,
                     mag=mag, phase=phase, complex=complex_spec, recomputed=recomputed, audio=audio)
@@ -620,24 +624,36 @@ class GuidedSEMambaPPGenerator(nn.Module):
     @torch.inference_mode()
     def enhance(self, waveform, sample_rate=16000):
         """Enhance one mono waveform, preserving its sample rate, length and peak scale."""
-        if waveform.ndim != 1 or waveform.numel() == 0 or not waveform.is_floating_point():
-            raise ValueError("Expected a nonempty floating-point mono waveform")
-        device = next(self.generator.parameters()).device
-        audio = resample(waveform.to(device, torch.float32), sample_rate, self.sampling_rate)
-        if not torch.any(audio):
+        require_mono(waveform, "enhancement input")
+        if type(sample_rate) is not int or sample_rate <= 0:
+            raise ValueError("Enhancement sample rate must be a positive integer")
+        if not torch.any(waveform):
             return waveform.clone()
-        if audio.numel() <= self.n_fft // 2:
-            raise ValueError("The centered STFT needs more than 200 samples at 16 kHz")
+        device = next(self.generator.parameters()).device
+        audio = waveform.to(device, torch.float32)
+        require_finite(audio, "enhancement input converted to float32")
+        audio = resample(audio, sample_rate, self.sampling_rate)
+        require_mono(audio, "resampled enhancement input")
+        length = audio.numel()
         peak = audio.abs().max().clamp_min(1e-9)
+        padding = max(0, self.n_fft // 2 + 1 - length)
+        if padding:
+            audio = F.pad(audio, (0, padding))
         noisy = (audio / peak).view(1, -1)
+        lengths = noisy.new_tensor([length], dtype=torch.long)
         window = torch.hann_window(self.win, device=device)
         spec = torch.stft(noisy, self.n_fft, self.hop, self.win, window, return_complex=True)
-        mag, phase = self._estimate(noisy, spec.abs().pow(self.compress), spec.angle(), None)
+        mag, phase = self._estimate(noisy, spec.abs().pow(self.compress), spec.angle(), lengths)
+        require_finite(mag, "estimated enhancement magnitude")
+        require_finite(phase, "estimated enhancement phase")
         magnitude = mag.pow(1 / self.compress)
         spectrum = torch.complex(magnitude * torch.cos(phase), magnitude * torch.sin(phase))
-        enhanced = torch.istft(spectrum, self.n_fft, self.hop, self.win, window, length=audio.numel())[0] * peak
+        enhanced = torch.istft(spectrum, self.n_fft, self.hop, self.win, window, length=audio.numel())[0, :length] * peak
+        require_finite(enhanced, "enhanced waveform before output resampling")
         output = resample(enhanced, self.sampling_rate, sample_rate)
-        return torch.nn.functional.pad(output[:waveform.numel()], (0, max(0, waveform.numel() - len(output)))).to(waveform)
+        output = F.pad(output[:waveform.numel()], (0, max(0, waveform.numel() - len(output)))).to(waveform)
+        require_mono(output, "enhancement output")
+        return output
 
 
 class _Discriminator(nn.Module):

@@ -56,32 +56,37 @@ def decode_manifest_row(line):
     return json.loads(line, object_pairs_hook=_unique_keys)
 
 
+def checked_manifest_rows(lines, label, checksum):
+    """Yield and hash structurally valid JSONL rows in input order."""
+    seen = set()
+    offset = 0
+    for ordinal, line in enumerate(lines):
+        try:
+            row = decode_manifest_row(line.decode("utf-8"))
+            uid, split = row["id"], row["split"]
+            if any(not isinstance(value, str) or not value.strip() for value in (uid, split)):
+                raise ValueError("VoiceBank id and split must be nonempty strings")
+            if uid in seen:
+                raise ValueError(f"Duplicate VoiceBank sample ID {uid!r}")
+            if not isinstance(row["transcript"], str):
+                raise ValueError("VoiceBank transcript must be a string")
+            _check_pair(row)
+        except (TypeError, ValueError, KeyError, OverflowError) as exc:
+            raise ValueError(f"Invalid VoiceBank manifest {label} line {ordinal + 1}: {exc}") from exc
+        seen.add(uid)
+        checksum.update(line)
+        yield (ordinal, uid, split, offset, len(line)), row
+        offset += len(line)
+    if not seen:
+        raise ValueError(f"Empty VoiceBank manifest: {label}")
+
+
 def manifest_rows(path, version):
     """Yield (index columns, metadata) in JSONL order. Exhaust to verify the digest."""
     check_digest(version)
-    seen = set()
     checksum = hashlib.sha256()
-    offset = 0
     with path.open("rb") as stream:
-        for ordinal, line in enumerate(stream):
-            try:
-                row = decode_manifest_row(line.decode("utf-8"))
-                uid, split = row["id"], row["split"]
-                if any(not isinstance(value, str) or not value.strip() for value in (uid, split)):
-                    raise ValueError("VoiceBank id and split must be nonempty strings")
-                if uid in seen:
-                    raise ValueError(f"Duplicate VoiceBank sample ID {uid!r}")
-                if not isinstance(row["transcript"], str):
-                    raise ValueError("VoiceBank transcript must be a string")
-                _check_pair(row)
-            except (TypeError, ValueError, KeyError, OverflowError) as exc:
-                raise ValueError(f"Invalid VoiceBank manifest {version} line {ordinal + 1}: {exc}") from exc
-            seen.add(uid)
-            checksum.update(line)
-            yield (ordinal, uid, split, offset, len(line)), row
-            offset += len(line)
-    if not seen:
-        raise ValueError(f"Empty VoiceBank manifest: {version}")
+        yield from checked_manifest_rows(stream, version, checksum)
     if checksum.hexdigest() != version:
         raise ValueError(f"VoiceBank manifest checksum mismatch: {version}")
 

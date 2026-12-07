@@ -6,26 +6,23 @@ import sqlite3
 import stat
 import time
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
+from hashlib import file_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
-from automl.paths import store_work_directory, sync_path
+from automl.paths import STORE_STAGING_PREFIX, store_work_directory, sync_path
 
 from .values import Error, digest_bytes, digest_text, invalid, nonempty
 
 
 APPLICATION_ID = 1095584817
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _SCHEMA = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
 # sqlite3.executescript commits a preceding transaction. Put BEGIN inside
 # the script so schema creation and the first accepted operation commit together.
 _CREATE = _SCHEMA.replace("PRAGMA encoding = 'UTF-8';", "PRAGMA encoding = 'UTF-8';\nBEGIN IMMEDIATE;", 1)
-_TABLES = {
-    definition.split()[2]: " ".join(definition.split())
-    for definition in _SCHEMA.split(";")
-    if definition.lstrip().startswith("CREATE TABLE ")
-}
 _LOCK_TIMEOUT = 60
 _RETAINED = """
     SELECT 1 FROM runs WHERE source_digest = ?
@@ -40,6 +37,20 @@ _RETAINED = """
 class _Connection(sqlite3.Connection):
     blob_directory: Path
     writable: bool
+
+
+class PublicationError(Error):
+    """The transaction body finished, but its commit or publication reported an error."""
+
+
+class PreparedBlobChanged(Exception):
+    """A retained blob needs to be rechecked outside the write transaction."""
+
+
+@dataclass(frozen=True)
+class PreparedBlob:
+    path: Path
+    digest: str
 
 
 def _is_busy(error):
@@ -62,18 +73,28 @@ def _read_version(db):
     _validate_version(application, version)
 
 
+def _schema_objects(db):
+    objects = db.execute(
+        "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
+    )
+    return {name: " ".join(sql.split()) for name, sql in objects}
+
+
+def _expected_schema():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(_SCHEMA)
+        return _schema_objects(db)
+
+
+_SCHEMA_OBJECTS = _expected_schema()
+
+
 def _validate(db):
     _read_version(db)
     if db.execute("PRAGMA encoding").fetchone()[0] != "UTF-8":
         raise Error("invalid_store", "The store must use UTF-8 encoding.")
-    objects = {
-        row["name"]: " ".join(row["sql"].split())
-        for row in db.execute(
-            "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
-        )
-    }
-    if objects != _TABLES:
-        raise Error("invalid_store", "The store tables do not match the expected schema.")
+    if _schema_objects(db) != _SCHEMA_OBJECTS:
+        raise Error("invalid_store", "The store objects do not match the expected schema.")
     project = db.execute("SELECT singleton, project_id FROM project").fetchall()
     if len(project) != 1 or project[0]["singleton"] != 1:
         raise Error("invalid_store", "The store must contain one project identity.")
@@ -83,7 +104,26 @@ def _validate(db):
         raise Error("invalid_store", "The store project identity must be a nonempty UTF-8 string.") from error
 
 
-def _read_file(directory, digest):
+def _file_identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return _stat_identity(info)
+
+
+def _stat_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _place_blob(path, directory, digest):
+    path.replace(directory / digest)
+    sync_path(directory)
+    sync_path(directory.parent)
+
+
+@contextmanager
+def _open_blob(directory, digest):
     # A canonical byte file is regular and cannot redirect storage or
     # collection to another path through a symbolic link.
     folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -92,9 +132,14 @@ def _read_file(directory, digest):
         with os.fdopen(descriptor, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise Error("invalid_store", f"Blob {digest} must be a regular file.")
-            return source.read()
+            yield source
     finally:
         os.close(folder)
+
+
+def _read_file(directory, digest):
+    with _open_blob(directory, digest) as source:
+        return source.read()
 
 
 class Database:
@@ -105,11 +150,11 @@ class Database:
         self.read_only = read_only
         self._bootstrap_lock = store_work_directory(self.root) / "bootstrap.lock"
 
-    def _connect(self, path, *, write, create=False):
+    def _connect(self, path, *, write, create=False, lock_timeout=_LOCK_TIMEOUT):
         mode = "rwc" if create else "rw" if write else "ro"
         db = sqlite3.connect(
             f"{path.as_uri()}?mode={mode}", uri=True, isolation_level=None,
-            timeout=_LOCK_TIMEOUT, factory=_Connection,
+            timeout=lock_timeout, factory=_Connection,
         )
         try:
             db.execute("PRAGMA foreign_keys = ON")
@@ -122,7 +167,7 @@ class Database:
             raise
 
     def _exists(self):
-        return self.path.exists() or self.path.is_symlink()
+        return _file_identity(self.path) is not None
 
     def _has_journal(self):
         return any(self.path.with_name(self.path.name + suffix).exists() for suffix in ("-wal", "-journal"))
@@ -136,12 +181,12 @@ class Database:
         with lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
 
-    def _verify_before_recovery(self):
+    def _verify_before_recovery(self, *, lock_timeout):
         # A read-write SQLite connection can checkpoint a WAL on close,
         # even when the application did not run any writable SQL. Check
         # versions with a read-only connection before any SQLite recovery.
         try:
-            with closing(self._connect(self.path, write=False)) as db:
+            with closing(self._connect(self.path, write=False, lock_timeout=lock_timeout)) as db:
                 _read_version(db)
         except sqlite3.OperationalError as error:
             if not _needs_rollback(error):
@@ -156,17 +201,17 @@ class Database:
             _validate_version(int.from_bytes(header[68:72], "big"), int.from_bytes(header[60:64], "big"))
 
     @contextmanager
-    def _existing(self, *, write):
+    def _existing(self, *, write, lock_timeout=_LOCK_TIMEOUT):
         if self.path.is_symlink() or not self.path.is_file():
             raise Error("invalid_store", "The store SQLite database must be a regular file.")
         if write and self._has_journal():
-            self._verify_before_recovery()
+            self._verify_before_recovery(lock_timeout=lock_timeout)
         # A rollback-journal commit waits for every reader that saw the old
         # reference. If the database was put in WAL elsewhere, drain those
         # connections and switch journals before making any changes.
-        deadline = time.monotonic() + _LOCK_TIMEOUT
+        deadline = time.monotonic() + lock_timeout
         while True:
-            with closing(self._connect(self.path, write=write)) as db, db:
+            with closing(self._connect(self.path, write=write, lock_timeout=lock_timeout)) as db, db:
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 _validate(db)
                 if not write or db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
@@ -176,7 +221,7 @@ class Database:
                 try:
                     mode = db.execute("PRAGMA journal_mode = DELETE").fetchone()[0]
                 except sqlite3.OperationalError as error:
-                    if not _is_busy(error):
+                    if lock_timeout == 0 or not _is_busy(error):
                         raise
                     mode = "wal"
                 if mode == "delete":
@@ -189,7 +234,6 @@ class Database:
             time.sleep(0.02)
 
     def _install(self, staged):
-        created_root = not self.root.is_dir()
         self.root.mkdir(parents=True, exist_ok=True)
         self.blobs.mkdir(exist_ok=True)
         if self.blobs.is_symlink():
@@ -198,12 +242,12 @@ class Database:
             try:
                 os.link(blob, self.blobs / blob.name)
             except FileExistsError:
-                # A crash before publishing the database can leave reusable
-                # blobs. Verify the surviving content before any row sees it.
-                self.read_blob(blob.name)
+                # The prior publication left bytes without a database.
+                # Publish the synchronized bytes from this transaction.
+                blob.replace(self.blobs / blob.name)
         sync_path(self.blobs)
-        if created_root:
-            sync_path(self.root.parent)
+        # The directory may have survived an earlier failed publication.
+        sync_path(self.root.parent)
         os.link(staged / self.path.name, self.path)
         sync_path(self.root)
 
@@ -222,7 +266,7 @@ class Database:
             # filesystem. A missing destination is created only on success.
             parent = self.root if self.root.is_dir() else self.root.parent
             parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(prefix=".initializing-", dir=parent) as directory:
+            with TemporaryDirectory(prefix=STORE_STAGING_PREFIX, dir=parent) as directory:
                 staged = Path(directory)
                 with closing(self._connect(staged / self.path.name, write=True, create=True)) as db, db:
                     db.executescript(_CREATE)
@@ -232,36 +276,54 @@ class Database:
                 self._install(staged)
 
     @contextmanager
-    def transaction(self, write=False, *, create=False):
+    def transaction(self, write=False, *, create=False, lock_timeout=_LOCK_TIMEOUT):
         """Yield a row-based connection and commit only on a clean exit."""
         if write and self.read_only:
             raise invalid("The store was opened read-only.")
         if create and not write:
             raise ValueError("Store creation requires a write transaction.")
+        publishing = False
         try:
             if self._exists():
-                with self._existing(write=write) as db:
+                with self._existing(write=write, lock_timeout=lock_timeout) as db:
                     yield db
+                    publishing = write
             elif create:
                 with self._create() as db:
                     yield db
+                    publishing = True
+            elif self._has_journal():
+                raise Error("invalid_store", "The SQLite database is missing while its journal files remain.")
             else:
                 raise Error("not_found", "The store SQLite database does not exist.")
-        except sqlite3.IntegrityError as error:
-            raise invalid(f"The record violates a store constraint ({error}).") from error
-        except (sqlite3.DatabaseError, OSError) as error:
-            raise Error("invalid_store", f"The store transaction could not be completed ({error}).") from error
+        except (Error, sqlite3.DatabaseError, OSError) as error:
+            if isinstance(error, Error):
+                if not publishing:
+                    raise
+                code, detail = error.code, error.detail
+            elif isinstance(error, sqlite3.IntegrityError):
+                code, detail = "invalid_request", f"The record violates a store constraint ({error})."
+            else:
+                code, detail = "invalid_store", f"The store transaction could not be completed ({error})."
+            kind = PublicationError if publishing else Error
+            raise kind(code, detail) from error
+
+    def sync_publication(self):
+        """Finish synchronization before replaying a recorded write result."""
+        sync_path(self.path)
+        sync_path(self.blobs)
+        sync_path(self.root)
 
     @contextmanager
-    def observe(self, *, recover=False):
+    def observe(self, *, recover=False, lock_timeout=_LOCK_TIMEOUT):
         """Read a snapshot, allowing SQLite rollback recovery for writable callers."""
         with ExitStack() as stack:
             try:
-                db = stack.enter_context(self.transaction())
+                db = stack.enter_context(self.transaction(lock_timeout=lock_timeout))
             except Error as error:
                 if not recover or self.read_only or not _needs_rollback(error.__cause__):
                     raise
-                db = stack.enter_context(self.transaction(write=True))
+                db = stack.enter_context(self.transaction(write=True, lock_timeout=lock_timeout))
                 db.execute("PRAGMA query_only = ON")
                 db.writable = False
             yield db
@@ -279,6 +341,75 @@ class Database:
         if digest_bytes(data) != digest:
             raise Error("invalid_store", f"Retained blob {digest} does not match its SHA-256.")
         return data
+
+    @contextmanager
+    def prepare_blob(self, data):
+        """Write the checked bytes on the destination filesystem before admission."""
+        digest = digest_bytes(data)
+        parent = self.root if self.root.is_dir() else self.root.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=STORE_STAGING_PREFIX, dir=parent) as directory:
+            path = Path(directory) / digest
+            with path.open("xb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            yield PreparedBlob(path, digest)
+
+    def observe_blob(self, digest):
+        """Check a blob's bytes without holding a database transaction."""
+        try:
+            digest_text(digest, "stored blob digest")
+        except Error as error:
+            raise Error("invalid_store", "A stored blob digest must be a lowercase SHA-256.") from error
+        try:
+            with _open_blob(self.blobs, digest) as source:
+                before = _stat_identity(os.fstat(source.fileno()))
+                actual = file_digest(source, "sha256").hexdigest()
+                after = _stat_identity(os.fstat(source.fileno()))
+        except FileNotFoundError:
+            return None, False
+        return before, before == after and actual == digest
+
+    def require_blob(self, db, digest, *, observed_blobs=None):
+        """Verify a retained blob or recheck the identity of the bytes verified before admission."""
+        if observed_blobs is None:
+            self.read_blob(digest, db=db)
+            return
+        if digest not in observed_blobs:
+            raise PreparedBlobChanged
+        identity, matches = observed_blobs[digest]
+        if db.blob_directory.is_symlink():
+            raise Error("invalid_store", "The store blob directory must be a regular directory.")
+        if _file_identity(db.blob_directory / digest) != identity:
+            raise PreparedBlobChanged
+        if not matches:
+            raise Error("invalid_store", f"Retained blob {digest} is missing or does not match its SHA-256.")
+
+    def publish_prepared_blob(self, db, prepared, observed):
+        if not db.writable or not db.in_transaction:
+            raise RuntimeError("Blob publication requires the store write transaction.")
+        directory, digest = db.blob_directory, prepared.digest
+        if directory.is_symlink():
+            raise Error("invalid_store", "The store blob directory must be a regular directory.")
+        identity, matches = observed
+        current = _file_identity(directory / digest)
+        if self.retained(db, digest):
+            if current != identity:
+                raise PreparedBlobChanged
+            if not matches:
+                raise Error("invalid_store", f"Retained blob {digest} is missing or does not match its SHA-256.")
+            return digest
+        directory.mkdir(exist_ok=True)
+        # Keep the stage file for a retry if a later input changed and the
+        # caller rolls back. Its bytes were synchronized during preparation.
+        link = directory / f".writing-{uuid4().hex}"
+        os.link(prepared.path, link)
+        try:
+            _place_blob(link, directory, digest)
+        finally:
+            link.unlink(missing_ok=True)
+        return digest
 
     def put_blob(self, db, data) -> str:
         if not db.writable or not db.in_transaction:
@@ -304,9 +435,7 @@ class Database:
                 temporary.write(data)
                 temporary.flush()
                 os.fsync(temporary.fileno())
-            temporary_path.replace(directory / digest)
-            sync_path(directory)
-            sync_path(directory.parent)
+            _place_blob(temporary_path, directory, digest)
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
@@ -319,20 +448,26 @@ class Database:
     def collect_blob(self, digest):
         """Recheck retention under SQLite's write lock after committing deletion."""
         digest_text(digest, "blob digest")
-        try:
-            with self.transaction(write=True) as db:
-                if self.retained(db, digest):
-                    return
+        with self.transaction(write=True) as db:
+            if not self.retained(db, digest):
                 folder = os.open(self.blobs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
                     try:
                         os.unlink(digest, dir_fd=folder)
                     except FileNotFoundError:
-                        return
+                        pass
+                    # An earlier attempt may have unlinked the file but stopped
+                    # before syncing the directory.
                     os.fsync(folder)
                 finally:
                     os.close(folder)
-        except Error:
-            # Cleanup is after the receipt has committed. A file with
-            # no retention reference is an orphan and may be left behind.
-            pass
+            db.execute("DELETE FROM blob_collection_queue WHERE digest = ?", (digest,))
+
+    def collect_pending_blobs(self):
+        with self.transaction() as db:
+            pending = db.execute("SELECT digest FROM blob_collection_queue ORDER BY digest").fetchall()
+        for (digest,) in pending:
+            try:
+                self.collect_blob(digest)
+            except Error as error:
+                raise Error("blob_collection_failed", f"Could not collect blob {digest}: {error.detail}") from error

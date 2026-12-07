@@ -14,15 +14,27 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 class Error(Exception):
-    """A rejection from a Store operation."""
+    """A Store operation or output failure with a machine-readable reason."""
 
-    def __init__(self, code: str, detail: str):
+    def __init__(
+        self, code: str, detail: str, *, acceptance: str | None = None,
+        operation: str | None = None, request_id: str | None = None, result: dict | None = None,
+    ):
         super().__init__(detail)
         self.code = code
         self.detail = detail
+        self.acceptance = acceptance
+        self.operation = operation
+        self.request_id = request_id
+        self.result = result
 
     def as_dict(self):
-        return {"code": self.code, "detail": self.detail}
+        fields = {"code": self.code, "detail": self.detail}
+        for key in ("acceptance", "operation", "request_id", "result"):
+            value = getattr(self, key)
+            if value is not None:
+                fields[key] = value
+        return fields
 
 
 @dataclass(frozen=True)
@@ -83,9 +95,8 @@ def _float_text(value: float) -> str:
     if value == 0:
         return "-0.0" if math.copysign(1, value) < 0 else "0.0"
 
-    # Python supplies the shortest round-tripping significand. Its default
-    # notation can still take more characters than another placement of the
-    # point, and it includes a plus sign and padding in some exponents.
+    # repr supplies the nearest decimal with the fewest round-tripping
+    # significant digits, with ties rounded to even.
     mantissa, _, exponent = repr(abs(value)).partition("e")
     whole, _, fraction = mantissa.partition(".")
     coefficient = (whole + fraction).lstrip("0")
@@ -99,17 +110,9 @@ def _float_text(value: float) -> str:
     else:
         fixed = digits[:point] + "." + digits[point:]
 
-    # Keep the fixed representation on ties. For equal-length exponent
-    # representations, prefer the one with the fewest mantissa characters.
-    shortest = fixed
-    scientific = f"{digits}e{power}"
-    if len(scientific) < len(shortest):
-        shortest = scientific
-    for placement in range(1, len(digits)):
-        scientific = f"{digits[:placement]}.{digits[placement:]}e{point - placement}"
-        if len(scientific) < len(shortest):
-            shortest = scientific
-    return ("-" if value < 0 else "") + shortest
+    exponential = f"{digits}e{power}"
+    encoded = fixed if len(fixed) <= len(exponential) else exponential
+    return ("-" if value < 0 else "") + encoded
 
 
 def _json(value, stack: set[int]) -> str:

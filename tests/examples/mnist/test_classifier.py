@@ -66,7 +66,9 @@ def test_mlp_minibatch_gradients_match_cross_entropy(tmp_path):
             losses.append(np.mean(np.logaddexp.reduce(logits, axis=1) - logits[np.arange(3), labels]))
         probe.parameters[name][index] = before
         gradient = (before - trained.parameters[name][index].item()) / rate
-        assert gradient == pytest.approx((losses[1] - losses[0]) / 0.002, abs=0.0001)
+        expected_gradient = (losses[1] - losses[0]) / 0.002
+        assert np.isfinite([gradient, expected_gradient]).all()
+        assert gradient == pytest.approx(expected_gradient, abs=0.0001)
 
 
 def test_changing_mlp_width_retains_only_compatible_requested_weights(tmp_path):

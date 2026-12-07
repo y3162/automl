@@ -12,7 +12,7 @@ from automl.experiment.state import encode_states
 from ..components.features import feature_array, sample_label
 from ..components.learning import FullBatch as _FullBatch
 from ..components.learning import MiniBatch as _MiniBatch
-from .model import read_state
+from .model import read_checkpoint
 
 
 def _names(value, field):
@@ -22,6 +22,32 @@ def _names(value, field):
     ):
         raise ValueError(f"{field} must be null or a list of distinct nonempty names")
     return value
+
+
+def _saved_validation(checkpoint, progress):
+    """Recover the XOR scoring outcome for this boundary, if it was recorded."""
+    if not progress["validation_scheduled"]:
+        return None, None
+
+    source = progress.get("validation_evaluation_id")
+    evaluation_id = source
+    if evaluation_id is None:
+        rows = runtime.read("evaluations", run_id=checkpoint["run_id"]).payload["evaluations"]
+        evaluation_id = next((row["evaluation_id"] for row in rows
+                              if row["ordinal"] == progress["rounds"]
+                              and row["input_checkpoint_id"] == checkpoint["checkpoint_id"]), None)
+    if evaluation_id is None:
+        return None, None
+
+    evaluation = runtime.read("evaluation", evaluation_id=evaluation_id).payload
+    for aggregate in evaluation["aggregates"]:
+        value = aggregate["value"]
+        if (evaluation["ordinal"] == progress["rounds"] and aggregate["ordinal"] == 0
+                and isinstance(value, dict) and value.get("validation") is True):
+            return evaluation_id, value
+    if source is not None:
+        raise ValueError("XOR checkpoint refers to a missing validation outcome")
+    return None, None
 
 
 class FullBatch:
@@ -35,21 +61,30 @@ class FullBatch:
 
     def _restore(self, model, transform, rng):
         relation = runtime.link()
+        new_progress = {"rounds": 0, "validation_scheduled": False}
         if relation is None:
-            return {"rounds": 0}
-        state = read_state(relation["link_checkpoint_id"])
-        model_state = state["models"]["model"]
+            return new_progress, None
         if relation["link_kind"] == "initialization":
-            if set(relation["initial_components"]) - {"model"}:
-                raise ValueError("XOR can initialize the model component")
-            model.initialize_from(model_state, retain=self.retain_parameters)
-            return {"rounds": 0}
+            inputs = relation["initialization_inputs"]
+            if len(inputs) != 1 or inputs[0]["component_name"] != "model":
+                raise ValueError("XOR initialization requires one input for the model component")
+            _, state = read_checkpoint(inputs[0]["checkpoint_id"])
+            model.initialize_from(state["models"]["model"], retain=self.retain_parameters)
+            return new_progress, None
+
+        checkpoint, state = read_checkpoint(relation["link_checkpoint_id"])
         training = state["training"]
-        self.training.validate_resume(training, state["progress"])
-        model.load_state_dict(model_state)
+        progress = state["progress"]
+        self.training.validate_resume(training, progress)
+        if type(progress.get("validation_scheduled")) is not bool:
+            raise ValueError("XOR checkpoint must record its validation schedule")
+        model.load_state_dict(state["models"]["model"])
         rng.bit_generator.state = training["rng"]
         self.training.restore_transform_states(training, transform=transform)
-        return state["progress"]
+        evaluation_id, report = _saved_validation(checkpoint, progress)
+        if evaluation_id is not None:
+            progress["validation_evaluation_id"] = evaluation_id
+        return progress, report
 
     def run(self, components):
         version_id, samples = components["dataset"].open_split("train")
@@ -63,7 +98,7 @@ class FullBatch:
         transform = deepcopy(components.get("transform"))
         validator = components.get("validation")
         rng = np.random.default_rng(self.training.seed)
-        progress = self._restore(model, transform, rng)
+        progress, restored_validation = self._restore(model, transform, rng)
         completed = progress["rounds"]
         position = batch = 0
         latest = best = best_rank = saved_round = None
@@ -89,26 +124,33 @@ class FullBatch:
             latest = runtime.record_checkpoint(completed, progress, state, extents)
             saved_round = completed
 
-        def checkpoint_and_validate():
+        def apply_validation(report, *, new_result):
             nonlocal best, best_rank
-            save()
-            if validator is None:
-                return False
-            report = validator.score(components, ordinal=completed, checkpoint_id=latest)
             if not report["complete"]:
                 return False
             score = report.get(self.training.selection_metric)
             if type(score) not in (int, float) or not math.isfinite(score):
                 raise ValueError(f"invalid validation score for {self.training.selection_metric!r}")
             rank = -score if self.training.minimize else score
-            if best_rank is None or rank > best_rank:
+            if new_result and (best_rank is None or rank > best_rank):
                 best, best_rank = latest, rank
             target = self.training.target_score
             return target is not None and rank >= (-target if self.training.minimize else target)
 
+        def validate():
+            evaluation_id = runtime.record_evaluation(completed, checkpoint_id=latest)
+            report = runtime.call_evaluator(
+                "validation", validator.score, components, evaluation_id=evaluation_id, validation=True,
+            )
+            return apply_validation(report, new_result=True)
+
         try:
-            # Resume decisions at a saved boundary using that boundary's weights.
-            reached = checkpoint_and_validate() if completed else False
+            reached = False
+            if completed:
+                save()
+                if validator is not None and progress["validation_scheduled"]:
+                    reached = (validate() if restored_validation is None
+                               else apply_validation(restored_validation, new_result=False))
             while completed < self.training.rounds and not reached:
                 if runtime.stop_requested():
                     raise runtime.Interrupted("XOR training stopped at a round boundary")
@@ -117,11 +159,15 @@ class FullBatch:
                     model, transform, version_id, features, labels, ids, rng, completed + 1, record_batch,
                 )
                 completed += 1
-                progress = {"rounds": completed, "loss": loss}
+                scheduled = completed % self.training.save_every == 0 or completed == self.training.rounds
+                progress = {"rounds": completed, "loss": loss,
+                            "validation_scheduled": scheduled and validator is not None}
                 if runtime.stop_requested():
                     raise runtime.Interrupted("XOR training stopped at a round boundary")
-                if completed % self.training.save_every == 0 or completed == self.training.rounds:
-                    reached = checkpoint_and_validate()
+                if scheduled:
+                    save()
+                    if progress["validation_scheduled"]:
+                        reached = validate()
         except runtime.Interrupted:
             if saved_round != completed:
                 save()

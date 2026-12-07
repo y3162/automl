@@ -8,9 +8,11 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import numpy as np
 import torch
 from torchaudio.functional import resample
 
@@ -21,17 +23,22 @@ from automl.dataset.catalog import (
     registered_version, retain_blob, store_path,
 )
 from automl.dataset.lookup import VerifiedFile
+from automl.experiment.values import json_text
 from automl.transform import Transform, TransformResult
 from corpora.index import open_corpus
 
-from .catalog import CORPUS_IDS, decode_manifest_row, manifest_rows, relative_asset_path, validate_manifest
+from .catalog import (
+    CORPUS_IDS, checked_manifest_rows, decode_manifest_row, manifest_rows, relative_asset_path, validate_manifest,
+)
 from .pair_index import index_path, open_pair_index
 from .random import mix_seed
 from .voicebank_recipe import open_audio, read_source, render_pair
+from .waveform import require_mono
 
 CORPUS = "data/corpora/voicebank_demand"
-MANIFEST = "data/work/asr_guided_se/voicebank28.jsonl"
+MANIFEST = "recipes/voicebank28.jsonl"
 SNR_RECIPE = Path("recipes/voicebank_demand_snr_shift_v1.jsonl")
+_PAIR_GENERATOR = "voicebank-pairs-v2"
 
 
 def _digest(path):
@@ -70,17 +77,20 @@ def prepare_snr_manifest(root, shift_db, recipe=SNR_RECIPE):
         shift_db = int(shift_db)
     label = f"m{abs(shift_db)}" if shift_db < 0 else str(shift_db)
     path = root / "data/work/asr_guided_se" / f"voicebank_{label}db.jsonl"
-    with (root / recipe).open(encoding="utf-8") as stream:
-        rows = (
-            json.dumps(row | {"snr_shift_db": shift_db}, sort_keys=True)
-            for row in map(decode_manifest_row, stream)
-        )
-        return _write_manifest(path, rows)
+    with (root / recipe).open("rb") as stream:
+        return _write_manifest(path, _shifted_lines(stream, shift_db))
+
+
+def _shifted_lines(stream, shift_db):
+    for line in stream:
+        row = decode_manifest_row(line.decode("utf-8"))
+        yield json.dumps(row | {"snr_shift_db": shift_db}, sort_keys=True)
 
 
 def _write_manifest(path, lines):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as tmp:
+    with NamedTemporaryFile(mode="w", dir=path.parent, prefix=".automl-preparing-",
+                            encoding="utf-8", delete=False) as tmp:
         try:
             for line in lines:
                 tmp.write(line + "\n")
@@ -117,13 +127,17 @@ def _registered_manifest(root, version):
 
 
 class _Recordings:
-    def __init__(self, root, corpus):
+    def __init__(self, root, corpus, *, corpus_path=None, paired_corpus_id=None):
         self.root = root.absolute()
         self.corpus = self.root / corpus
+        self.corpus_path = None if corpus_path is None else cache(corpus_path)
+        self.paired_corpus_id = paired_corpus_id
 
     @contextmanager
     def _pair_directory(self):
-        if self.corpus == self.root / CORPUS:
+        if self.corpus_path is not None:
+            yield self.corpus_path(self.paired_corpus_id)
+        elif self.corpus == self.root / CORPUS:
             with open_corpus(self.root, "voicebank_demand", retained=True) as (_, directory):
                 yield directory
         else:
@@ -138,13 +152,15 @@ class _Recordings:
         with self._pair_directory() as directory:
             for field in ("clean", "noisy"):
                 path = directory / row[field]
-                reference = self.corpus.relative_to(self.root) / row[field]
+                reference = f"{row['id']} {field} ({row[field]})"
                 with open_audio(path, row[field + "_sha256"], reference) as audio:
                     if not audio.frames or audio.channels != 1 or audio.samplerate <= 0:
                         raise ValueError(f"Expected nonempty mono audio in {reference}")
                     values = audio.read(dtype="float32")
                     if len(values) != audio.frames:
                         raise ValueError(f"Incomplete audio in {reference}")
+                    if not np.isfinite(values).all():
+                        raise FloatingPointError(f"Non-finite values in decoded audio {reference}")
                     tracks.append((values, audio.samplerate))
         lengths = [(len(values) * 16000 + rate - 1) // rate for values, rate in tracks]
         if lengths[0] != lengths[1]:
@@ -154,19 +170,24 @@ class _Recordings:
     def sample(self, row):
         sample_id = row["id"]
         if "sources" in row:
-            clean, noisy = render_pair(self.corpus, row)
+            clean, noisy = render_pair(self.corpus, row, corpus_path=self.corpus_path)
         else:
             clean, noisy = (resample(torch.from_numpy(values), rate, 16000)
                             for values, rate in self._read_pair(row))
+            require_mono(clean, f"resampled clean waveform for {sample_id}")
+            require_mono(noisy, f"resampled noisy waveform for {sample_id}")
         if clean.shape != noisy.shape:
             raise ValueError(f"Waveform lengths differ for {sample_id}")
         scale = noisy.abs().max() + 1e-9
-        return Sample(sample_id, (clean / scale, noisy / scale), {"transcript": row["transcript"]})
+        clean, noisy = clean / scale, noisy / scale
+        require_mono(clean, f"normalized clean waveform for {sample_id}")
+        require_mono(noisy, f"normalized noisy waveform for {sample_id}")
+        return Sample(sample_id, (clean, noisy), {"transcript": row["transcript"]})
 
     def verify(self, row):
         if "sources" in row:
             for source in row["sources"].values():
-                read_source(self.corpus, source)
+                read_source(self.corpus, source, corpus_path=self.corpus_path)
         else:
             self._read_pair(row)
 
@@ -225,11 +246,12 @@ class RecipePairs(DatasetVersion):
             yield self.get_sample(uid)
 
 
-def _version_recipe(version_id, rows, corpus_id, generation):
+def _version_recipe(rows, corpus_id):
     # Corpus versions cover the source files referenced by this recipe. A file
     # used by several utterances contributes once to its corpus digest.
     assets = {}
     sample_assets = {}
+    recipe = {"generator": _PAIR_GENERATOR, "pairs": rows}
     for row in rows:
         if "sources" in row:
             paths = []
@@ -237,6 +259,7 @@ def _version_recipe(version_id, rows, corpus_id, generation):
                 _, corpus, *parts = relative_asset_path(source["asset"]).parts
                 paths.append((CORPUS_IDS[corpus], "/".join(parts), source["sha256"]))
         else:
+            recipe["paired_corpus_id"] = corpus_id
             paths = [(corpus_id, row[name], row[name + "_sha256"]) for name in ("clean", "noisy")]
         sample_assets[row["id"]] = set()
         for name, path, digest in paths:
@@ -251,10 +274,9 @@ def _version_recipe(version_id, rows, corpus_id, generation):
         files = json.dumps(assets[name], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         version_inputs.append({"ordinal": ordinal, "kind": "corpus", "corpus_id": name,
                                "corpus_digest": hashlib.sha256(files).hexdigest()})
-    return {
-        "version_id": version_id, "kind": "recipe",
-        "recipe": {"generator": "voicebank-pairs-v1", "generation": generation, "pairs": rows},
-        "criteria": {"manifest_sha256": version_id, "source_checksums": "sha256", "sample_rate": 16000},
+    version = {
+        "kind": "recipe", "recipe": recipe,
+        "criteria": {"source_checksums": "sha256", "sample_rate": 16000},
         "version_inputs": version_inputs,
         "samples": [
             {"sample_id": row["id"], "split": row["split"], "sample_inputs": [
@@ -263,6 +285,7 @@ def _version_recipe(version_id, rows, corpus_id, generation):
             ]} for row in rows
         ],
     }
+    return {"version_id": hashlib.sha256(json_text(version).encode("utf-8")).hexdigest(), **version}
 
 
 class VoiceBankPairs(CatalogDataset):
@@ -318,7 +341,7 @@ class VoiceBankPairs(CatalogDataset):
         if self.recorded_version is not None:
             check_digest(self.recorded_version)
             if set(settings) - {"corpus"} or self.recipe is not None or self.shift is not None:
-                raise ValueError("VoiceBank version_id requires a corpus path and no manifest generation settings")
+                raise ValueError("VoiceBank version_id selects a registered recipe and excludes generation settings")
         if self.shift is not None:
             if type(self.shift) not in (int, float) or not math.isfinite(self.shift):
                 raise ValueError("SNR shift must be finite")
@@ -338,30 +361,50 @@ class VoiceBankPairs(CatalogDataset):
 
     def open_for_run(self, component_name):
         if self._run_version is None:
-            recordings = _Recordings(self.root, self.corpus)
             if self.recorded_version is not None:
                 version_id = self.recorded_version
                 saved = runtime.read("version", version_id=version_id).payload
                 recipe = saved.get("recipe")
                 if (saved["kind"] != "recipe" or not isinstance(recipe, dict)
-                        or recipe.get("generator") != "voicebank-pairs-v1"):
+                        or recipe.get("generator") != _PAIR_GENERATOR):
                     raise ValueError(f"Version {version_id} is not a VoiceBank pairs recipe")
                 rows = recipe["pairs"]
             else:
-                path = self.root / self.manifest
-                generation = {"manifest": self.manifest}
-                if self.shift is not None:
-                    path = prepare_snr_manifest(self.root, self.shift, self.recipe)
-                    generation = {"recipe": str(self.recipe), "snr_shift_db": self.shift}
-                try:
-                    checked = self.expected or _digest(path)
-                    rows = [row for _, row in manifest_rows(path, checked)]
-                except FileNotFoundError:
-                    raise FileNotFoundError(f"Missing VoiceBank manifest {path.relative_to(self.root)}") from None
-                definition = _version_recipe(checked, rows, self.corpus_id, generation)
+                rows, provenance = self._read_run_manifest()
+                definition = _version_recipe(rows, self.corpus_id)
+                recipe = definition["recipe"]
+                provenance["version_id"] = definition["version_id"]
+                runtime.record_log(f"dataset-input-{component_name}", json_text(provenance).encode("utf-8"))
                 version_id = runtime.register_version(component_name, definition)
+            recordings = _Recordings(
+                self.root, self.corpus, corpus_path=runtime.external_corpus,
+                paired_corpus_id=recipe.get("paired_corpus_id"),
+            )
             self._run_version = version_id, RecipePairs(rows, recordings)
         return self._run_version
+
+    def _read_run_manifest(self):
+        source = Path(self.manifest) if self.shift is None else self.recipe
+        if len(source.parts) < 2 or source.parts[0] != "recipes":
+            raise ValueError("Place the VoiceBank manifest or recipe under recipes/ for Store runs")
+        checksum = hashlib.sha256()
+        try:
+            with (self.root / source).open("rb") as stream:
+                lines = stream if self.shift is None else (
+                    (line + "\n").encode("utf-8") for line in _shifted_lines(stream, self.shift)
+                )
+                rows = [row for _, row in checked_manifest_rows(lines, source.as_posix(), checksum)]
+        except FileNotFoundError:
+            raise FileNotFoundError(
+                f"Missing VoiceBank manifest or recipe {source}. See python -m methods.asr_guided_se.v1.data --help"
+            ) from None
+        digest = checksum.hexdigest()
+        if self.expected is not None and digest != self.expected:
+            raise ValueError(f"VoiceBank manifest checksum mismatch: {source}")
+        return rows, {
+            "kind": "manifest" if self.shift is None else "snr_recipe",
+            "path": source.as_posix(), "manifest_sha256": digest,
+        }
 
     def _prepare_version(self):
         path = _manifest(self.root, self.manifest, self.expected)
@@ -427,6 +470,8 @@ class WaveCrop(Transform):
         clean_rows, noisy_rows, references, spans, actual = [], [], [], [], []
         for index, sample in enumerate(samples):
             clean, noisy = sample.data
+            require_mono(clean, f"clean crop input for {sample.sample_id}")
+            require_mono(noisy, f"noisy crop input for {sample.sample_id}")
             full = len(clean)
             if len(noisy) != full:
                 raise ValueError("Crop needs aligned inputs")

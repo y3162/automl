@@ -6,6 +6,14 @@ import numpy as np
 from automl.model import Model
 
 
+def affine(inputs, weight, bias):
+    with np.errstate(over="ignore", invalid="ignore"):
+        values = inputs @ weight + bias
+    if not np.isfinite(values).all():
+        raise ValueError("non-finite affine output in MNIST model")
+    return values
+
+
 class ArrayModel(Model):
     parameters: dict[str, np.ndarray]
 

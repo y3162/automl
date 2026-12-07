@@ -1,8 +1,17 @@
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
 from automl.experiment import Error
+
+
+def process_is_live(pid):
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state not in {"Z", "X"}
 
 
 def component(name, role, class_name="Component", **settings):
@@ -35,6 +44,8 @@ def inputs(kind, **values):
         "input_measurement_evaluation_id": None,
         "input_measurement_version_id": None,
         "input_measurement_sample_id": None,
+        "input_blob_evaluation_id": None,
+        "input_blob_name": None,
         **values,
     }
 

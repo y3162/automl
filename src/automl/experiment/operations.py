@@ -126,28 +126,32 @@ def judge(db, request_id, arguments):
 
 
 def _checkpoint_consumers(db, checkpoint_id):
-    # Before evaluation starts, its chosen input is only in the start receipt.
+    # A start receipt protects the accepted evaluation input during setup.
     return db.execute(
         """
         SELECT runs.id, runs.state
         FROM runs JOIN (
             SELECT id AS run_id FROM runs WHERE link_checkpoint_id = ?
             UNION
+            SELECT run_id FROM initialization_inputs WHERE checkpoint_id = ?
+            UNION
+            SELECT run_id FROM evaluations WHERE input_checkpoint_id = ?
+            UNION
             SELECT run_id FROM stages WHERE input_checkpoint_id = ?
             UNION
-            SELECT json_extract(result, '$.run_id')
-            FROM requests
+            SELECT accepted.id FROM runs AS accepted
+            JOIN requests ON requests.request_id = accepted.start_request_id
             WHERE operation = 'start'
               AND json_extract(arguments, '$.evaluation_input.input_checkpoint_id') = ?
         ) AS consumers ON runs.id = consumers.run_id
         ORDER BY runs.id
         """,
-        (checkpoint_id, checkpoint_id, checkpoint_id),
+        (checkpoint_id,) * 5,
     ).fetchall()
 
 
 def delete_checkpoint_state(database, db, arguments):
-    """Drop the state reference and return the digest for collection after commit."""
+    """Drop the state reference and persist the work needed after commit."""
     checkpoint_id = arguments["checkpoint_id"]
     row = db.execute("SELECT state_digest FROM checkpoints WHERE id = ?", (checkpoint_id,)).fetchone()
     if row is None:
@@ -155,7 +159,7 @@ def delete_checkpoint_state(database, db, arguments):
     payload = {"checkpoint_id": checkpoint_id}
     digest = row["state_digest"]
     if digest is None:
-        return payload, None
+        return payload
 
     for run_id, state in _checkpoint_consumers(db, checkpoint_id):
         _require_known_state(run_id, state)
@@ -163,4 +167,8 @@ def delete_checkpoint_state(database, db, arguments):
             raise invalid(f"Checkpoint {checkpoint_id} is protected by run {run_id}.")
     database.read_blob(digest, db=db)
     db.execute("UPDATE checkpoints SET state_digest = NULL WHERE id = ?", (checkpoint_id,))
-    return payload, digest
+    db.execute(
+        "INSERT INTO blob_collection_queue (digest) VALUES (?) ON CONFLICT (digest) DO NOTHING",
+        (digest,),
+    )
+    return payload

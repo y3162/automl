@@ -17,7 +17,7 @@ If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is 
 
 ## 実装と設定
 
-- 差分レビューで合意した Q1〜Q33 を反映した実験基盤の契約に従う。論理的な事実、`store.sqlite` の表定義、公開 API、子プロセスの規則は、プロジェクト共通要件から参照できる。[プロジェクト共通要件](docs/10_requirements/00_project_requirements.md)
+- 実験基盤の契約に従う。共通基盤、手法、実行環境、呼び出し元の責務と、公開 API、`store.sqlite`、子プロセスの規則は、プロジェクト共通要件から参照できる。[プロジェクト共通要件](docs/10_requirements/00_project_requirements.md)
 - 共通の実行基盤と公開 API は `src/automl/`、手法固有の実装は `src/methods/`、コーパスの読み取りと索引作成は `src/corpora/`、小さな実行例は `src/examples/` に置く。
 - 学習率や更新回数を変えるときは、まず `configs/` の対象 YAML で該当する部品の `settings` を調べる。新旧の実装を選んで比較する場合は、既存の設定から従来の版を指定できる形で新しい版を追加する。[手法の配置と版管理](docs/90_operations_and_maintenance/03_source_layout_and_versions.md)
 

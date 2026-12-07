@@ -1,7 +1,7 @@
 """Two small adversarial models with NumPy CPU gradients."""
 import numpy as np
 
-from examples.mnist.model import ArrayModel
+from examples.mnist.model import ArrayModel, affine
 
 
 def sigmoid(logits):
@@ -29,7 +29,7 @@ class Generator(ArrayModel):
         return values
 
     def generate(self, noise):
-        return sigmoid(noise @ self.parameters["weight"] + self.parameters["bias"])
+        return sigmoid(affine(noise, self.parameters["weight"], self.parameters["bias"]))
 
     def update(self, noise, images, image_gradient, rate):
         delta = image_gradient * images * (1 - images)
@@ -55,7 +55,7 @@ class Discriminator(ArrayModel):
         return values
 
     def logits(self, images):
-        return images @ self.parameters["weight"] + self.parameters["bias"]
+        return affine(images, self.parameters["weight"], self.parameters["bias"])
 
     def update(self, real, fake, rate):
         real_logits, fake_logits = self.logits(real), self.logits(fake)

@@ -4,7 +4,6 @@ import fcntl
 import io
 from multiprocessing.connection import Connection
 import os
-from pathlib import Path
 import pickle
 from selectors import DefaultSelector, EVENT_READ
 import signal
@@ -17,12 +16,17 @@ from threading import Thread
 import time
 import traceback
 
-from automl.paths import sync_path
-
 from . import facts, measurement, records
 from .acceptance import accepted_evaluation_input
 from .database import Database
-from .lifecycle import _WRITER_READY, active_workspace, captured_logs, finalize
+from .lifecycle import (
+    _WRITER_READY,
+    captured_logs,
+    finalize,
+    launch_workspace,
+    liveness_identity,
+    open_workspace,
+)
 from .source import extract_source, install_external_corpora, process_command, process_environment
 from .transitions import handle_transition, require_active_stage
 from .values import Error, Result, invalid, json_text, stored_json
@@ -39,20 +43,25 @@ _APPEND = {
     "record_evaluation_blob": measurement.record_evaluation_blob,
 }
 _MEASUREMENT = {
+    "start_evaluation_call": measurement.start_evaluation_call,
+    "finish_evaluation_call": measurement.finish_evaluation_call,
     "record_measurement": measurement.record_measurement,
     "record_aggregate": measurement.record_aggregate,
 }
 _TRANSITIONS = frozenset({
-    "initialize", "begin", "finish_train", "finish_evaluation", "fail_stage", "link", "evaluation_input",
+    "initialize", "observe_environment", "begin", "finish_train", "finish_evaluation", "fail_stage", "link",
+    "evaluation_input",
 })
 
 
 def _dispatch(database, run_id, accepted_input, operation, kwargs):
-    with database.transaction(write=operation not in {"read", "link", "evaluation_input"}) as db:
+    with database.transaction(write=operation not in {"read", "link", "evaluation_input", "external_corpus"}) as db:
         if operation == "read":
             arguments = records.normalize_read(**kwargs)
             payload = records.read_payload(db, arguments)
             return Result(payload, records.result_blobs(database, db, arguments, payload))
+        if operation == "external_corpus":
+            return records.external_corpus_path(db, run_id, **kwargs)
         if operation in _TRANSITIONS:
             return handle_transition(database, db, run_id, operation, kwargs, accepted_input)
         if operation in _MEASUREMENT:
@@ -99,20 +108,22 @@ def _serve(connection, database, run_id, accepted_input):
             return
 
 
-def _accepted_run(database, run_id, request_id, workspace):
+def _accepted_run(database, run_id, request_id, launch_id):
     database.wait_for_bootstrap()
     # The acceptance transaction may still be open. Synchronize with it before
     # looking up the receipt, including when the starting process disappeared.
     with database.transaction(write=True) as db:
-        if active_workspace(database.root, run_id) != workspace:
-            return None
         receipt = db.execute(
             "SELECT arguments, result FROM requests WHERE request_id=? AND operation='start'",
             (request_id,),
         ).fetchone()
         if receipt is None or stored_json(receipt["result"], "start result") != {"run_id": run_id}:
             return None
-        run = db.execute("SELECT * FROM runs WHERE id=? AND state='accepted'", (run_id,)).fetchone()
+        run = db.execute(
+            """SELECT * FROM runs
+               WHERE id=? AND launch_id=? AND start_request_id=? AND state='accepted'""",
+            (run_id, launch_id, request_id),
+        ).fetchone()
         if run is None:
             return None
         accepted_input = accepted_evaluation_input(stored_json(receipt["arguments"], "start arguments"))
@@ -151,11 +162,14 @@ def _stop_pending(database, run_id):
         return row["stop_request_id"] is not None
 
 
-def _watch_child(process, database, run_id, workspace):
+def _watch_child(process, database, run_id, directory_fd):
+    def create_capture(name, flags):
+        return os.open(name, flags | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+
     with (
         DefaultSelector() as selector,
-        (workspace / "stdout").open("wb") as stdout,
-        (workspace / "stderr").open("wb") as stderr,
+        open("stdout", "wb", opener=create_capture) as stdout,
+        open("stderr", "wb", opener=create_capture) as stderr,
     ):
         for pipe, capture in ((process.stdout, stdout), (process.stderr, stderr)):
             os.set_blocking(pipe.fileno(), False)
@@ -179,7 +193,7 @@ def _watch_child(process, database, run_id, workspace):
         _drain_after_exit(selector)
 
 
-def _run_child(database, run_id, workspace, live, accepted_input):
+def _run_child(database, run_id, workspace, directory_fd, live, accepted_input):
     tree = workspace / "project"
     process = None
     parent, child = socket.socketpair()
@@ -189,8 +203,10 @@ def _run_child(database, run_id, workspace, live, accepted_input):
             # transaction. The shared liveness lock is passed during spawn,
             # before the process can outlive its writer.
             with database.transaction(write=True) as db:
-                run = db.execute("SELECT state, stop_request_id FROM runs WHERE id=?", (run_id,)).fetchone()
-                if run["state"] != "accepted" or run["stop_request_id"] is not None:
+                run = db.execute(
+                    "SELECT state, stop_request_id FROM runs WHERE id=? AND launch_id=?", (run_id, workspace.name),
+                ).fetchone()
+                if run is None or run["state"] != "accepted" or run["stop_request_id"] is not None:
                     return None
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
                 try:
@@ -209,7 +225,7 @@ def _run_child(database, run_id, workspace, live, accepted_input):
                 thread = Thread(target=_serve, args=(connection, database, run_id, accepted_input))
                 thread.start()
                 try:
-                    _watch_child(process, database, run_id, workspace)
+                    _watch_child(process, database, run_id, directory_fd)
                 finally:
                     parent.shutdown(socket.SHUT_RDWR)
                     thread.join()
@@ -223,9 +239,9 @@ def _run_child(database, run_id, workspace, live, accepted_input):
                 process.stderr.close()
 
 
-def _execute(database, run_id, launch, workspace, live):
+def _execute(database, run_id, launch, workspace, directory_fd, live):
     try:
-        accepted = _accepted_run(database, run_id, launch["request_id"], workspace)
+        accepted = _accepted_run(database, run_id, launch["request_id"], workspace.name)
     except Error as error:
         if error.code == "not_found":
             return  # The initial acceptance rolled back.
@@ -238,15 +254,19 @@ def _execute(database, run_id, launch, workspace, live):
     if source_digest is not None:
         try:
             tree = workspace / "project"
-            with database.transaction() as db:
-                archive = database.read_blob(source_digest, db=db)
+            # The accepted run permanently retains its source. Reading that
+            # blob needs no transaction while unrelated writers commit.
+            archive = database.read_blob(source_digest)
             extract_source(archive, tree)
             install_external_corpora(tree, launch["external_corpora"])
-            returncode = _run_child(database, run_id, workspace, live, accepted_input)
+            returncode = _run_child(database, run_id, workspace, directory_fd, live, accepted_input)
         except Exception:
             traceback.print_exc()
     with database.transaction(write=True) as db:
-        finalize(database, db, run_id, returncode=returncode, logs=captured_logs(workspace))
+        finalize(
+            database, db, run_id, workspace.name,
+            returncode=returncode, logs=captured_logs(directory_fd),
+        )
         # The terminal work directory is removable as soon as the transaction
         # commits, even on filesystems that keep placeholders for open files.
         sys.stderr.flush()
@@ -255,22 +275,29 @@ def _execute(database, run_id, launch, workspace, live):
         live.close()
 
 
-def main(store_dir, run_id, directory, ready_fd):
-    workspace = Path(directory)
-    launch = stored_json((workspace / "launch.json").read_text(encoding="utf-8"), "writer launch")
-    with (workspace / "writer.json").open("x+b") as live:
-        fcntl.flock(live, fcntl.LOCK_EX)
-        live.write(json_text({"pid": os.getpid()}).encode("utf-8"))
-        live.flush()
-        os.fsync(live.fileno())
-        sync_path(workspace)
-        try:
-            os.write(ready_fd, _WRITER_READY)
-        finally:
-            os.close(ready_fd)
-        _execute(Database(store_dir), run_id, launch, workspace, live)
+def main(store_dir, run_id, launch_id, ready_fd):
+    database = Database(store_dir)
+    workspace = launch_workspace(database.root, run_id, launch_id)
+    with open_workspace(workspace) as directory_fd:
+        def open_local(name, flags):
+            return os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+
+        with open("launch.json", encoding="utf-8", opener=open_local) as source:
+            launch = stored_json(source.read(), "writer launch")
+        with open("writer.json", "x+b", opener=open_local) as live:
+            fcntl.flock(live, fcntl.LOCK_EX)
+            mark = liveness_identity(database.root, run_id, launch_id, directory_fd, live)
+            live.write(json_text({**mark, "pid": os.getpid()}).encode("ascii"))
+            live.flush()
+            os.fsync(live.fileno())
+            os.fsync(directory_fd)
+            try:
+                os.write(ready_fd, _WRITER_READY)
+            finally:
+                os.close(ready_fd)
+            _execute(database, run_id, launch, workspace, directory_fd, live)
 
 
 if __name__ == "__main__":
-    store_dir, run_id, directory, ready_fd = sys.argv[1:]
-    main(store_dir, int(run_id), directory, int(ready_fd))
+    store_dir, run_id, launch_id, ready_fd = sys.argv[1:]
+    main(store_dir, int(run_id), launch_id, int(ready_fd))

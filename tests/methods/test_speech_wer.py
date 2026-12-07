@@ -4,6 +4,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from speech_numeric_assertions import assert_finite_close
+
 from automl import runtime
 from automl.dataset import Sample
 from automl.experiment.runtime import Interrupted
@@ -126,7 +128,7 @@ def test_wer_recognizes_actual_public_inference_for_silent_input(monkeypatch):
 
     recognize.assert_called_once()
     waveform, lengths = recognize.call_args.args
-    torch.testing.assert_close(waveform, torch.zeros(1, 2048), atol=0, rtol=0)
+    assert_finite_close(waveform, torch.zeros(1, 2048), atol=0, rtol=0)
     assert lengths.tolist() == [2048]
     assert result["complete"] and result["wer"] == 0.0 and result["inference_mode"] == "enhance"
     assert model.generator.training

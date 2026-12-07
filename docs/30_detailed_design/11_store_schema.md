@@ -2,19 +2,27 @@
 
 ## 表定義
 
-`store.sqlite` の `user_version` は 1、`application_id` は `1095584817`（文字 `AML1`）である。符号化は UTF-8 にする。接続ごとに `PRAGMA foreign_keys = ON` を先に実行する。新しいファイルでは、表を作る前に符号化を定め、作成トランザクションで `application_id`、`user_version`、`project` の一行を書く。
+`store.sqlite` の `user_version` は 2、`application_id` は `1095584817`（文字 `AML1`）である。符号化は UTF-8 にする。接続ごとに `PRAGMA foreign_keys = ON` を先に実行する。新しいファイルでは、表を作る前に符号化を定め、作成トランザクションで `application_id`、`user_version`、`project` の一行を書く。
 
-列の `DEFAULT`、ビュー、トリガ、検索用の索引は置かない。語彙を並べた `CHECK`、語彙表、状態名を条件にした部分索引は作らない。外部キーは即時に検査し、`ON DELETE RESTRICT` にする。store が割り当てる整数 ID と版の `commit_order` は `INTEGER PRIMARY KEY AUTOINCREMENT` であり、1 以上である。確定済みの番号は再利用せず、ロールバックした番号は再利用できる。
+表は `STRICT` とし、参照整合性、呼び出しの観測結果、ページ取得に使う索引を以下の DDL で定める。外部キーは即時に検査し、`ON DELETE RESTRICT` にする。store が割り当てる整数 ID と版の `commit_order` は `INTEGER PRIMARY KEY AUTOINCREMENT` であり、1 以上である。確定済みの番号は再利用せず、ロールバックした番号は再利用できる。
 
 文字列の語彙、空文字、ダイジェストの形、時刻の形、JSON の形は実装が検査する。この版が書く閉集合の符号以外は `invalid_request` で拒否し、そのトランザクションの行は残さない。`detail` は英語で、対象と規則が分かる一文である。既に保存されている未知の符号は、読み取りではそのまま返す。その符号を分類しないと進めない操作は `invalid_request` で拒否し、行は変えない。`wait` は、終端かどうか判断できない状態では待たずに拒否する。分割、部品名、版 ID、サンプル ID、要求 ID、ログ名は、空でない任意の文字列である。
 
 欠席は SQL の `NULL` で表し、空文字は使わない。JSON 列の省略と、渡された JSON の `null` は区別する。公開結果では、省略された JSON 列はキーごと省き、明示の JSON `null` はキーに `null` を入れる。要求の引数と結果、部品の設定、使用の再現条件、測定の値、集計の値は `NULL` にしない。設定と再現条件が無ければ `{}` にする。引数、結果、部品の設定は JSON オブジェクトである。それ以外の JSON 列は任意の JSON 値でよい。
 
-JSON は UTF-8 で、オブジェクトのキーを Unicode 符号順に並べ、余分な空白を入れず、文字列は生の UTF-8 にする。整数に小数点と指数は付けない。有限の浮動小数は、小数点か指数を含み、倍精度で同じ値に戻る最短の十進表記にする。同じ長さなら指数の無い表記を優先する。例えば浮動小数の `1.0` と整数の `1` は、再読込と再送の照合で区別する。配列の順序は保つ。`NaN`、無限大、重複キーは `invalid_request` にする。判断の本文はこの直列化を通さない。
+JSON は UTF-8 で、オブジェクトのキーを Unicode のコードポイント順に並べ、配列の順序を保つ。構文に空白を加えない。文字列の二重引用符とバックスラッシュはエスケープする。制御文字 U+0000〜U+001F には `\b`、`\t`、`\n`、`\f`、`\r` のうち対応するものを使い、残りは小文字の十六進数字で `\u00xx` とする。その他の文字は UTF-8 のまま記録する。整数は先頭のゼロを省いた十進数とし、負の値にだけ負号を付ける。
 
-確定後に更新してよいのは、実行の状態、終端時刻、処理系の実装名と版、最初の停止要求、段階の状態、段階の理由、評価段階の入力、保存点の保持参照 `state_digest` だけである。終端時刻、処理系、停止要求、段階の理由は空から一度だけ埋める。評価段階の入力は `running` への遷移と同じトランザクションで一度だけ埋める。保存点は、確定時に `original_state_digest` と `state_digest` に同じ値を設定し、削除時に `state_digest` を `NULL` にする。要求の結果 JSON は、その要求を確定するトランザクションの中で完成させてよい。確定後の結果と、それ以外の列と行は置き換えも削除もしない。
+有限の非零の浮動小数は、絶対値を表す十進数のうち、最近接偶数丸めで元の倍精度値に戻る最小有効桁数の候補を使う。その中で元の値との絶対差が最小の候補を採用し、差が等しければ係数の末尾が偶数の候補を採用する。この十進数を、末尾にゼロのない正の整数係数と 10 の整数乗で表す。
+
+表記は、その十進数の固定小数点表記と、整数係数に小文字の `e` と指数を連結した表記の短い方とする。固定小数点表記には小数点前が空なら `0`、整数値なら末尾に `.0` を補う。指数は先頭のゼロを省き、負の場合だけ負号を付ける。同じ長さでは固定小数点表記を選ぶ。元の浮動小数が負なら全体の先頭に負号を付ける。例えば `1.2e-99` は `12e-100` となり、`1e0` は `1.0` となる。ゼロの浮動小数は符号を保って `0.0` または `-0.0` とする。再読込と照合では整数の `1` と浮動小数の `1.0` を区別する。
+
+`NaN`、無限大、重複キーは `invalid_request` にする。判断の本文は別のテキスト列に保持する。
+
+確定後の変更は、進行に伴う実行と段階の更新、評価呼び出しの結果確定、保存点の保持参照 `state_digest` の解除に限る。実行の終端時刻、処理系、`execution_environment`、停止要求、段階の理由は空から一度だけ埋める。環境観測は `environment_observations` に追記する。評価段階の入力は `running` への遷移と同じトランザクションで一度だけ埋める。評価呼び出しの `outcome` は、正常復帰か例外を記録する際に `unconfirmed` から一度だけ変更し、`finished_at` と該当する例外の欄を同時に確定する。保存点は、確定時に `original_state_digest` と `state_digest` に同じ値を設定し、削除時に `state_digest` を `NULL` にする。要求の結果 JSON は、その要求を確定するトランザクションの中で完成させてよい。確定後の結果と、それ以外の列と行は置き換えも削除もしない。
 
 `runs` と `checkpoints`、評価の測定入力と `measurements` は互いに外部キーを持つ。段階と評価の入力は、既に確定した行を指す。測定入力の三列は、一列でも `NULL` だと SQLite は外部キーを検査しない。三列がすべて埋まるかすべて空であるかは実装が検査する。根拠の対象に外部キーは無い。
+
+`blob_collection_queue` は削除を受理した後に処理する回収候補である。保存点の保持参照解除と同じトランザクションでダイジェストを登録する。実体の削除とディレクトリの同期を確認するか、保持参照が残っていると確認したら候補の行を削除する。回収待ちの候補は履歴の参照元や blob の保持参照に含まれない。
 
 ```sql
 PRAGMA foreign_keys = ON;
@@ -34,6 +42,8 @@ CREATE TABLE requests (
 
 CREATE TABLE runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id >= 1),
+  launch_id TEXT NOT NULL UNIQUE,
+  start_request_id TEXT NOT NULL UNIQUE REFERENCES requests(request_id) ON DELETE RESTRICT,
   plan TEXT NOT NULL,
   state TEXT NOT NULL,
   accepted_at TEXT NOT NULL,
@@ -44,6 +54,7 @@ CREATE TABLE runs (
   source_digest TEXT NOT NULL,
   python_implementation TEXT,
   python_version TEXT,
+  execution_environment TEXT,
   stop_request_id TEXT REFERENCES requests(request_id) ON DELETE RESTRICT
 ) STRICT;
 
@@ -58,12 +69,16 @@ CREATE TABLE stages (
   input_measurement_evaluation_id INTEGER,
   input_measurement_version_id TEXT,
   input_measurement_sample_id TEXT,
+  input_blob_evaluation_id INTEGER,
+  input_blob_name TEXT,
   PRIMARY KEY (run_id, kind),
   FOREIGN KEY (
     input_measurement_evaluation_id,
     input_measurement_version_id,
     input_measurement_sample_id
-  ) REFERENCES measurements(evaluation_id, version_id, sample_id) ON DELETE RESTRICT
+  ) REFERENCES measurements(evaluation_id, version_id, sample_id) ON DELETE RESTRICT,
+  FOREIGN KEY (input_blob_evaluation_id, input_blob_name)
+    REFERENCES evaluation_blobs(evaluation_id, name) ON DELETE RESTRICT
 ) STRICT;
 
 CREATE TABLE components (
@@ -75,10 +90,11 @@ CREATE TABLE components (
   PRIMARY KEY (run_id, name)
 ) STRICT;
 
-CREATE TABLE initial_components (
+CREATE TABLE initialization_inputs (
   run_id INTEGER NOT NULL,
   component_name TEXT NOT NULL,
-  PRIMARY KEY (run_id, component_name),
+  checkpoint_id INTEGER NOT NULL REFERENCES checkpoints(id) ON DELETE RESTRICT,
+  PRIMARY KEY (run_id, component_name, checkpoint_id),
   FOREIGN KEY (run_id, component_name)
     REFERENCES components(run_id, name) ON DELETE RESTRICT
 ) STRICT;
@@ -88,6 +104,13 @@ CREATE TABLE packages (
   distribution TEXT NOT NULL,
   version TEXT NOT NULL,
   PRIMARY KEY (run_id, distribution)
+) STRICT;
+
+CREATE TABLE environment_observations (
+  run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE RESTRICT,
+  ordinal INTEGER NOT NULL,
+  files TEXT NOT NULL,
+  PRIMARY KEY (run_id, ordinal)
 ) STRICT;
 
 CREATE TABLE logs (
@@ -115,6 +138,10 @@ CREATE TABLE checkpoint_extents (
   PRIMARY KEY (checkpoint_id, process)
 ) STRICT;
 
+CREATE TABLE blob_collection_queue (
+  digest TEXT PRIMARY KEY
+) STRICT;
+
 CREATE TABLE versions (
   commit_order INTEGER PRIMARY KEY AUTOINCREMENT CHECK (commit_order >= 1),
   version_id TEXT NOT NULL UNIQUE,
@@ -138,19 +165,21 @@ CREATE TABLE version_inputs (
 ) STRICT;
 
 CREATE TABLE samples (
+  commit_order INTEGER PRIMARY KEY AUTOINCREMENT CHECK (commit_order >= 1),
   version_id TEXT NOT NULL REFERENCES versions(version_id) ON DELETE RESTRICT,
   sample_id TEXT NOT NULL,
   split TEXT NOT NULL,
   digest TEXT,
-  PRIMARY KEY (version_id, sample_id)
+  UNIQUE (version_id, sample_id)
 ) STRICT;
 
 CREATE TABLE sample_inputs (
+  commit_order INTEGER PRIMARY KEY AUTOINCREMENT CHECK (commit_order >= 1),
   version_id TEXT NOT NULL,
   sample_id TEXT NOT NULL,
   input_ordinal INTEGER NOT NULL,
   external_sample_id TEXT NOT NULL,
-  PRIMARY KEY (version_id, sample_id, input_ordinal, external_sample_id),
+  UNIQUE (version_id, sample_id, input_ordinal, external_sample_id),
   FOREIGN KEY (version_id, sample_id)
     REFERENCES samples(version_id, sample_id) ON DELETE RESTRICT,
   FOREIGN KEY (version_id, input_ordinal)
@@ -158,13 +187,14 @@ CREATE TABLE sample_inputs (
 ) STRICT;
 
 CREATE TABLE usages (
+  commit_order INTEGER PRIMARY KEY AUTOINCREMENT CHECK (commit_order >= 1),
   run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE RESTRICT,
   process INTEGER NOT NULL CHECK (process >= 0),
   position INTEGER NOT NULL CHECK (position >= 1),
   version_id TEXT NOT NULL,
   sample_id TEXT NOT NULL,
   conditions TEXT NOT NULL,
-  PRIMARY KEY (run_id, process, position),
+  UNIQUE (run_id, process, position),
   FOREIGN KEY (version_id, sample_id)
     REFERENCES samples(version_id, sample_id) ON DELETE RESTRICT
 ) STRICT;
@@ -179,48 +209,81 @@ CREATE TABLE evaluations (
   input_measurement_evaluation_id INTEGER,
   input_measurement_version_id TEXT,
   input_measurement_sample_id TEXT,
+  input_blob_evaluation_id INTEGER,
+  input_blob_name TEXT,
   UNIQUE (run_id, ordinal),
   FOREIGN KEY (
     input_measurement_evaluation_id,
     input_measurement_version_id,
     input_measurement_sample_id
-  ) REFERENCES measurements(evaluation_id, version_id, sample_id) ON DELETE RESTRICT
+  ) REFERENCES measurements(evaluation_id, version_id, sample_id) ON DELETE RESTRICT,
+  FOREIGN KEY (input_blob_evaluation_id, input_blob_name)
+    REFERENCES evaluation_blobs(evaluation_id, name) ON DELETE RESTRICT
 ) STRICT;
 
+CREATE TABLE evaluation_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id >= 1),
+  run_id INTEGER NOT NULL,
+  stage TEXT NOT NULL CHECK (stage IN ('train', 'evaluate')),
+  component_name TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  outcome TEXT NOT NULL,
+  exception_type TEXT,
+  exception_message TEXT,
+  FOREIGN KEY (run_id, stage) REFERENCES stages(run_id, kind) ON DELETE RESTRICT,
+  FOREIGN KEY (run_id, component_name) REFERENCES components(run_id, name) ON DELETE RESTRICT,
+  CHECK (
+    (outcome = 'unconfirmed' AND finished_at IS NULL AND exception_type IS NULL AND exception_message IS NULL)
+    OR (outcome = 'returned' AND finished_at IS NOT NULL AND exception_type IS NULL AND exception_message IS NULL)
+    OR (outcome = 'raised' AND finished_at IS NOT NULL AND exception_type IS NOT NULL AND exception_message IS NOT NULL)
+  )
+) STRICT;
+
+CREATE INDEX evaluation_calls_by_run ON evaluation_calls (run_id, id);
+
 CREATE TABLE measurements (
+  commit_order INTEGER PRIMARY KEY AUTOINCREMENT CHECK (commit_order >= 1),
   evaluation_id INTEGER NOT NULL REFERENCES evaluations(id) ON DELETE RESTRICT,
   version_id TEXT NOT NULL,
   sample_id TEXT NOT NULL,
   value TEXT NOT NULL,
-  PRIMARY KEY (evaluation_id, version_id, sample_id),
+  evaluation_call_id INTEGER NOT NULL REFERENCES evaluation_calls(id) ON DELETE RESTRICT,
+  UNIQUE (evaluation_id, version_id, sample_id),
   FOREIGN KEY (version_id, sample_id)
     REFERENCES samples(version_id, sample_id) ON DELETE RESTRICT
 ) STRICT;
 
 CREATE TABLE aggregates (
+  commit_order INTEGER PRIMARY KEY AUTOINCREMENT CHECK (commit_order >= 1),
   evaluation_id INTEGER NOT NULL REFERENCES evaluations(id) ON DELETE RESTRICT,
   ordinal INTEGER NOT NULL,
   value TEXT NOT NULL,
-  PRIMARY KEY (evaluation_id, ordinal)
+  evaluation_call_id INTEGER NOT NULL REFERENCES evaluation_calls(id) ON DELETE RESTRICT,
+  UNIQUE (evaluation_id, ordinal)
 ) STRICT;
 
 CREATE TABLE aggregate_inputs (
+  commit_order INTEGER PRIMARY KEY AUTOINCREMENT CHECK (commit_order >= 1),
   evaluation_id INTEGER NOT NULL,
   ordinal INTEGER NOT NULL,
+  measurement_evaluation_id INTEGER NOT NULL,
   version_id TEXT NOT NULL,
   sample_id TEXT NOT NULL,
-  PRIMARY KEY (evaluation_id, ordinal, version_id, sample_id),
+  UNIQUE (evaluation_id, ordinal, measurement_evaluation_id, version_id, sample_id),
   FOREIGN KEY (evaluation_id, ordinal)
     REFERENCES aggregates(evaluation_id, ordinal) ON DELETE RESTRICT,
-  FOREIGN KEY (evaluation_id, version_id, sample_id)
+  FOREIGN KEY (measurement_evaluation_id, version_id, sample_id)
     REFERENCES measurements(evaluation_id, version_id, sample_id) ON DELETE RESTRICT
 ) STRICT;
 
 CREATE TABLE evaluation_blobs (
+  commit_order INTEGER PRIMARY KEY AUTOINCREMENT CHECK (commit_order >= 1),
   evaluation_id INTEGER NOT NULL REFERENCES evaluations(id) ON DELETE RESTRICT,
   name TEXT NOT NULL,
   digest TEXT NOT NULL,
-  PRIMARY KEY (evaluation_id, name)
+  evaluation_call_id INTEGER NOT NULL REFERENCES evaluation_calls(id) ON DELETE RESTRICT,
+  UNIQUE (evaluation_id, name)
 ) STRICT;
 
 CREATE TABLE judgments (
@@ -237,12 +300,23 @@ CREATE TABLE judgment_evidence (
   PRIMARY KEY (judgment_id, kind, target_id)
 ) STRICT;
 
+CREATE INDEX checkpoints_by_run ON checkpoints (run_id, id);
+CREATE INDEX evaluations_by_run ON evaluations (run_id, id);
+CREATE INDEX logs_by_run ON logs (run_id, id);
+CREATE INDEX usages_by_run ON usages (run_id, commit_order);
+CREATE INDEX samples_by_version ON samples (version_id, commit_order);
+CREATE INDEX sample_inputs_by_sample ON sample_inputs (version_id, sample_id, commit_order);
+CREATE INDEX measurements_by_evaluation ON measurements (evaluation_id, commit_order);
+CREATE INDEX aggregates_by_evaluation ON aggregates (evaluation_id, commit_order);
+CREATE INDEX aggregate_inputs_by_aggregate ON aggregate_inputs (evaluation_id, ordinal, commit_order);
+CREATE INDEX evaluation_blobs_by_evaluation ON evaluation_blobs (evaluation_id, commit_order);
+
 PRAGMA application_id = 1095584817;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 ```
 
-符号は計画が `train`、`evaluate`、`train_then_evaluate`、段階の種類が `train` と `evaluate`、役割が `data`、`transform`、`model`、`trainer`、`evaluator` である。実行の状態は `accepted`、`running`、`succeeded`、`failed`、`interrupted` である。段階の状態は `pending`、`running`、`succeeded`、`failed`、`interrupted`、`skipped` である。操作名は `start`、`status`、`wait`、`stop`、`read`、`judge`、`delete_checkpoint_state` である。版の種類は `recipe` と `bytes`、評価入力の種類は `checkpoint`、`prediction`、`measurement`、版入力の種類は `version` と `corpus`、判断の根拠の種類は `run`、`evaluation`、`checkpoint` である。関係の種類は `continuation` と `initialization` である。
+符号は計画が `train`、`evaluate`、`train_then_evaluate`、段階の種類が `train` と `evaluate`、役割が `data`、`transform`、`model`、`trainer`、`evaluator` である。実行の状態は `accepted`、`running`、`succeeded`、`failed`、`interrupted` である。段階の状態は `pending`、`running`、`succeeded`、`failed`、`interrupted`、`skipped` である。操作名は `start`、`status`、`wait`、`stop`、`read`、`judge`、`delete_checkpoint_state` である。版の種類は `recipe` と `bytes`、評価入力の種類は `checkpoint`、`prediction`、`measurement`、`evaluation_blob`、版入力の種類は `version` と `corpus`、判断の根拠の種類は `run`、`evaluation`、`checkpoint` である。関係の種類は `continuation` と `initialization` である。
 
-JSON の公開結果では、store が割り当てる ID を `run_id`、`checkpoint_id`、`evaluation_id`、`judgment_id`、`log_id` と呼ぶ。順序整数に範囲の `CHECK` は付けない。サンプル参照は、版 ID、サンプル ID、入力番号、入力の中のサンプル ID の四つで一意である。入力の種類が `version` のときだけ、実装はそのサンプルの存在を確認する。
+JSON の公開結果では、store が割り当てる ID を `run_id`、`checkpoint_id`、`evaluation_id`、`evaluation_call_id`、`judgment_id`、`log_id` と呼ぶ。順序整数に範囲の `CHECK` は付けない。サンプル参照は、版 ID、サンプル ID、入力番号、入力の中のサンプル ID の四つで一意である。入力の種類が `version` のときだけ、実装はそのサンプルの存在を確認する。
 
 実装で実行する DDL は SQL ファイルに置く。 [schema.sql](../../src/automl/experiment/schema.sql)

@@ -14,6 +14,8 @@ from pathlib import Path
 
 from automl import runtime
 
+from .environment import ExecutionEnvironment
+
 
 def _guard_writer(writer_pid):
     # Linux PR_SET_PDEATHSIG. Recheck the parent in case it exited before prctl.
@@ -55,10 +57,13 @@ def execute(tree: Path):
     from .source import load_component, pin_project_imports
 
     pin_project_imports(tree)
+    environment = ExecutionEnvironment(tree)
     config = runtime._request(
         "initialize", python_implementation=platform.python_implementation(),
         python_version=platform.python_version(), packages=_visible_packages(),
+        execution_environment=environment.bootstrap(),
     )
+    runtime._set_environment_observer(environment.observe)
     components = {}
     for spec in config["components"]:
         _check_stop()
@@ -79,7 +84,7 @@ def execute(tree: Path):
         with _report_stage_failure("evaluate"):
             for name in evaluators:
                 _check_stop()
-                components[name].evaluate(components)
+                runtime.call_evaluator(name, components[name].evaluate, components)
             _check_stop()
             runtime._request("finish_evaluation")
 
@@ -107,6 +112,8 @@ def main(connection_fd, writer_pid, live_fd):
     except runtime.Interrupted:
         if not runtime.stop_requested():
             raise
+    finally:
+        runtime._flush_environment()
 
 
 if __name__ == "__main__":

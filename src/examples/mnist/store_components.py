@@ -49,7 +49,7 @@ class StoreMnistDataset:
                 raise ValueError(f"Unrecognized MNIST IDX recipe for version {version_id}")
             files = criteria.get("idx_files")
             _check_identities(files)
-        opened = MnistVersion(corpus_files(), files, size)
+        opened = MnistVersion(corpus_files(runtime.external_corpus("mnist")), files, size)
         try:
             if version_id is None:
                 version_id = self._register(opened, size)
@@ -119,10 +119,17 @@ def starting_state(models):
     link = runtime.link()
     if link is None:
         return None
-    state = read_checkpoint(link["link_checkpoint_id"])
     if link["link_kind"] == "initialization":
-        restore_models(models, state, link["initial_components"] or None)
+        inputs = link["initialization_inputs"]
+        names = {item["component_name"] for item in inputs}
+        if len(names) != len(inputs) or not names <= models.keys():
+            raise ValueError("MNIST initialization takes one checkpoint for each selected model")
+        checkpoints = {item["checkpoint_id"] for item in inputs}
+        states = {checkpoint: read_checkpoint(checkpoint) for checkpoint in checkpoints}
+        for item in inputs:
+            restore_models(models, states[item["checkpoint_id"]], [item["component_name"]])
         return None
+    state = read_checkpoint(link["link_checkpoint_id"])
     restore_models(models, state)
     return state
 

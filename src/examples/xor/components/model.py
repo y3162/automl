@@ -12,6 +12,12 @@ from automl.model import Model
 from .features import feature_array
 
 
+def _finite(value, name):
+    if not np.isfinite(value).all():
+        raise ValueError(f"non-finite XOR {name}")
+    return value
+
+
 class _BinaryClassifier(Model):
     parameters: dict[str, np.ndarray]
 
@@ -22,7 +28,9 @@ class _BinaryClassifier(Model):
         raise NotImplementedError
 
     def predict(self, features) -> np.ndarray:
-        logits, _ = self._forward(feature_array(features))
+        with np.errstate(over="ignore", invalid="ignore"):
+            logits, _ = self._forward(feature_array(features))
+            _finite(logits, "logits")
         return (logits >= 0).astype(int)
 
     def update(self, features, labels, rate: float) -> float:
@@ -30,12 +38,19 @@ class _BinaryClassifier(Model):
         targets = np.asarray(labels)
         if not len(inputs) or targets.shape != (len(inputs),) or not np.isin(targets, (0, 1)).all():
             raise ValueError("expected one binary label for every example in a nonempty batch")
-        logits, hidden = self._forward(inputs)
-        probabilities = np.exp(-np.logaddexp(0.0, -logits))
-        delta = (probabilities - targets) / len(inputs)
-        for name, gradient in self._gradients(inputs, hidden, delta).items():
-            self.parameters[name] -= rate * gradient
-        return float(np.logaddexp(0.0, np.where(targets, -logits, logits)).mean())
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            logits, hidden = self._forward(inputs)
+            _finite(logits, "logits")
+            loss = _finite(np.logaddexp(0.0, np.where(targets, -logits, logits)).mean(), "loss")
+            probabilities = np.exp(-np.logaddexp(0.0, -logits))
+            delta = (probabilities - targets) / len(inputs)
+            updates = {
+                name: _finite(self.parameters[name] - rate * gradient, f"updated parameter {name}")
+                for name, gradient in self._gradients(inputs, hidden, delta).items()
+            }
+        for name, updated in updates.items():
+            self.parameters[name][...] = updated
+        return float(loss)
 
     def state_dict(self) -> dict:
         return {name: array.tolist() for name, array in self.parameters.items()}
@@ -90,7 +105,8 @@ class TinyMLP(_BinaryClassifier):
 
     def _forward(self, inputs):
         p = self.parameters
-        hidden = np.tanh(inputs @ p["hidden_weight"] + p["hidden_bias"])
+        hidden_input = _finite(inputs @ p["hidden_weight"] + p["hidden_bias"], "hidden-layer input")
+        hidden = np.tanh(hidden_input)
         return hidden @ p["output_weight"] + p["output_bias"], hidden
 
     def _gradients(self, inputs, hidden, delta):
@@ -118,7 +134,7 @@ class ProductLogistic(_BinaryClassifier):
         return values
 
     def _forward(self, inputs):
-        product = inputs[:, 0] * inputs[:, 1]
+        product = _finite(inputs[:, 0] * inputs[:, 1], "product feature")
         return product * self.parameters["weight"] + self.parameters["bias"], product
 
     def _gradients(self, inputs, product, delta):

@@ -2,6 +2,7 @@ import shutil
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import pytest
 
@@ -9,23 +10,40 @@ from automl.experiment.database import Database
 from automl.experiment.measurement import (
     INPUT_FIELDS,
     checkpoint_input,
+    finish_evaluation_call,
     normalize_input,
     record_aggregate,
     record_evaluation,
     record_evaluation_blob,
     record_measurement,
+    start_evaluation_call,
     validate_input,
 )
-from automl.experiment.values import Error
+from automl.experiment.values import Error, json_text
 from automl.paths import store_work_directory
 
 
 def _run(database, connection, *, plan="train", inputs=None):
     source = database.put_blob(connection, b"Fixture source")
+    launch_id = uuid4().hex
+    request_id = f"start-{launch_id}"
+    arguments = {"external_corpora": [], "evaluation_input": inputs, "prediction": None}
+    connection.execute(
+        "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, '{}')",
+        (request_id, json_text(arguments)),
+    )
     run_id = connection.execute(
-        "INSERT INTO runs (plan, state, accepted_at, source_digest) VALUES (?, 'running', ?, ?)",
-        (plan, "2026-12-03T00:00:00Z", source),
+        "INSERT INTO runs (launch_id, start_request_id, plan, state, accepted_at, source_digest) "
+        "VALUES (?, ?, ?, 'running', ?, ?)",
+        (launch_id, request_id, plan, "2026-12-03T00:00:00Z", source),
     ).lastrowid
+    connection.execute(
+        "UPDATE requests SET result = ? WHERE request_id = ?", (json_text({"run_id": run_id}), request_id),
+    )
+    connection.execute(
+        "INSERT INTO components VALUES (?, 'measure', 'evaluator', 'fixture.Evaluator', '{}')",
+        (run_id,),
+    )
     if plan in ("train", "train_then_evaluate"):
         connection.execute(
             "INSERT INTO stages (run_id, kind, state) VALUES (?, 'train', 'running')", (run_id,),
@@ -44,10 +62,8 @@ def _run(database, connection, *, plan="train", inputs=None):
 
 def _start_evaluation(connection, run_id, inputs):
     connection.execute(
-        """UPDATE stages SET state = 'running', input_kind = ?, input_checkpoint_id = ?,
-                  input_version_id = ?, input_measurement_evaluation_id = ?,
-                  input_measurement_version_id = ?, input_measurement_sample_id = ?
-           WHERE run_id = ? AND kind = 'evaluate'""",
+        f"""UPDATE stages SET state = 'running', {', '.join(f'{field} = ?' for field in INPUT_FIELDS)}
+            WHERE run_id = ? AND kind = 'evaluate'""",
         (*(inputs[field] for field in INPUT_FIELDS), run_id),
     )
 
@@ -95,6 +111,10 @@ def project():
     {"input_kind": "prediction", "input_version_id": ""},
     {"input_kind": "prediction", "input_version_id": "v", "extra": None},
     {"input_kind": "measurement", "input_measurement_evaluation_id": 1},
+    {"input_kind": "evaluation_blob", "input_blob_evaluation_id": 1},
+    {"input_kind": "evaluation_blob", "input_blob_evaluation_id": True, "input_blob_name": "a"},
+    {"input_kind": "evaluation_blob", "input_blob_evaluation_id": 1, "input_blob_name": ""},
+    {"input_kind": "checkpoint", "input_checkpoint_id": 1, "input_blob_name": "a"},
     {"input_kind": "new-kind"},
 ])
 def test_evaluation_input_requires_exactly_one_complete_reference(values):
@@ -103,20 +123,30 @@ def test_evaluation_input_requires_exactly_one_complete_reference(values):
     assert caught.value.code == "invalid_request"
 
 
-@pytest.mark.parametrize("kind", ["checkpoint", "prediction", "measurement"])
-def test_evaluate_records_the_stages_six_input_fields(project, kind):
+@pytest.mark.parametrize("kind", ["checkpoint", "prediction", "measurement", "evaluation_blob"])
+def test_evaluate_records_the_stage_input_fields(project, kind):
     database, run_id, checkpoint = project
     with database.transaction(write=True) as connection:
         if kind == "checkpoint":
             inputs = checkpoint_input(checkpoint)
         elif kind == "prediction":
             inputs = normalize_input({"input_kind": kind, "input_version_id": "data-v1"})
-        else:
+        elif kind == "measurement":
             validation = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
-            record_measurement(connection, run_id, validation, "data-v1", "first", {"score": 0.5})
+            call = start_evaluation_call(connection, run_id, "measure")
+            record_measurement(connection, run_id, validation, "data-v1", "first", {"score": 0.5},
+                               evaluation_call_id=call)
             inputs = normalize_input({
                 "input_kind": kind, "input_measurement_evaluation_id": validation,
                 "input_measurement_version_id": "data-v1", "input_measurement_sample_id": "first",
+            })
+        else:
+            validation = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
+            call = start_evaluation_call(connection, run_id, "measure")
+            record_evaluation_blob(database, connection, run_id, validation, "result", b"source",
+                                   evaluation_call_id=call)
+            inputs = normalize_input({
+                "input_kind": kind, "input_blob_evaluation_id": validation, "input_blob_name": "result",
             })
         validate_input(database, connection, inputs)
         evaluation_run = _run(database, connection, plan="evaluate", inputs=inputs)
@@ -128,10 +158,13 @@ def test_evaluate_records_the_stages_six_input_fields(project, kind):
         row = connection.execute("SELECT * FROM evaluations WHERE id = ?", (evaluation_id,)).fetchone()
         assert row["ordinal"] == -1
         assert {field: row[field] for field in INPUT_FIELDS} == inputs
-        record_measurement(connection, evaluation_run, evaluation_id, "data-v1", "first", 0.5)
+        call = start_evaluation_call(connection, evaluation_run, "measure")
+        record_measurement(connection, evaluation_run, evaluation_id, "data-v1", "first", 0.5,
+                           evaluation_call_id=call)
         record_aggregate(connection, evaluation_run, evaluation_id, 1, 0.5,
-                         [{"version_id": "data-v1", "sample_id": "first"}])
-        record_evaluation_blob(database, connection, evaluation_run, evaluation_id, "result", b"")
+                         [{"version_id": "data-v1", "sample_id": "first"}], evaluation_call_id=call)
+        record_evaluation_blob(database, connection, evaluation_run, evaluation_id, "result", b"",
+                               evaluation_call_id=call)
 
 
 @pytest.mark.parametrize("values", [
@@ -141,6 +174,7 @@ def test_evaluate_records_the_stages_six_input_fields(project, kind):
         "input_kind": "measurement", "input_measurement_evaluation_id": 1000,
         "input_measurement_version_id": "data-v1", "input_measurement_sample_id": "first",
     },
+    {"input_kind": "evaluation_blob", "input_blob_evaluation_id": 1000, "input_blob_name": "absent"},
 ])
 def test_selected_evaluation_input_must_exist(project, values):
     database, _, _ = project
@@ -154,13 +188,18 @@ def test_training_and_evaluation_can_share_one_evaluation(project):
     with database.transaction(write=True) as connection:
         validation = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
         assert record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint) == validation
-        record_measurement(connection, run_id, validation, "data-v1", "first", None)
+        train_call = start_evaluation_call(connection, run_id, "measure")
+        record_measurement(connection, run_id, validation, "data-v1", "first", None,
+                           evaluation_call_id=train_call)
+        finish_evaluation_call(connection, run_id, train_call)
         connection.execute(
             "UPDATE stages SET state = 'succeeded' WHERE run_id = ? AND kind = 'train'", (run_id,),
         )
         _start_evaluation(connection, run_id, checkpoint_input(checkpoint))
         assert record_evaluation(database, connection, run_id, 1) == validation
-        record_measurement(connection, run_id, validation, "data-v1", "second", {"score": 1})
+        evaluation_call = start_evaluation_call(connection, run_id, "measure")
+        record_measurement(connection, run_id, validation, "data-v1", "second", {"score": 1},
+                           evaluation_call_id=evaluation_call)
         assert connection.execute("SELECT COUNT(*) FROM evaluations").fetchone()[0] == 1
 
 
@@ -221,16 +260,22 @@ def test_measurements_compare_canonical_values_and_reference_existing_samples(pr
     database, run_id, checkpoint = project
     with database.transaction(write=True) as connection:
         evaluation = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
-        record_measurement(connection, run_id, evaluation, "data-v1", "first", {"z": [None], "a": 1})
-        record_measurement(connection, run_id, evaluation, "data-v1", "first", {"a": 1, "z": [None]})
+        call = start_evaluation_call(connection, run_id, "measure")
+        record_measurement(connection, run_id, evaluation, "data-v1", "first", {"z": [None], "a": 1},
+                           evaluation_call_id=call)
+        record_measurement(connection, run_id, evaluation, "data-v1", "first", {"a": 1, "z": [None]},
+                           evaluation_call_id=call)
         with pytest.raises(Error) as caught:
-            record_measurement(connection, run_id, evaluation, "data-v1", "first", {"a": 1.0, "z": [None]})
+            record_measurement(connection, run_id, evaluation, "data-v1", "first", {"a": 1.0, "z": [None]},
+                               evaluation_call_id=call)
         assert caught.value.code == "invalid_request"
         with pytest.raises(Error) as caught:
-            record_measurement(connection, run_id, evaluation, "data-v1", "second", float("nan"))
+            record_measurement(connection, run_id, evaluation, "data-v1", "second", float("nan"),
+                               evaluation_call_id=call)
         assert caught.value.code == "invalid_request"
         with pytest.raises(Error) as caught:
-            record_measurement(connection, run_id, evaluation, "data-v1", "missing", None)
+            record_measurement(connection, run_id, evaluation, "data-v1", "missing", None,
+                               evaluation_call_id=call)
         assert caught.value.code == "not_found"
         assert [tuple(row) for row in connection.execute("SELECT sample_id, value FROM measurements")] == [
             ("first", '{"a":1,"z":[null]}'),
@@ -241,17 +286,19 @@ def test_aggregate_inputs_are_sorted_for_replay(project):
     database, run_id, checkpoint = project
     with database.transaction(write=True) as connection:
         evaluation = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
+        call = start_evaluation_call(connection, run_id, "measure")
         references = [("data-v2", "first"), ("data-v1", "second"), ("data-v1", "first")]
         for version_id, sample_id in references:
-            record_measurement(connection, run_id, evaluation, version_id, sample_id, 1)
+            record_measurement(connection, run_id, evaluation, version_id, sample_id, 1,
+                               evaluation_call_id=call)
         inputs = [{"version_id": version_id, "sample_id": sample_id} for version_id, sample_id in references]
-        record_aggregate(connection, run_id, evaluation, -2, {"mean": 1}, inputs)
-        record_aggregate(connection, run_id, evaluation, -2, {"mean": 1}, inputs[::-1])
+        record_aggregate(connection, run_id, evaluation, -2, {"mean": 1}, inputs, evaluation_call_id=call)
+        record_aggregate(connection, run_id, evaluation, -2, {"mean": 1}, inputs[::-1], evaluation_call_id=call)
         for value, changed in (({"mean": 1.0}, inputs), ({"mean": 1}, inputs[:2])):
             with pytest.raises(Error) as caught:
-                record_aggregate(connection, run_id, evaluation, -2, value, changed)
+                record_aggregate(connection, run_id, evaluation, -2, value, changed, evaluation_call_id=call)
             assert caught.value.code == "invalid_request"
-        record_aggregate(connection, run_id, evaluation, -1, None, [])
+        record_aggregate(connection, run_id, evaluation, -1, None, [], evaluation_call_id=call)
         assert [
             tuple(row) for row in connection.execute(
                 "SELECT version_id, sample_id FROM aggregate_inputs ORDER BY version_id, sample_id",
@@ -262,21 +309,23 @@ def test_aggregate_inputs_are_sorted_for_replay(project):
         ] == [(-2, '{"mean":1}'), (-1, "null")]
 
 
-def test_aggregate_inputs_must_be_distinct_and_from_its_evaluation(project):
+def test_aggregate_inputs_must_be_distinct_and_exist(project):
     database, run_id, checkpoint = project
     with database.transaction(write=True) as connection:
         source = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
         evaluation = record_evaluation(database, connection, run_id, 2, checkpoint_id=checkpoint)
-        record_measurement(connection, run_id, source, "data-v1", "first", 1)
+        call = start_evaluation_call(connection, run_id, "measure")
+        record_measurement(connection, run_id, source, "data-v1", "first", 1, evaluation_call_id=call)
         reference = {"version_id": "data-v1", "sample_id": "first"}
         for inputs, code in (
             ([reference], "not_found"),
             ([reference, reference], "invalid_request"),
-            ([dict(reference, evaluation_id=source)], "invalid_request"),
+            ([dict(reference, evaluation_id=True)], "invalid_request"),
+            ([dict(reference, evaluation_id=1000)], "not_found"),
             (reference, "invalid_request"),
         ):
             with pytest.raises(Error) as caught:
-                record_aggregate(connection, run_id, evaluation, 2, None, inputs)
+                record_aggregate(connection, run_id, evaluation, 2, None, inputs, evaluation_call_id=call)
             assert caught.value.code == code
         assert connection.execute("SELECT COUNT(*) FROM aggregates").fetchone()[0] == 0
 
@@ -286,13 +335,19 @@ def test_named_evaluation_blobs_retain_checkpoint_content(project):
     with database.transaction(write=True) as connection:
         evaluation = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
         later = record_evaluation(database, connection, run_id, 2, checkpoint_id=checkpoint)
-        digest = record_evaluation_blob(database, connection, run_id, evaluation, "weights", b"Weights")
-        assert record_evaluation_blob(database, connection, run_id, evaluation, "weights", b"Weights") == digest
-        assert record_evaluation_blob(database, connection, run_id, evaluation, "second name", b"Weights") == digest
-        assert record_evaluation_blob(database, connection, run_id, later, "weights", b"other evaluation") != digest
+        call = start_evaluation_call(connection, run_id, "measure")
+        digest = record_evaluation_blob(database, connection, run_id, evaluation, "weights", b"Weights",
+                                        evaluation_call_id=call)
+        assert record_evaluation_blob(database, connection, run_id, evaluation, "weights", b"Weights",
+                                      evaluation_call_id=call) == digest
+        assert record_evaluation_blob(database, connection, run_id, evaluation, "second name", b"Weights",
+                                      evaluation_call_id=call) == digest
+        assert record_evaluation_blob(database, connection, run_id, later, "weights", b"other evaluation",
+                                      evaluation_call_id=call) != digest
         for name, value in (("weights", b"Different weights"), ("", b"bytes"), ("text", "not bytes")):
             with pytest.raises(Error) as caught:
-                record_evaluation_blob(database, connection, run_id, evaluation, name, value)
+                record_evaluation_blob(database, connection, run_id, evaluation, name, value,
+                                       evaluation_call_id=call)
             assert caught.value.code == "invalid_request"
         assert connection.execute("SELECT COUNT(*) FROM evaluation_blobs").fetchone()[0] == 3
         connection.execute("UPDATE checkpoints SET state_digest = NULL WHERE id = ?", (checkpoint,))
@@ -305,22 +360,31 @@ def test_named_evaluation_blobs_retain_checkpoint_content(project):
     (record_aggregate, (1, None, [])),
     (record_evaluation_blob, ("blob", b"")),
 ])
-def test_evaluation_callbacks_require_an_owned_evaluation_in_a_running_stage(project, operation, arguments):
+def test_evaluation_callbacks_require_an_owned_evaluation_and_an_open_call(project, operation, arguments):
     database, run_id, checkpoint = project
     with database.transaction(write=True) as connection:
         evaluation = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
         foreign = _run(database, connection)
-        call = (database, connection) if operation is record_evaluation_blob else (connection,)
-        for current_run, evaluation_id, code in (
-            (foreign, evaluation, "invalid_request"),
-            (run_id, 1000, "not_found"),
+        call = start_evaluation_call(connection, run_id, "measure")
+        foreign_call = start_evaluation_call(connection, foreign, "measure")
+        connection_args = (database, connection) if operation is record_evaluation_blob else (connection,)
+        for current_run, evaluation_id, call_id, code in (
+            (foreign, evaluation, foreign_call, "invalid_request"),
+            (run_id, evaluation, foreign_call, "invalid_request"),
+            (run_id, evaluation, None, "invalid_request"),
+            (run_id, 1000, call, "not_found"),
         ):
             with pytest.raises(Error) as caught:
-                operation(*call, current_run, evaluation_id, *arguments)
+                operation(*connection_args, current_run, evaluation_id, *arguments, evaluation_call_id=call_id)
             assert caught.value.code == code
+        finish_evaluation_call(connection, run_id, call)
+        with pytest.raises(Error) as caught:
+            operation(*connection_args, run_id, evaluation, *arguments, evaluation_call_id=call)
+        assert caught.value.code == "invalid_request"
+        call = start_evaluation_call(connection, run_id, "measure")
         connection.execute("UPDATE stages SET state = 'succeeded' WHERE run_id = ?", (run_id,))
         with pytest.raises(Error) as caught:
-            operation(*call, run_id, evaluation, *arguments)
+            operation(*connection_args, run_id, evaluation, *arguments, evaluation_call_id=call)
         assert caught.value.code == "invalid_request"
         with pytest.raises(Error) as caught:
             record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
@@ -423,19 +487,25 @@ def test_external_prediction_can_be_measured_then_used_as_a_measurement_input(pr
         assert row["ordinal"] == -1
         assert {field: row[field] for field in INPUT_FIELDS} == expected_input
         evaluation_id = row["evaluation_id"]
+        (call,) = reader.read(record="evaluation_calls", run_id=run_id).payload["evaluation_calls"]
+        assert (call["component_name"], call["outcome"]) == ("measure", "returned")
+        registered = {"evaluation_id": evaluation_id, "evaluation_call_id": call["evaluation_call_id"]}
         result = reader.read(record="evaluation", evaluation_id=evaluation_id)
         assert result.blobs == {}
         assert result.payload["measurements"] == [{
-            "evaluation_id": evaluation_id, **reference, "value": {"score": expected_score},
+            **registered, **reference, "value": {"score": expected_score},
         }]
         assert result.payload["aggregates"] == [{
-            "evaluation_id": evaluation_id, "ordinal": 1, "value": expected_score,
-            "aggregate_inputs": [{"evaluation_id": evaluation_id, "ordinal": 1, **reference}],
+            **registered, "ordinal": 1, "value": expected_score,
+            "aggregate_inputs": [{
+                "evaluation_id": evaluation_id, "ordinal": 1,
+                "measurement_evaluation_id": evaluation_id, **reference,
+            }],
         }]
         content = str(expected_score).encode("ascii")
         digest = sha256(content).hexdigest()
         assert result.payload["evaluation_blobs"] == [{
-            "evaluation_id": evaluation_id, "name": "report", "digest": digest,
+            **registered, "name": "report", "digest": digest,
         }]
         blob = reader.read(record="evaluation_blob", evaluation_id=evaluation_id, name="report")
         assert blob.blobs == {digest: content}

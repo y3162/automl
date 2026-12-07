@@ -43,17 +43,27 @@ def read_checkpoint(checkpoint_id):
 
 def require_finite_state(value, name):
     """Reject a non-finite value in a speech checkpoint's nested state."""
-    if isinstance(value, torch.Tensor):
-        if (value.is_floating_point() or value.is_complex()) and not torch.isfinite(value).all().item():
-            raise ValueError(f"Non-finite checkpoint tensor {name}")
-    elif isinstance(value, dict):
-        for key, child in value.items():
-            require_finite_state(child, f"{name}.{key}")
-    elif isinstance(value, (tuple, list)):
-        for index, child in enumerate(value):
-            require_finite_state(child, f"{name}[{index}]")
-    elif isinstance(value, float) and not math.isfinite(value):
-        raise ValueError(f"Non-finite checkpoint value {name}")
+    checks = {}
+
+    def collect(value, path):
+        if isinstance(value, torch.Tensor):
+            if value.is_floating_point() or value.is_complex():
+                checks.setdefault(value.device, []).append((path, torch.isfinite(value).all()))
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                collect(child, f"{path}.{key}")
+        elif isinstance(value, (tuple, list)):
+            for index, child in enumerate(value):
+                collect(child, f"{path}[{index}]")
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"Non-finite checkpoint value {path}")
+
+    collect(value, name)
+    for tensors in checks.values():
+        # Check the flags together to avoid synchronizing CUDA for every tensor.
+        if not torch.stack([flag for _, flag in tensors]).all().item():
+            path = next(path for path, flag in tensors if not flag.item())
+            raise ValueError(f"Non-finite checkpoint tensor {path}")
 
 
 class SpeechEnhancementModel(Model):
@@ -125,7 +135,9 @@ class SpeechEnhancementModel(Model):
         return self.generator.recognizer()
 
     def state_dict(self):
-        return save_tensors({name: getattr(self, name).state_dict() for name in self._module_names})
+        states = {name: getattr(self, name).state_dict() for name in self._module_names}
+        require_finite_state(states, "model")
+        return save_tensors(states)
 
     def load_state_dict(self, state):
         states = load_tensors(state) if isinstance(state, bytes) else state

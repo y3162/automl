@@ -3,6 +3,7 @@
 from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import pytest
 
@@ -10,18 +11,24 @@ from automl import runtime
 from automl.experiment import transitions
 from automl.experiment.database import Database
 from automl.experiment.measurement import checkpoint_input
-from automl.experiment.values import Error, Result
+from automl.experiment.values import Error, Result, json_text
 from automl.paths import store_work_directory
 
 
 def _create_run(db, plan, **relations):
+    start_request_id = f"start-{uuid4().hex}"
+    db.execute(
+        "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, '{}')",
+        (start_request_id, json_text({"prediction": None, "evaluation_input": None, "external_corpora": []})),
+    )
     run_id = db.execute(
         """INSERT INTO runs (plan, state, source_digest, accepted_at, origin_run_id,
-                             link_kind, link_checkpoint_id)
-           VALUES (?, 'running', ?, ?, ?, ?, ?)""",
+                             link_kind, link_checkpoint_id, launch_id, start_request_id)
+           VALUES (?, 'running', ?, ?, ?, ?, ?, ?, ?)""",
         (plan, "0" * 64, "2026-12-03T00:00:00Z", relations.get("origin_run_id"),
-         relations.get("link_kind"), relations.get("link_checkpoint_id")),
+         relations.get("link_kind"), relations.get("link_checkpoint_id"), uuid4().hex, start_request_id),
     ).lastrowid
+    db.execute("UPDATE requests SET result = ? WHERE request_id = ?", (json_text({"run_id": run_id}), start_request_id))
     stages = ["train", "evaluate"] if plan == "train_then_evaluate" else [plan]
     db.executemany(
         "INSERT INTO stages (run_id, kind, state) VALUES (?, ?, 'pending')",
@@ -80,7 +87,13 @@ def test_initialize_records_interpreter_and_leaves_stages_pending(database):
         run_id = _create_run(db, "train_then_evaluate")
 
     metadata = {"python_implementation": "CPython", "python_version": "3.11.9",
-                "packages": {"numpy": "2.0", "PyYAML": "6.0"}}
+                "packages": {"numpy": "2.0", "PyYAML": "6.0"},
+                "execution_environment": {
+                    "common": {"path": "/opt/automl/src/automl", "sha256": "a" * 64},
+                    "python": {"path": "/opt/python3", "sha256": "b" * 64,
+                               "cache_tag": "cpython-311", "optimization": 0},
+                    "machine": "x86_64",
+                }}
     config = _transition(database, run_id, "initialize", **metadata)
     assert config["plan"] == "train_then_evaluate"
     assert [row["name"] for row in config["components"]] == ["a", "b", "data", "model", "trainer", "丙"]
@@ -89,28 +102,38 @@ def test_initialize_records_interpreter_and_leaves_stages_pending(database):
         _transition(database, run_id, "initialize", **metadata)
     with database.transaction() as db:
         assert _stages(db, run_id) == {"train": ("pending", None), "evaluate": ("pending", None)}
-        assert tuple(db.execute("SELECT python_implementation, python_version FROM runs").fetchone()) == (
-            "CPython", "3.11.9",
+        stored = db.execute(
+            "SELECT python_implementation, python_version, execution_environment FROM runs",
+        ).fetchone()
+        assert tuple(stored) == (
+            "CPython", "3.11.9", json_text(metadata["execution_environment"]),
         )
         assert [tuple(row) for row in db.execute("SELECT distribution, version FROM packages ORDER BY distribution")] == [
             ("PyYAML", "6.0"), ("numpy", "2.0"),
         ]
-        assert db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+        assert [row["operation"] for row in db.execute("SELECT operation FROM requests")] == ["start"]
         with pytest.raises(Error, match="running training or evaluation"):
             transitions.require_active_stage(db, run_id)
 
 
-def test_link_returns_only_attached_relationship_and_sorted_names(database):
+def test_link_returns_only_attached_relationship_and_sorted_inputs(database):
     with database.transaction(write=True) as db:
         origin = _create_run(db, "train")
         checkpoint = _checkpoint(database, db, origin)
-        run = _create_run(db, "train", origin_run_id=origin, link_kind="initialization",
-                          link_checkpoint_id=checkpoint)
-        db.executemany("INSERT INTO initial_components VALUES (?, ?)", [(run, "model"), (run, "data")])
+        other_point = _checkpoint(database, db, _create_run(db, "train"))
+        run = _create_run(db, "train", link_kind="initialization")
+        db.executemany(
+            "INSERT INTO initialization_inputs (run_id, component_name, checkpoint_id) VALUES (?, ?, ?)",
+            [(run, "model", other_point), (run, "data", other_point), (run, "data", checkpoint)],
+        )
     assert _transition(database, origin, "link") is None
     assert _transition(database, run, "link") == {
-        "link_kind": "initialization", "link_checkpoint_id": checkpoint,
-        "initial_components": ["data", "model"],
+        "link_kind": "initialization",
+        "initialization_inputs": [
+            {"component_name": "data", "checkpoint_id": checkpoint},
+            {"component_name": "data", "checkpoint_id": other_point},
+            {"component_name": "model", "checkpoint_id": other_point},
+        ],
     }
 
 

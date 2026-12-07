@@ -8,11 +8,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import yaml
-
-from automl.experiment import Error, ExperimentError, Result, Store
-from automl.experiment.config import _ConfigLoader
-from automl.experiment.records import RECORD_KEYS
+from automl.experiment import Error, Result, Store, load_start_config
+from automl.experiment.records import PAGE_KEYS, RECORD_KEYS
 from automl.experiment.values import json_text, parse_json
 
 
@@ -22,7 +19,7 @@ _START_OPTIONS = {
     "origin_run_id": int,
     "link_kind": str,
     "link_checkpoint_id": int,
-    "initial_components": parse_json,
+    "initialization_inputs": parse_json,
     "external_corpora": parse_json,
     "evaluation_input": parse_json,
     "prediction": parse_json,
@@ -79,6 +76,8 @@ def _parser() -> _Parser:
     for field in sorted({key for keys in RECORD_KEYS.values() for key in keys}):
         textual = field in {"name", "version_id", "sample_id"}
         read.add_argument("--" + field.replace("_", "-"), type=str if textual else int)
+    for field in PAGE_KEYS:
+        read.add_argument("--" + field, type=int)
 
     judge = command("judge", "Append a judgment with optional evidence.")
     judge.add_argument("--body", required=True)
@@ -91,20 +90,10 @@ def _parser() -> _Parser:
 
 
 def _load_config(path: Path) -> dict:
-    try:
-        with path.open(encoding="utf-8") as stream:
-            fields = yaml.load(stream, Loader=_ConfigLoader)
-    except ExperimentError as error:
-        raise Error("invalid_request", error.message) from error
-    except (OSError, ValueError, RecursionError, yaml.YAMLError) as error:
-        detail = str(error).splitlines()[0]
-        raise Error("invalid_request", f"Cannot read the start configuration {path} ({detail}).") from error
-    if not isinstance(fields, dict):
-        raise Error("invalid_request", "The start configuration must be an object.")
+    fields = load_start_config(path)
     if unknown := fields.keys() - _START_OPTIONS.keys():
         names = ", ".join(sorted(unknown))
         raise Error("invalid_request", f"The start configuration contains unsupported fields {names}.")
-    json_text(fields)
     return fields
 
 
@@ -127,15 +116,12 @@ def _export_blobs(directory: Path, blobs: Mapping[str, bytes | None]) -> None:
     retained = {digest: content for digest, content in blobs.items() if content is not None}
     if not retained:
         return
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=directory, prefix=".automl-") as staging:
-            for digest, content in retained.items():
-                path = Path(staging) / digest
-                path.write_bytes(content)
-                path.replace(directory / digest)
-    except OSError as error:
-        raise Error("invalid_request", f"Cannot write blobs to {directory} ({error}).") from error
+    directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory, prefix=".automl-") as staging:
+        for digest, content in retained.items():
+            path = Path(staging) / digest
+            path.write_bytes(content)
+            path.replace(directory / digest)
 
 
 def _run(arguments: argparse.Namespace) -> Result:
@@ -148,7 +134,7 @@ def _run(arguments: argparse.Namespace) -> Result:
 
     if read_only and operation not in _READ_ONLY_OPERATIONS:
         raise Error("invalid_request", f"The {operation} operation requires a writable store.")
-    if not read_only and not request:
+    if not read_only and not request and operation != "read":
         raise Error("invalid_request", "A writable store operation requires --request-id.")
     if operation == "start":
         if "config" in fields:
@@ -165,7 +151,15 @@ def _run(arguments: argparse.Namespace) -> Result:
     store = Store(store_dir, read_only=read_only)
     result = getattr(store, operation)(**request, **fields)
     if blob_dir is not None:
-        _export_blobs(blob_dir, result.blobs)
+        try:
+            _export_blobs(blob_dir, result.blobs)
+        except OSError as error:
+            recorded_request = request.get("request_id") if not read_only else None
+            raise Error(
+                "output_error", f"Cannot write blobs to {str(blob_dir)!r} ({error}).",
+                acceptance="accepted" if recorded_request is not None else "unrecorded",
+                operation=operation, request_id=recorded_request, result=result.payload,
+            ) from error
     return result
 
 

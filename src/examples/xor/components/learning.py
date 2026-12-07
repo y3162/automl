@@ -116,6 +116,8 @@ class FullBatch(Trainer):
             if not math.isfinite(loss):
                 raise ValueError(f"non-finite XOR training loss at round {round_number}")
             total_loss += loss * len(batch)
+        if not math.isfinite(total_loss):
+            raise ValueError(f"non-finite XOR total training loss at round {round_number}")
         return total_loss / len(ids)
 
     def _validate(self, components, context, model, completed):

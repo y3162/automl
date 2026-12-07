@@ -51,10 +51,12 @@ class Trainer:
 def test_writer_validates_the_source_blob_before_extraction(workspace, monkeypatch, damage):
     launch_writer = lifecycle.launch_writer
     workspace.store.judge(request_id="initialize", body="Create the test store.")
+    launched = []
 
-    def damage_before_commit(database, *args):
+    def damage_before_commit(database, run_id, request_id, links, launch_id):
         # Start holds the write lock while the detached writer waits for its run.
-        launch_writer(database, *args)
+        launch_writer(database, run_id, request_id, links, launch_id)
+        launched.append(lifecycle.launch_workspace(database.root, run_id, launch_id))
         blob, = database.blobs.iterdir()
         if damage == "missing":
             blob.unlink()
@@ -66,7 +68,7 @@ def test_writer_validates_the_source_blob_before_extraction(workspace, monkeypat
     outcome = workspace.wait(run_id, state="failed")
     assert outcome["stages"] == [{"kind": "train", "state": "skipped"}]
     assert workspace.log(run_id, "stdout") == workspace.log(run_id, "stderr") == b""
-    directory = lifecycle.active_workspace(workspace.directory, run_id)
+    directory, = launched
     assert not (directory / "project").exists()
     with pytest.raises(Error) as error:
         workspace.reader.read(record="run", run_id=run_id)

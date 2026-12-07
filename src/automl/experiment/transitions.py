@@ -9,7 +9,7 @@ from .measurement import (
     running_stage,
     validate_input,
 )
-from .values import Error, invalid, json_text, nonempty, object_fields, stored_json
+from .values import Error, digest_text, integer, invalid, json_text, nonempty, object_fields, stored_json
 
 
 def require_active_stage(db, run_id):
@@ -24,26 +24,38 @@ def _run(db, run_id):
 
 
 def _link(db, run_id, run):
-    if run["link_kind"] is None:
+    kind = run["link_kind"]
+    if kind is None:
         return None
-    names = db.execute(
-        "SELECT component_name FROM initial_components WHERE run_id = ? ORDER BY component_name",
-        (run_id,),
-    )
-    return {
-        "link_kind": run["link_kind"],
-        "link_checkpoint_id": run["link_checkpoint_id"],
-        "initial_components": [row["component_name"] for row in names],
-    }
+    if kind == "continuation":
+        return {"link_kind": kind, "link_checkpoint_id": run["link_checkpoint_id"]}
+    if kind == "initialization":
+        inputs = db.execute(
+            """SELECT checkpoint_id, component_name FROM initialization_inputs WHERE run_id = ?
+               ORDER BY component_name, checkpoint_id""",
+            (run_id,),
+        )
+        return {"link_kind": kind, "initialization_inputs": [dict(item) for item in inputs]}
+    raise invalid(f"Run {run_id} has an unsupported link kind {kind!r}.")
 
 
-def _initialize(db, run_id, run, python_implementation, python_version, packages):
+def _initialize(db, run_id, run, python_implementation, python_version, packages, execution_environment):
     if run["python_implementation"] is not None or run["python_version"] is not None:
         raise invalid(f"Run {run_id} already has interpreter metadata.")
     nonempty(python_implementation, "python_implementation")
     nonempty(python_version, "python_version")
     if not isinstance(packages, dict):
         raise invalid("Package versions must be an object.")
+    object_fields(execution_environment, "Execution environment", required=("common", "python", "machine"))
+    nonempty(execution_environment["machine"], "Environment machine architecture")
+    common = object_fields(execution_environment["common"], "Common code", required=("path", "sha256"))
+    python = object_fields(execution_environment["python"], "Python executable",
+                           required=("path", "sha256", "cache_tag", "optimization"))
+    for item in (common, python):
+        nonempty(item["path"], "Execution environment path")
+        digest_text(item["sha256"], "Execution environment digest")
+    nonempty(python["cache_tag"], "Python ABI tag")
+    integer(python["optimization"], "Python optimization level", minimum=0)
     components = []
     for row in db.execute(
         "SELECT name, role, class_name, settings FROM components WHERE run_id = ? ORDER BY name",
@@ -56,10 +68,34 @@ def _initialize(db, run_id, run, python_implementation, python_version, packages
          for name, version in packages.items()),
     )
     db.execute(
-        "UPDATE runs SET python_implementation = ?, python_version = ? WHERE id = ?",
-        (python_implementation, python_version, run_id),
+        """UPDATE runs SET python_implementation = ?, python_version = ?, execution_environment = ?
+           WHERE id = ?""",
+        (python_implementation, python_version, json_text(execution_environment), run_id),
     )
     return {"plan": run["plan"], "components": components}
+
+
+def _observe_environment(db, run_id, run, files):
+    if run["execution_environment"] is None:
+        raise invalid("The run's execution environment has not been initialized.")
+    if not isinstance(files, list) or not files:
+        raise invalid("An environment observation requires one or more files.")
+    for file in files:
+        object_fields(file, "Observed execution file", required=("path", "sha256", "modules", "mapped"))
+        nonempty(file["path"], "Observed execution file path")
+        if file["sha256"] is not None:
+            digest_text(file["sha256"], "Observed execution file digest")
+        if not isinstance(file["modules"], list):
+            raise invalid("Observed module names must be an array.")
+        for module in file["modules"]:
+            nonempty(module, "Observed module name")
+        if not isinstance(file["mapped"], bool):
+            raise invalid("The mapped field of an observed file must be boolean.")
+    db.execute(
+        """INSERT INTO environment_observations (run_id, ordinal, files)
+           SELECT ?, COALESCE(MAX(ordinal), 0) + 1, ? FROM environment_observations WHERE run_id = ?""",
+        (run_id, json_text(files), run_id),
+    )
 
 
 def _change_stage(db, run_id, kind, before, after, *, reason=None):
@@ -162,6 +198,8 @@ def handle_transition(database, db, run_id, operation, kwargs, accepted_input):
 
     if operation == "initialize":
         return _initialize(db, run_id, run, **kwargs)
+    if operation == "observe_environment":
+        return _observe_environment(db, run_id, run, **kwargs)
     if operation == "begin":
         return _begin(database, db, run_id, plan, accepted_input)
     if operation == "finish_train":

@@ -1,6 +1,6 @@
 """Write data versions, usage, checkpoints, and logs under the writer's transaction."""
 
-from .records import read_payload
+from .records import read_payload, start_arguments
 from .values import (
     Error,
     digest_bytes,
@@ -10,7 +10,6 @@ from .values import (
     json_text,
     nonempty,
     object_fields,
-    stored_json,
 )
 
 
@@ -154,21 +153,17 @@ def require_sample(db, version_id, sample_id):
         raise Error("not_found", f"Sample {sample_id!r} in version {version_id!r} does not exist.")
 
 
-def _check_version_references(db, run_id, version):
-    inputs = {item["ordinal"]: item for item in version["version_inputs"]}
-    corpus_ids = {item["corpus_id"] for item in inputs.values() if item["kind"] == "corpus"}
+def _check_corpus_declarations(db, run_id, version):
+    corpus_ids = {item["corpus_id"] for item in version["version_inputs"] if item["kind"] == "corpus"}
     if corpus_ids:
-        receipt = db.execute(
-            "SELECT arguments FROM requests WHERE operation = 'start' "
-            "AND json_extract(result, '$.run_id') = ?", (run_id,)
-        ).fetchone()
-        declared = {
-            item["corpus_id"]
-            for item in stored_json(receipt["arguments"], "start arguments")["external_corpora"]
-        } if receipt else set()
+        declared = {item["corpus_id"] for item in start_arguments(db, run_id)["external_corpora"]}
         if not corpus_ids <= declared:
             names = ", ".join(repr(name) for name in sorted(corpus_ids - declared))
             raise invalid(f"The run's start request must declare corpora {names}.")
+
+
+def _check_version_references(db, version):
+    inputs = {item["ordinal"]: item for item in version["version_inputs"]}
     for item in inputs.values():
         input_id = item["input_version_id"]
         if item["kind"] == "version" and db.execute(
@@ -186,27 +181,41 @@ def _check_version_references(db, run_id, version):
 
 def register_version(database, db, run_id, component_name, version):
     """Return the version ID and retain the original registrar on repeat submissions."""
+    payload, blobs = _version(version)
+
+    def publish():
+        for content in blobs.values():
+            database.put_blob(db, content)
+
+    return register_prepared_version(db, run_id, component_name, payload, publish)
+
+
+def register_prepared_version(db, run_id, component_name, payload, publish, *, verify_reused=False):
+    """Compare or insert a normalized version and publish prepared bytes as needed."""
     nonempty(component_name, "Data component name")
     component = db.execute(
         "SELECT role FROM components WHERE run_id = ? AND name = ?", (run_id, component_name)
     ).fetchone()
     if component is None or component["role"] != "data":
         raise invalid("Version registration requires a data component of this run.")
-    payload, blobs = _version(version)
     version_id = payload["version_id"]
     recipe = json_text(payload["recipe"]) if "recipe" in payload else None
     criteria = json_text(payload["criteria"]) if "criteria" in payload else None
-    if db.execute("SELECT 1 FROM versions WHERE version_id = ?", (version_id,)).fetchone():
+    present = db.execute("SELECT 1 FROM versions WHERE version_id = ?", (version_id,)).fetchone() is not None
+    if not present or payload["kind"] == "recipe":
+        _check_corpus_declarations(db, run_id, payload)
+    if present:
         previous = read_payload(db, {"record": "version", "version_id": version_id})
         for field in ("commit_order", "run_id", "component_name"):
             del previous[field]
         if json_text(previous) != json_text(payload):
             raise invalid(f"Version {version_id!r} already has different content.")
+        if verify_reused:
+            publish()
         return version_id
 
-    _check_version_references(db, run_id, payload)
-    for content in blobs.values():
-        database.put_blob(db, content)
+    _check_version_references(db, payload)
+    publish()
     db.execute(
         "INSERT INTO versions (version_id, run_id, component_name, kind, recipe, criteria) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -261,7 +270,7 @@ def record_usage(_database, db, run_id, process, position, version_id, sample_id
 
 
 def record_checkpoint(database, db, run_id, ordinal, progress, state, extents):
-    """Record state with the usage prefixes it includes."""
+    """Record state and the trainer's corresponding inclusive usage boundaries."""
     ordinal = integer(ordinal, "Checkpoint ordinal")
     progress = json_text(progress)
     digest = digest_bytes(state, "Checkpoint state")

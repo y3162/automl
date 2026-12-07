@@ -14,9 +14,11 @@ TinyMLP と、二つの入力の積を特徴にするロジスティック回帰
 
 `save_every` ごとの周回と最終周回で保存点を作り、`validation` 部品があればその保存点を参照する評価を記録する。`target_score` は完全な検証結果に適用される。`minimize: true` で小さい値を選び、省略時は大きい値を選ぶ。学習中に停止を受けた場合は、完了した周回の状態を保存して中断する。
 
+保存点の進捗 `validation_scheduled` は、その周回に検証を予定していたかを表す。検証の最終集計は測定と指定された予測出力が記録された後に確定する。続きの実行では、予定外の停止点からは次の周回を更新し、予定点に最終集計がまだ無ければ次の更新前に検証する。途中までに記録した測定は元の評価に残る。最終集計が確定した予定点から続けるときはその結果で停止条件を判定する。続きの保存点の `validation_evaluation_id` から、判定に使った元の評価を読める。設定を変更したときは、検証部品がある場合に保存済みの結果へ今回の指標と閾値を適用し、後続の周回は今回の予定に従う。以前の保存点を新しい条件で採点する場合は評価を別に実行できる。
+
 `train_then_evaluate` では `final_evaluators` の名前順に学習後の評価を実行する。既定の `final_checkpoint: latest` は最後の保存点を使う。`final_checkpoint: best` はその実行の完全な検証結果から保存点を選ぶ。同点の場合は先に保存した点を使う。完全な検証が無ければ、学習後の評価段階は `skipped` になる。`plan: train` では `final_evaluators` を省略する。
 
-重みで初期化して新しく学習するときは、`start` に `link_kind="initialization"` と `link_checkpoint_id` を渡す。`initial_components` を省略するとモデルの既定で初期化できる。明示する場合は `["model"]` を渡す。学習手順の設定に `retain_parameters` を指定すれば、その名前の状態を引き継ぐ。例えば積特徴モデルの `["weight"]` は重みを引き継ぎ、バイアスを新しいモデルの設定から取る。周回、シャッフル、変換は新しい学習の設定で始まる。
+重みから学習を初期化するときは、`start` に `link_kind="initialization"` と `initialization_inputs=[{"checkpoint_id": 12, "component_name": "model"}]` を渡す。`checkpoint_id` には実際に使う保存点 ID を指定する。Trainer は既定でモデル全体を読み込み、設定 `retain_parameters` があればその配列に指定した状態を読み込む。積特徴モデルで `["weight"]` を指定した場合、重みは保存点から、バイアスは新しいモデルの設定から取る。周回、シャッフル、変換は新しい学習の設定で始まる。
 
 ## 配布 CSV で再実行する
 
@@ -28,8 +30,7 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-import yaml
-from automl.experiment import Store
+from automl.experiment import Store, load_start_config
 
 store = Store(sys.argv[1])
 reader = Store(sys.argv[1], read_only=True)
@@ -44,13 +45,19 @@ def run(config):
 
 first_targets = None
 for filename in ("train.yaml", "product_target.yaml"):
-    training = yaml.safe_load((configs / filename).read_text(encoding="utf-8"))
+    training = load_start_config(configs / filename)
     training_run = run(training)
-    checkpoints = reader.read(record="checkpoints", run_id=training_run).payload["checkpoints"]
-    point = max(checkpoints, key=lambda row: row["ordinal"])
+    selection = {"record": "checkpoints", "run_id": training_run, "limit": 100}
+    page = reader.read(**selection).payload
+    point = max(page["checkpoints"], key=lambda row: row["ordinal"])
+    while page["page"]["next_after"] is not None:
+        page = reader.read(
+            **selection, after=page["page"]["next_after"], through=page["page"]["through"],
+        ).payload
+        point = max([point, *page["checkpoints"]], key=lambda row: row["ordinal"])
 
     model = next(part for part in training["components"] if part["role"] == "model")
-    scoring = yaml.safe_load((configs / "evaluate.yaml").read_text(encoding="utf-8"))
+    scoring = load_start_config(configs / "evaluate.yaml")
     scoring["components"] = [
         model if part["role"] == "model" else part for part in scoring["components"]
     ]
@@ -75,7 +82,18 @@ PY
 
 ## 予測と測定から評価する
 
+同じ保存点でも、評価側で選んだモデル、変換、設定に従って予測する。再測定では保存点の `run_id` と対象の実行をそれぞれ読み、部品設定と固定ソース、データ版と分割をそろえる。状態の適用が可能なモデルで意図して条件を変えた場合は、利用側の実行の設定・ソースと同じ保存点の参照から差を確認できる。祖先の保存点も比較する場合は、保持中の点を指定して同じ評価手順を実行する。
+
 `Accuracy` と `ErrorRate` は一件ずつ測定を残し、集計に採用した ID、予定と測定の件数、正解数、失敗と除外を記録する。`save_predictions: true` を設定すると、採用した二値の予測を評価の `predictions.json` に残す。名前付きバイト列は `read(record="evaluation_blob", evaluation_id=..., name="predictions.json")` で取得できる。
+
+保存済みの予測を再採点するときは、`evaluate.yaml` を作業用にコピーし、元の評価 ID を指定する。次の例では評価 7 が登録した `predictions.json` を採点し、その参照を新しい評価に記録する。元の評価とデータ版、分割、対象サンプルを揃えるかは、再採点の目的に応じて決める。
+
+```yaml
+evaluation_input:
+  input_kind: evaluation_blob
+  input_blob_evaluation_id: 7
+  input_blob_name: predictions.json
+```
 
 外部予測は、キーをサンプル ID、値を二値の予測とする JSON ファイルで渡す。`evaluate.yaml` を使って CLI で取り込むときは、作業用にコピーした設定に以下の `prediction` を追加する。既存の評価 ID、版 ID、サンプル ID を指定した `measurement` 入力では、同じデータ版と分割に属する測定一件の予測を採点する。
 
@@ -89,6 +107,8 @@ prediction:
 ```
 
 構文の誤りや重複 ID は評価の失敗になる。対象外の ID は件数を残す。予測が欠けている ID は失敗理由と試行回数を記録する。`on_error: continue` では残りの ID を採点する。既定の必要件数は対象の全件数で、`min_count` で変更できる。測定件数が 0 なら指標は `null` になる。
+
+配布モデルは有限の座標を受け取り、積特徴、隠れ層への入力、ロジットが使用する浮動小数表現で有限であることを確認する。数値異常が起きたサンプルには失敗理由を記録し、正常に採点したサンプルの測定を保持する。既定の必要件数を満たさない集計は暫定値になる。学習ではバッチの損失と更新後のパラメータも確認する。
 
 例えば配布 CSV のテストで ID `104` が欠け、残りの 95 件がすべて正解した場合、Accuracy は 1.0 になる。必要件数が 96 なら集計に `provisional: true` が入り、評価段階は失敗する。`min_count: 95` なら評価が成功する。比較時は指標と合わせてデータ版、分割、採用 ID、件数を確認する。
 

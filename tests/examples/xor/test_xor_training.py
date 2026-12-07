@@ -54,6 +54,15 @@ def test_model_build_rejects_incompatible_checkpoint_requests(tmp_path, mode, st
         ProductLogistic.build({}, root=tmp_path, mode=mode, state=state, retain=retain)
 
 
+def test_product_logistic_checks_updated_parameters_before_changing_state():
+    model = ProductLogistic()
+    initial = model.state_dict()
+    # Both coordinates and their product are finite. The proposed weight update overflows.
+    with pytest.raises(ValueError, match="non-finite XOR updated parameter weight"):
+        model.update([[1e100, 1e100]], [1], rate=1e200)
+    assert model.state_dict() == initial
+
+
 def test_mlp_learning_freezes_checkpoints_and_respects_partial_initialization(tmp_path):
     features = np.array([[1, 1], [1, -1], [-1, 1], [-1, -1]])
     labels = np.array([0, 1, 1, 0])

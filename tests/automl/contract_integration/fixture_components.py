@@ -57,14 +57,27 @@ class Component:
 
 
 class Trainer(Component):
+    def verify(self, evaluation):
+        runtime.record_measurement(evaluation, VERSION_ID, "alpha", {"value": 1.0})
+        runtime.record_evaluation_blob(evaluation, "verification", b"validation snapshot")
+
     def run(self, components):
         settings = self.settings
         assert self is components["trainer"]
         link = runtime.link()
         if link is not None:
             runtime.record_log("link", json.dumps(link).encode())
-            source = runtime.read("checkpoint", checkpoint_id=link["link_checkpoint_id"])
-            runtime.record_log("linked_state", source.blobs[source.payload["state_digest"]])
+            if "initialization_gate" in settings:
+                rendezvous(settings["initialization_gate"])
+            if link["link_kind"] == "initialization":
+                for item in link["initialization_inputs"]:
+                    checkpoint_id, name = item["checkpoint_id"], item["component_name"]
+                    source = runtime.read("checkpoint", checkpoint_id=checkpoint_id)
+                    content = source.blobs[source.payload["state_digest"]]
+                    runtime.record_log(f"initialized/{name}/{checkpoint_id}", content)
+            else:
+                source = runtime.read("checkpoint", checkpoint_id=link["link_checkpoint_id"])
+                runtime.record_log("linked_state", source.blobs[source.payload["state_digest"]])
 
         if settings.get("inspect_source"):
             packages = {}
@@ -109,8 +122,18 @@ class Trainer(Component):
             else:
                 raise AssertionError("Training cannot read the evaluation stage input")
             evaluation = runtime.record_evaluation(1, checkpoint_id=checkpoint_id)
-            runtime.record_measurement(evaluation, VERSION_ID, "alpha", {"value": 1.0})
-            runtime.record_evaluation_blob(evaluation, "verification", b"validation snapshot")
+            runtime.call_evaluator("trainer", self.verify, evaluation)
+
+        before = settings.get("before_validation_registration")
+        after = settings.get("after_validation_registration")
+        if before or after:
+            if before:
+                rendezvous(before)
+            runtime.record_evaluation(2, checkpoint_id=checkpoint_id)
+            if after:
+                rendezvous(after)
+            point = runtime.read("checkpoint", checkpoint_id=checkpoint_id)
+            runtime.record_log("validation_input", point.blobs[point.payload["state_digest"]])
 
         if "gate" in settings:
             on_stop = _interrupt if settings.get("cooperative") else None
@@ -133,6 +156,19 @@ class Trainer(Component):
 
 
 class Evaluator(Component):
+    def __init__(self, settings):
+        super().__init__(settings)
+        if gate := settings.get("before_call_gate"):
+            request = runtime._request
+
+            def pause_after_start(operation, **arguments):
+                result = request(operation, **arguments)
+                if operation == "start_evaluation_call" and arguments["component_name"] == settings["label"]:
+                    rendezvous(gate)
+                return result
+
+            runtime._request = pause_after_start
+
     def evaluate(self, components):
         settings = self.settings
         label = settings["label"]
@@ -169,3 +205,36 @@ class Evaluator(Component):
         runtime.record_aggregate(evaluation, 1, len(supplied),
                                  [{"version_id": version_id, "sample_id": sample_id}])
         runtime.record_evaluation_blob(evaluation, f"echo/{label}", supplied)
+        if "after_measurement_gate" in settings:
+            rendezvous(settings["after_measurement_gate"])
+        if settings.get("fail_after_measurement"):
+            raise ValueError("evaluator failed")
+
+
+class ReuseEvaluator(Component):
+    def evaluate(self, components):
+        selected = runtime.evaluation_input()
+        evaluation = runtime.record_evaluation(1)
+        if selected["input_kind"] == "checkpoint":
+            runtime.record_measurement(evaluation, VERSION_ID, "beta", self.settings["score"])
+            for name in ("original", "alternate"):
+                runtime.record_evaluation_blob(evaluation, name, b"named output")
+            return
+
+        output = runtime.read(
+            "evaluation_blob", evaluation_id=selected["input_blob_evaluation_id"], name=selected["input_blob_name"],
+        )
+        references = [
+            {"evaluation_id": source, "version_id": VERSION_ID, "sample_id": "beta"}
+            for source in self.settings["sources"]
+        ]
+        try:
+            runtime.record_aggregate(evaluation, 0, -1, [*references, {**references[0], "sample_id": "alpha"}])
+        except Error as error:
+            assert error.code == "not_found"
+        else:
+            raise AssertionError("Aggregate accepted a reference to an unmeasured sample")
+        score = sum(runtime.read("measurement", **reference).payload["value"] for reference in references)
+        value = {"score": score, "output": output.blobs[output.payload["digest"]].decode("ascii")}
+        runtime.record_aggregate(evaluation, 0, value, references)
+        runtime.record_aggregate(evaluation, 0, value, list(reversed(references)))

@@ -63,20 +63,24 @@ def test_status_and_wait_receipts_freeze_observation_but_read_only_reads_live_st
 
     status = workspace.store.status(request_id="status-during", run_id=run_id).payload
     zero = workspace.store.wait(request_id="zero", run_id=run_id, timeout=0).payload
-    bounded = workspace.store.wait(request_id="brief", run_id=run_id, timeout=.025).payload
-    assert status == zero == bounded == {
+    bounded = workspace.store.wait(request_id="brief", run_id=run_id, timeout=.5).payload
+    assert status == {
         "run_id": run_id,
         "state": "running",
         "finished_at": None,
         "stop_request_id": None,
         "stages": [{"kind": "train", "state": "running"}],
     }
+    for observation in (zero, bounded):
+        assert {key: observation[key] for key in status} == status
+        assert observation["observed_at"] is not None
+        assert observation["deadline_reached"] is True
     entries = _query(workspace.directory, "SELECT request_id, operation, arguments FROM requests ORDER BY request_id")
     assert [(key, op) for key, op, _ in entries] == [
         ("accepted", "start"), ("brief", "wait"), ("status-during", "status"), ("zero", "wait"),
     ]
     assert {key: json.loads(args) for key, op, args in entries if op == "wait"} == {
-        "brief": {"run_id": run_id, "timeout": .025},
+        "brief": {"run_id": run_id, "timeout": .5},
         "zero": {"run_id": run_id, "timeout": 0},
     }
     workspace.release("train")
@@ -84,7 +88,12 @@ def test_status_and_wait_receipts_freeze_observation_but_read_only_reads_live_st
     assert final["state"] == "succeeded"
     assert workspace.store.status(request_id="status-during", run_id=run_id).payload == status
     assert workspace.store.wait(request_id="zero", run_id=run_id, timeout=0).payload == zero
-    assert workspace.reader.wait(request_id="zero", run_id=run_id, timeout=0).payload == final
+    current = workspace.reader.wait(request_id="zero", run_id=run_id, timeout=0).payload
+    assert current["observed_at"] is not None
+    assert current["deadline_reached"] is final["deadline_reached"] is False
+    assert {key: val for key, val in current.items() if key != "observed_at"} == {
+        key: val for key, val in final.items() if key != "observed_at"
+    }
     with rejected("request_conflict"):
         workspace.store.wait(request_id="zero", run_id=run_id, timeout=10)
     assert _query(workspace.directory, "SELECT request_id, operation, arguments FROM requests ORDER BY request_id") == entries
@@ -127,7 +136,8 @@ def test_replay_of_live_checkpoint_receipt_after_deletion(workspace):
 
     for arguments in [
         {"link_kind": "continuation", "origin_run_id": run_id, "link_checkpoint_id": checkpoint_id},
-        {"link_kind": "initialization", "link_checkpoint_id": checkpoint_id},
+        {"link_kind": "initialization",
+         "initialization_inputs": [{"checkpoint_id": checkpoint_id, "component_name": "model"}]},
         {"plan": "evaluate", "components": [evaluator("measure")],
          "evaluation_input": inputs("checkpoint", input_checkpoint_id=checkpoint_id)},
     ]:
@@ -145,12 +155,13 @@ def test_retry_without_state_and_wrong_origin_follow_run_relations(workspace):
     assert relationship["origin_run_id"] == failed
     assert relationship["link_kind"] is None
     assert relationship["link_checkpoint_id"] is None
-    assert relationship["initial_components"] == []
+    assert relationship["initialization_inputs"] == []
+    initialization_inputs = [{"checkpoint_id": workspace.checkpoint(failed), "component_name": "model"}]
 
     for fields in (
         {"origin_run_id": retry},
         {"origin_run_id": failed, "link_kind": "continuation", "link_checkpoint_id": workspace.checkpoint(retry)},
-        {"origin_run_id": retry, "link_kind": "initialization", "link_checkpoint_id": workspace.checkpoint(failed)},
+        {"origin_run_id": retry, "link_kind": "initialization", "initialization_inputs": initialization_inputs},
         {"origin_run_id": failed, "plan": "evaluate", "components": [evaluator("measure")],
          "evaluation_input": inputs("checkpoint", input_checkpoint_id=workspace.checkpoint(retry))},
     ):
@@ -160,9 +171,9 @@ def test_retry_without_state_and_wrong_origin_follow_run_relations(workspace):
                                 link_checkpoint_id=workspace.checkpoint(failed))
     workspace.wait(continued)
     assert workspace.log(continued, "linked_state") == b"checkpoint state"
-    initialized = workspace.start(link_kind="initialization", link_checkpoint_id=workspace.checkpoint(failed))
+    initialized = workspace.start(link_kind="initialization", initialization_inputs=initialization_inputs)
     workspace.wait(initialized)
-    assert json.loads(workspace.log(initialized, "link"))["initial_components"] == []
+    assert json.loads(workspace.log(initialized, "link"))["initialization_inputs"] == initialization_inputs
     assert len(workspace.reader.read(record="runs").payload["runs"]) == 4
 
 
@@ -175,6 +186,7 @@ def test_copy_keeps_project_facts_receipts_and_retained_blobs(workspace):
     checkpoint_id = workspace.checkpoint(run_id)
     [evaluation] = workspace.reader.read(record="evaluations", run_id=run_id).payload["evaluations"]
     evaluation_id = evaluation["evaluation_id"]
+    call = workspace.reader.read(record="evaluation_calls", run_id=run_id).payload["evaluation_calls"][0]
     old = workspace.store.read(record="checkpoint", checkpoint_id=checkpoint_id, request_id="snapshot")
     digest = old.payload["state_digest"]
     workspace.store.delete_checkpoint_state(checkpoint_id=checkpoint_id, request_id="delete")
@@ -202,6 +214,8 @@ def test_copy_keeps_project_facts_receipts_and_retained_blobs(workspace):
         {"record": "usage", "run_id": run_id, "process": 0, "position": 2},
         {"record": "evaluations", "run_id": run_id},
         {"record": "evaluation", "evaluation_id": evaluation_id},
+        {"record": "evaluation_calls", "run_id": run_id, "limit": 1},
+        {"record": "evaluation_call", "evaluation_call_id": call["evaluation_call_id"]},
         {"record": "evaluation_blob", "evaluation_id": evaluation_id, "name": "echo/measure"},
         {"record": "measurement", "evaluation_id": evaluation_id, "version_id": "recipe/1", "sample_id": "alpha"},
         {"record": "versions"},

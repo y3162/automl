@@ -15,12 +15,12 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from automl.experiment import Error, Store, lifecycle
-from automl.experiment.lifecycle import active_workspace
+from automl.experiment.database import Database
 from automl.paths import store_work_directory
 
 
 _COMPONENT_SOURCE = """
-from pathlib import Path
+from hashlib import sha256
 import time
 from automl import runtime
 
@@ -51,10 +51,24 @@ class Train:
     def run(self, components):
         link = runtime.link()
         if link:
-            saved = runtime.read("checkpoint", checkpoint_id=link["link_checkpoint_id"])
-            assert saved.blobs[saved.payload["state_digest"]] == b"checkpoint"
-        if self.settings.get("corpus"):
-            runtime.record_log("corpus", Path(self.settings["corpus"]).read_bytes())
+            if link["link_kind"] == "initialization":
+                checkpoints = {item["checkpoint_id"] for item in link["initialization_inputs"]}
+            else:
+                checkpoints = {link["link_checkpoint_id"]}
+            for checkpoint in checkpoints:
+                saved = runtime.read("checkpoint", checkpoint_id=checkpoint)
+                assert saved.blobs[saved.payload["state_digest"]] == b"checkpoint"
+        if corpus_id := self.settings.get("corpus_id"):
+            content = runtime.external_corpus(corpus_id).read_bytes()
+            runtime.record_log("corpus", content)
+            runtime.register_version("data", {
+                "version_id": "retained-external",
+                "kind": "bytes",
+                "version_inputs": [{"ordinal": 0, "kind": "corpus", "corpus_id": corpus_id,
+                                    "corpus_digest": sha256(content).hexdigest()}],
+                "samples": [{"sample_id": "file", "split": "test", "content": content,
+                             "sample_inputs": [{"input_ordinal": 0, "external_sample_id": "file"}]}],
+            })
         runtime.record_checkpoint(1, {"step": 1}, b"checkpoint", [])
         if self.settings.get("hold"):
             hold()
@@ -66,6 +80,13 @@ class Evaluate:
 
     def evaluate(self, components):
         pass
+
+
+class RetainedPrediction(Evaluate):
+    def evaluate(self, components):
+        version_id = runtime.evaluation_input()["input_version_id"]
+        sample = runtime.read("sample", version_id=version_id, sample_id="file")
+        runtime.record_log("prediction", sample.blobs[sample.payload["digest"]])
 """
 
 
@@ -96,10 +117,14 @@ def _prediction(content=b"payload", **overrides):
             "split": "test", "content": content, **overrides}
 
 
+def _run_workspace(root, run_id):
+    with Database(root, read_only=True).transaction() as db:
+        launch_id = db.execute("SELECT launch_id FROM runs WHERE id = ?", (run_id,)).fetchone()[0]
+    return lifecycle.launch_workspace(root, run_id, launch_id)
+
+
 def _await_writer_exit(root, run_id):
-    workspace = active_workspace(root, run_id)
-    if workspace is None:
-        return
+    workspace = _run_workspace(root, run_id)
     try:
         live = (workspace / "writer.json").open("r+b")
     except FileNotFoundError:
@@ -189,7 +214,8 @@ def _receipt(root, request_id):
     ({"plan": "evaluate", "components": _evaluators(), "origin_run_id": 1, "prediction": _prediction()},
      "invalid_request"),
     ({"plan": "evaluate", "components": _evaluators(), "prediction": _prediction(),
-      "link_kind": "initialization", "link_checkpoint_id": 1}, "invalid_request"),
+      "link_kind": "initialization", "initialization_inputs": [{"checkpoint_id": 1, "component_name": "predictions"}]},
+     "invalid_request"),
     ({"plan": "evaluate", "components": _evaluators(), "prediction": _prediction(component_name="measure")},
      "invalid_request"),
     ({"plan": "evaluate", "components": _evaluators(), "prediction": _prediction(b"x", digest="unexpected")},
@@ -202,9 +228,15 @@ def _receipt(root, request_id):
     ({"link_checkpoint_id": 1}, "invalid_request"),
     ({"link_kind": "unknown", "link_checkpoint_id": 1}, "invalid_request"),
     ({"link_kind": "continuation", "link_checkpoint_id": 1}, "invalid_request"),
-    ({"initial_components": ["model"]}, "invalid_request"),
-    ({"initial_components": ["model", "model"]}, "invalid_request"),
-    ({"initial_components": ["missing"]}, "invalid_request"),
+    ({"initialization_inputs": [{"checkpoint_id": 1, "component_name": "model"}]}, "invalid_request"),
+    ({"link_kind": "initialization"}, "invalid_request"),
+    ({"link_kind": "initialization", "initialization_inputs": [
+        {"checkpoint_id": 1, "component_name": "model"}, {"checkpoint_id": 1, "component_name": "model"},
+    ]}, "invalid_request"),
+    ({"link_kind": "initialization", "initialization_inputs": [{"checkpoint_id": 1, "component_name": "missing"}]},
+     "invalid_request"),
+    ({"link_kind": "initialization", "origin_run_id": 1,
+      "initialization_inputs": [{"checkpoint_id": 1, "component_name": "model"}]}, "invalid_request"),
     ({"external_corpora": [{"corpus_id": "external", "path": "/absolute"}]}, "invalid_request"),
     ({"origin_run_id": 1}, "not_found"),
     ({"origin_run_id": True}, "invalid_request"),
@@ -252,13 +284,18 @@ def test_first_start_with_store_inside_src_excludes_its_staging_database():
 def test_corpus_resolution_retry_and_start_receipt(project_store):
     project, root, _, reader = project_store
     fields = {
-        "components": _training(corpus="data/z"),
+        "components": _training(corpus_id="z-label"),
         "external_corpora": [
-            {"corpus_id": "z-label", "path": "data/z"},
+            {"corpus_id": "z-label", "path": "data/a"},
             {"corpus_id": "a-label", "path": "data/z"},
-            {"corpus_id": "a-label", "path": "data/a"},
         ],
     }
+    with pytest.raises(Error, match="must have one declared path") as ambiguous:
+        _start(project_store, "corpus", **fields | {"external_corpora": [
+            *fields["external_corpora"], {"corpus_id": "z-label", "path": "data/z"},
+        ]})
+    assert ambiguous.value.code == "invalid_request"
+    assert not (root / "store.sqlite").exists()
     with pytest.raises(Error) as missing:
         _start(project_store, "corpus", **fields)
     assert missing.value.code == "invalid_config"
@@ -266,9 +303,11 @@ def test_corpus_resolution_retry_and_start_receipt(project_store):
 
     corpus = project.parent / "original"
     corpus.write_bytes(b"external bytes")
+    other = project.parent / "other"
+    other.write_bytes(b"unrelated bytes")
     (project / "data").mkdir()
-    for name in ("a", "z"):
-        (project / "data" / name).symlink_to(corpus)
+    (project / "data/a").symlink_to(corpus)
+    (project / "data/z").symlink_to(other)
     run_id = _start(project_store, "corpus", **fields)
     _wait(project_store, run_id, "succeeded")
     log = next(row for row in reader.read(record="logs", run_id=run_id).payload["logs"]
@@ -278,25 +317,43 @@ def test_corpus_resolution_retry_and_start_receipt(project_store):
     receipt = _receipt(root, "corpus")
     assert receipt == {
         "plan": "train", "origin_run_id": None, "link_kind": None, "link_checkpoint_id": None,
-        "initial_components": [], "evaluation_input": None, "prediction": None,
+        "initialization_inputs": [], "evaluation_input": None, "prediction": None,
         "components": [
             {**component, "settings": component.get("settings", {})}
             for component in reversed(fields["components"])
         ],
         "external_corpora": list(reversed(fields["external_corpora"])),
     }
+    record = reader.read(record="run", run_id=run_id).payload
+    assert record["start_request_id"] == "corpus"
+    assert record["external_corpora"] == receipt["external_corpora"]
+    assert record["accepted_evaluation_input"] is None
     again = _start(project_store, "corpus", project_root=project / "no-source", **{
         field: list(reversed(entries)) for field, entries in fields.items()
     })
     assert again == run_id
     assert [row["run_id"] for row in reader.read(record="runs").payload["runs"]] == [run_id]
 
+    # The retained sample remains usable after the original external mount is removed.
+    (project / "data/a").unlink()
+    corpus.unlink()
+    evaluation_id = _start(
+        project_store, "retained-read", plan="evaluate",
+        components=[_component("read_prediction", "evaluator", "RetainedPrediction")],
+        evaluation_input={"input_kind": "prediction", "input_version_id": "retained-external"},
+    )
+    _wait(project_store, evaluation_id, "succeeded")
+    log = next(row for row in reader.read(record="logs", run_id=evaluation_id).payload["logs"]
+               if row["name"] == "prediction")
+    assert reader.read(record="log", log_id=log["log_id"]).blobs == {log["digest"]: b"external bytes"}
+    assert reader.read(record="run", run_id=evaluation_id).payload["external_corpora"] == []
+
 
 def test_writer_readiness_failure_rolls_back_prediction_and_receipt(project_store, monkeypatch):
     _, root, writer, reader = project_store
     fields = {"plan": "evaluate", "components": _evaluators(), "prediction": _prediction()}
 
-    def unavailable(database, run_id, request_id, corpora):
+    def unavailable(database, run_id, request_id, corpora, launch_id):
         raise Error("invalid_config", "The detached writer did not record its liveness.")
 
     with monkeypatch.context() as changed:
@@ -326,29 +383,28 @@ def test_start_accepts_python_current_directory(project_store, monkeypatch):
     _wait(project_store, run_id, "succeeded")
 
 
-def test_initialization_records_implicit_and_explicit_origins(project_store):
+def test_initialization_records_checkpoint_to_component_inputs(project_store):
     _, root, writer, _ = project_store
     first = _start(project_store, "first")
     _wait(project_store, first, "succeeded")
     checkpoint_id = _checkpoint(project_store, first)["checkpoint_id"]
-    initialized = _start(project_store, "initialization", link_kind="initialization",
-                         link_checkpoint_id=checkpoint_id, initial_components=["model", "data"])
+    inputs = [{"checkpoint_id": checkpoint_id, "component_name": name} for name in ("model", "data")]
+    initialized = _start(project_store, "initialization", link_kind="initialization", initialization_inputs=inputs)
     _wait(project_store, initialized, "succeeded")
     record = _run(project_store, initialized)
     assert (record["origin_run_id"], record["link_kind"], record["link_checkpoint_id"]) == (
-        first, "initialization", checkpoint_id,
+        None, "initialization", None,
     )
-    assert [row["component_name"] for row in record["initial_components"]] == ["data", "model"]
-    assert _receipt(root, "initialization")["origin_run_id"] is None
-    assert _receipt(root, "initialization")["initial_components"] == ["data", "model"]
+    ordered = inputs[::-1]
+    relationship = [{"run_id": initialized, **item} for item in ordered]
+    assert record["initialization_inputs"] == relationship
+    assert _receipt(root, "initialization")["initialization_inputs"] == ordered
     assert _start(project_store, "initialization", link_kind="initialization",
-                  link_checkpoint_id=checkpoint_id, initial_components=["data", "model"]) == initialized
-    explicit = _start(project_store, "explicit-origin", origin_run_id=first,
-                      link_kind="initialization", link_checkpoint_id=checkpoint_id)
-    _wait(project_store, explicit, "succeeded")
-    assert _run(project_store, explicit)["origin_run_id"] == first
+                  initialization_inputs=ordered) == initialized
     writer.delete_checkpoint_state(request_id="delete", checkpoint_id=checkpoint_id)
-    assert _run(project_store, explicit)["link_checkpoint_id"] == checkpoint_id
+    assert _run(project_store, initialized)["initialization_inputs"] == relationship
+    assert _start(project_store, "initialization", link_kind="initialization",
+                  initialization_inputs=ordered) == initialized
 
 
 def test_retry_without_checkpoint_requires_active_origin_to_finish(project_store):
@@ -375,30 +431,27 @@ def test_continuation_keeps_occupancy_until_liveness_can_be_confirmed(project_st
         # inconclusive evidence while another continuation is requested.
         changed.setattr(lifecycle, "launch_writer", lambda *args: None)
         interrupted = _start(project_store, "lost-writer", **fields)
-    directory = lifecycle.run_directory(root, interrupted)
-    workspace = directory / "writer-test"
+    workspace = _run_workspace(root, interrupted)
     workspace.mkdir(parents=True)
     live = workspace / "writer.json"
-    live.touch()
-    try:
-        with pytest.raises(Error) as missing:
-            _start(project_store, "retry", **fields)
-        assert missing.value.code == "continuation_busy"
+    with pytest.raises(Error) as missing:
+        _start(project_store, "retry", **fields)
+    assert missing.value.code == "continuation_busy"
 
-        (directory / "current").write_text(workspace.name, encoding="ascii")
-        with pytest.raises(Error) as incomplete:
+    live.touch()
+    with pytest.raises(Error) as incomplete:
+        _start(project_store, "retry", **fields)
+    assert incomplete.value.code == "continuation_busy"
+    with live.open("r+b") as lock, lifecycle.open_workspace(workspace) as directory_fd:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        identity = lifecycle.liveness_identity(root, interrupted, workspace.name, directory_fd, lock)
+        lock.write(json.dumps({**identity, "pid": 123}).encode("ascii"))
+        lock.flush()
+        with pytest.raises(Error) as held:
             _start(project_store, "retry", **fields)
-        assert incomplete.value.code == "continuation_busy"
-        live.write_text('{"pid":123}', encoding="ascii")
-        with live.open("r+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
-            with pytest.raises(Error) as held:
-                _start(project_store, "retry", **fields)
-            assert held.value.code == "continuation_busy"
-            assert _receipt(root, "retry") is None
-            assert reader.status(run_id=interrupted).payload["state"] == "accepted"
-    finally:
-        (directory / "current").write_text(workspace.name, encoding="ascii")
+        assert held.value.code == "continuation_busy"
+        assert _receipt(root, "retry") is None
+        assert reader.status(run_id=interrupted).payload["state"] == "accepted"
 
     retry = _start(project_store, "retry", **fields)
     _wait(project_store, retry, "succeeded")
@@ -470,6 +523,7 @@ def test_prediction_import_replay_and_conflicts(project_store):
         "input_kind": "prediction", "input_checkpoint_id": None, "input_version_id": "v",
         "input_measurement_evaluation_id": None, "input_measurement_version_id": None,
         "input_measurement_sample_id": None,
+        "input_blob_evaluation_id": None, "input_blob_name": None,
     }
     assert _receipt(root, "use-version") is None
     explicit = _start(project_store, "use-version", evaluation_input={

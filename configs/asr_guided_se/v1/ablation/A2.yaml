@@ -15,7 +15,6 @@ components:
     class_name: methods.asr_guided_se.v1.data.VoiceBankPairs
     settings:
       sha256: b0d4e0bc29a3cbe3a951d07bb29a96c9b872a69ed9c647abf273d5c0c1b6f98c
-      corpus: data/corpora
       recipe: recipes/voicebank_demand_snr_shift_v1.jsonl
       snr_shift_db: -15
   - name: wave_crop

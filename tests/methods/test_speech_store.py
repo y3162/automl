@@ -3,17 +3,20 @@
 import hashlib
 import json
 import shutil
+import time
 from copy import deepcopy
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import pytest
 import soundfile as sf
+import torch
+
+from speech_numeric_assertions import assert_finite, assert_finite_close
 
 from automl.experiment import Store
 from automl.paths import store_work_directory
-from methods.asr_guided_se.v1.model import load_tensors
+from methods.asr_guided_se.v1.model import SpeechEnhancementModel, load_tensors
 
 
 _SOURCE = Path(__file__).resolve().parents[2]
@@ -75,7 +78,7 @@ def speech_project(tmp_path, monkeypatch):
 
     config = {"plan": "train_then_evaluate", "external_corpora": corpora, "components": [
         component("dataset", "data", _PREFIX + ".data.VoiceBankPairs",
-                  recipe="recipes/fixture.jsonl", snr_shift_db=-3, corpus="data/corpora"),
+                  recipe="recipes/fixture.jsonl", snr_shift_db=-3),
         component("wave_crop", "transform", _PREFIX + ".data.WaveCrop", window=2048, seed=7),
         component("model", "model", "speech_fixture.FixedTextModel", architecture={
             "hid_feature": 4, "num_tfmamba": 0, "mrd_channels": 3, "cqt_channels": 4, "cqt_hops": [128],
@@ -89,24 +92,12 @@ def speech_project(tmp_path, monkeypatch):
     return project, config, sources
 
 
-@pytest.fixture
-def store_directory():
-    parent = _SOURCE / "data/mock/store"
-    parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=parent, prefix="speech-store-") as directory:
-        root = Path(directory)
-        try:
-            yield root
-        finally:
-            shutil.rmtree(store_work_directory(root), ignore_errors=True)
-
-
-def _run(directory, project, request_id, config):
+def _run(directory, project, request_id, config, *, expected="succeeded"):
     store = Store(directory)
     run_id = store.start(project_root=project, request_id=request_id, **config).payload["run_id"]
     status = store.wait(run_id=run_id, request_id=request_id + "-wait", timeout=90).payload
     reading = Store(directory, read_only=True)
-    if status["state"] != "succeeded":
+    if status["state"] != expected:
         logs = reading.read(record="logs", run_id=run_id).payload["logs"]
         stderr = next((log for log in logs if log["name"] == "stderr"), None)
         detail = reading.read(record="log", log_id=stderr["log_id"]).blobs[stderr["digest"]] if stderr else None
@@ -114,8 +105,9 @@ def _run(directory, project, request_id, config):
     return run_id, status
 
 
-def _checkpoint(store, run):
-    checkpoint, = store.read(record="checkpoints", run_id=run).payload["checkpoints"]
+def _checkpoint(store, run, *, step=None):
+    checkpoints = store.read(record="checkpoints", run_id=run).payload["checkpoints"]
+    checkpoint, = (point for point in checkpoints if step is None or point["progress"]["step"] == step)
     return store.read(record="checkpoint", checkpoint_id=checkpoint["checkpoint_id"])
 
 
@@ -126,7 +118,186 @@ def _optimizer_step(checkpoint):
     return max(steps)
 
 
-def test_speech_store_records_samples_and_measures_the_selected_checkpoint(speech_project, store_directory):
+def _train_only(config, *, trainer_class=None, **settings):
+    training = deepcopy(config)
+    training["plan"] = "train"
+    training["components"] = [item for item in training["components"] if item["role"] != "evaluator"]
+    trainer = next(item for item in training["components"] if item["role"] == "trainer")
+    if trainer_class is not None:
+        trainer["class_name"] = trainer_class
+    trainer["settings"] |= {"evaluators": None, "selection_metric": None, **settings}
+    return training
+
+
+def _continue(config, origin, checkpoint):
+    return {**config, "origin_run_id": origin, "link_kind": "continuation",
+            "link_checkpoint_id": checkpoint.payload["checkpoint_id"]}
+
+
+def _states(checkpoint):
+    snapshot = load_tensors(checkpoint.blobs[checkpoint.payload["state_digest"]])
+    return load_tensors(snapshot["model"]), load_tensors(snapshot["training"])
+
+
+def _read_log(reader, run, name):
+    logs = reader.read(record="logs", run_id=run).payload["logs"]
+    log, = (item for item in logs if item["name"] == name)
+    return json.loads(reader.read(record="log", log_id=log["log_id"]).blobs[log["digest"]])
+
+
+def test_speech_continuation_finishes_original_order_after_stop_and_seed_change(speech_project, store_directory):
+    project, config, _ = speech_project
+    recipe = project / "recipes/fixture.jsonl"
+    row = json.loads(recipe.read_text().splitlines()[0])
+    with recipe.open("a") as stream:
+        stream.write(json.dumps({**row, "id": "train-c", "noise_gain": 1.5}) + "\n")
+    with (project / "src/speech_fixture.py").open("a") as stream:
+        stream.write("""
+
+import time
+from automl import runtime
+from methods.asr_guided_se.v1.trainer import GuidedSEMambaPPTrainer
+
+
+class PauseAfterUpdate(GuidedSEMambaPPTrainer):
+    def _step(self, cropped, update):
+        metrics = super()._step(cropped, update)
+        runtime.record_log("pause_after_update", b"{}")
+        until = time.monotonic() + 60
+        while not runtime.stop_requested():
+            if time.monotonic() >= until:
+                raise TimeoutError("The test did not request a stop")
+            time.sleep(.01)
+        return metrics
+""")
+    project_config = _train_only(config, seed=1, batch_size=2, epochs=2, max_steps=3)
+    reference, _ = _run(store_directory, project, "continuous", project_config)
+
+    store = Store(store_directory)
+    reader = Store(store_directory, read_only=True)
+    first = store.start(
+        project_root=project, request_id="start-to-stop",
+        **_train_only(config, trainer_class="speech_fixture.PauseAfterUpdate", seed=1, batch_size=2),
+    ).payload["run_id"]
+    until = time.monotonic() + 90
+    while True:
+        if any(log["name"] == "pause_after_update" for log in reader.read(record="logs", run_id=first).payload["logs"]):
+            break
+        state = reader.status(run_id=first).payload["state"]
+        assert state in {"accepted", "running"} and time.monotonic() < until
+        time.sleep(.05)
+    store.stop(run_id=first, request_id="stop-after-update")
+    assert store.wait(run_id=first, request_id="stopped", timeout=30).payload["state"] == "interrupted"
+    point = _checkpoint(reader, first)
+    assert point.payload["progress"] == {"epoch": 0, "offset": 2, "step": 1}
+
+    resumed, _ = _run(store_directory, project, "changed-shuffle-seed", _continue(
+        _train_only(config, seed=7, batch_size=2, epochs=2, max_steps=3), first, point,
+    ))
+
+    def used(run, epoch):
+        return [usage["sample_id"] for usage in reader.read(record="usages", run_id=run).payload["usages"]
+                if usage["conditions"]["epoch"] == epoch]
+
+    original_order = used(reference, 0)
+    assert len(original_order) == 3 and set(original_order) == {"train-a", "train-b", "train-c"}
+    assert _states(point)[1]["epoch_order"] == original_order
+    assert used(first, 0) + used(resumed, 0) == original_order
+    # The second epoch starts with a different batch order under seed 7.
+    assert used(reference, 1) == ["train-a", "train-b"]
+    assert used(resumed, 1) == ["train-b", "train-a"]
+    old_end = _checkpoint(reader, reference, step=2)
+    new_end = _checkpoint(reader, resumed, step=2)
+    assert new_end.payload["state_digest"] == old_end.payload["state_digest"]
+    assert _states(new_end)[1]["epoch_order"] is None
+
+
+def test_speech_continuation_learning_rate_override_keeps_adamw_history(speech_project, store_directory):
+    project, config, _ = speech_project
+    reader = Store(store_directory, read_only=True)
+    first, _ = _run(store_directory, project, "lr-origin", _train_only(config, max_steps=1, gamma=.8))
+    point = _checkpoint(reader, first)
+    restored, _ = _run(store_directory, project, "lr-restore", _continue(
+        _train_only(config, learning_rate=.02, gamma=.5), first, point,
+    ))
+    changed, _ = _run(store_directory, project, "lr-override", _continue(
+        _train_only(config, learning_rate=.02, gamma=.5, resume_lr="override"), first, point,
+    ))
+    original_model, original = _states(point)
+    restored_model, saved = _states(_checkpoint(reader, restored))
+    changed_model, effective = _states(_checkpoint(reader, changed))
+    for run, policy, rate, gamma in ((restored, "restore", .0002, .8), (changed, "override", .02, .5)):
+        expected = {name: {"learning_rates": [rate], "gamma": gamma} for name in ("generator", "discriminators")}
+        assert _read_log(reader, run, "training_conditions") == {"resume_lr": policy, "optimizer_settings": expected}
+        assert _read_log(reader, run, "training_progress-2")["optimizer_settings"] == expected
+    for optimizer_key, scheduler_key in (("optim_g", "scheduler_g"), ("optim_d", "scheduler_d")):
+        for state, rate, gamma in ((saved, .0002, .8), (effective, .02, .5)):
+            assert state[optimizer_key]["param_groups"][0]["lr"] == rate * gamma
+            assert state[scheduler_key]["gamma"] == gamma
+            assert state[scheduler_key]["_last_lr"] == [rate * gamma]
+            assert state[scheduler_key]["last_epoch"] == original[scheduler_key]["last_epoch"] + 1
+            assert max(entry["step"].item() for entry in state[optimizer_key]["state"].values()) == 2
+
+    # The discriminator updates first with the same inputs and starting model.
+    # Its moments therefore agree after both continuations despite different rates.
+    assert_finite_close(effective["optim_d"]["state"], saved["optim_d"]["state"], rtol=0, atol=0)
+
+    settings = next(item["settings"] for item in config["components"] if item["role"] == "model")
+    model = SpeechEnhancementModel(settings)
+    parameter_name, _ = next(iter(model.mrd.named_parameters()))
+    group = effective["optim_d"]["param_groups"][0]
+    moment = effective["optim_d"]["state"][group["params"][0]]
+    start = original_model["mrd"][parameter_name].double()
+    beta1, beta2 = group["betas"]
+    step = moment["step"].item()
+    numerator = moment["exp_avg"].double() / (1 - beta1**step)
+    denominator = (moment["exp_avg_sq"].double() / (1 - beta2**step)).sqrt() + group["eps"]
+    expected_weight = start * (1 - .02 * group["weight_decay"]) - .02 * numerator / denominator
+    actual_weight = changed_model["mrd"][parameter_name].double()
+    assert_finite_close(actual_weight, expected_weight, atol=5e-8, rtol=2e-6)
+    assert not torch.equal(actual_weight, restored_model["mrd"][parameter_name].double())
+
+
+def test_speech_store_refuses_checkpoint_after_scheduler_overflow(speech_project, store_directory):
+    project, config, _ = speech_project
+    run, status = _run(store_directory, project, "scheduler-overflow", _train_only(
+        config, learning_rate=2., gamma=1.79e308, grad_clip=.5, save_every=1,
+    ), expected="failed")
+    assert "Non-finite checkpoint value training.scheduler_g._last_lr[0]" in status["stages"][0]["reason"]
+    reader = Store(store_directory, read_only=True)
+    point = _checkpoint(reader, run)
+    assert point.payload["progress"] == {"epoch": 0, "offset": 1, "step": 1}
+    assert _optimizer_step(point) == 1
+    assert_finite(_states(point)[1]["optim_g"]["param_groups"][0]["lr"])
+    recovered, _ = _run(store_directory, project, "recover-before-overflow", _continue(
+        _train_only(config, gamma=.8, resume_lr="override"), run, point,
+    ))
+    assert _optimizer_step(_checkpoint(reader, recovered)) == 2
+
+
+def test_speech_store_refuses_overflowing_adamw_moments(speech_project, store_directory):
+    project, config, _ = speech_project
+    with (project / "src/speech_fixture.py").open("a") as stream:
+        stream.write("""
+
+from methods.asr_guided_se.v1.trainer import GuidedSEMambaPPTrainer
+
+
+class LargeGradientTrainer(GuidedSEMambaPPTrainer):
+    def _build_update(self, model, *args, **kwargs):
+        next(model.generator.parameters()).register_hook(lambda gradient: gradient.new_full(gradient.shape, 1e30))
+        return super()._build_update(model, *args, **kwargs)
+""")
+    run, status = _run(store_directory, project, "moment-overflow", _train_only(
+        config, trainer_class="speech_fixture.LargeGradientTrainer", batch_size=2,
+    ), expected="failed")
+    assert "Non-finite checkpoint tensor training.optim_g.state" in status["stages"][0]["reason"]
+    assert ".exp_avg_sq" in status["stages"][0]["reason"]
+    reader = Store(store_directory, read_only=True)
+    assert reader.read(record="checkpoints", run_id=run).payload["checkpoints"] == []
+
+
+def test_speech_store_records_samples_and_measures_the_selected_checkpoint(speech_project, store_directory, request):
     project, config, sources = speech_project
     reader = Store(store_directory, read_only=True)
     run, status = _run(store_directory, project, "train-and-evaluate", config)
@@ -147,8 +318,8 @@ def test_speech_store_records_samples_and_measures_the_selected_checkpoint(speec
     version_id = usages[0]["version_id"]
     version = reader.read(record="version", version_id=version_id).payload
     assert version["kind"] == "recipe"
-    assert version["recipe"]["generation"]["snr_shift_db"] == -3
-    assert version["criteria"]["manifest_sha256"] == version_id
+    assert {row["snr_shift_db"] for row in version["recipe"]["pairs"]} == {-3}
+    assert version["criteria"] == {"source_checksums": "sha256", "sample_rate": 16000}
     inputs = {item["corpus_id"]: item for item in version["version_inputs"]}
     for kind, corpus_id in (("speech", "vctk_0_80"), ("noise", "babble")):
         files = json.dumps({"clip.wav": sources[kind]["sha256"]}, separators=(",", ":")).encode()
@@ -180,10 +351,23 @@ def test_speech_store_records_samples_and_measures_the_selected_checkpoint(speec
         trainer["settings"] |= {"evaluators": None, **settings}
         return training
 
+    moved_recipe = "recipes/relocated.jsonl"
+    shutil.copyfile(project / "recipes/fixture.jsonl", project / moved_recipe)
+    continuation = train_config(epochs=2, max_steps=3)
+    continuation["components"][0]["settings"]["recipe"] = moved_recipe
     resumed, _ = _run(store_directory, project, "continue", {
-        **train_config(epochs=2, max_steps=3),
+        **continuation,
         "origin_run_id": run, "link_kind": "continuation", "link_checkpoint_id": checkpoint_id,
     })
+    used, = reader.read(record="usages", run_id=resumed).payload["usages"]
+    assert used["version_id"] == version_id
+    logs = reader.read(record="logs", run_id=resumed).payload["logs"]
+    manifest_log_id = next(item["log_id"] for item in logs if item["name"] == "dataset-input-dataset")
+    manifest_log = reader.read(record="log", log_id=manifest_log_id)
+    logged_input = json.loads(manifest_log.blobs[manifest_log.payload["digest"]])
+    assert (logged_input["kind"], logged_input["path"], logged_input["version_id"]) == (
+        "snr_recipe", moved_recipe, version_id,
+    )
     next_checkpoint = _checkpoint(reader, resumed)
     assert next_checkpoint.payload["progress"] == {"step": 3, "epoch": 1, "offset": 1}
     assert next_checkpoint.payload["checkpoint_extents"][0]["end_position"] == 1
@@ -191,7 +375,9 @@ def test_speech_store_records_samples_and_measures_the_selected_checkpoint(speec
 
     initialized, _ = _run(store_directory, project, "initialize", {
         **train_config(max_steps=1),
-        "link_kind": "initialization", "link_checkpoint_id": checkpoint_id, "initial_components": ["model"],
+        "link_kind": "initialization", "initialization_inputs": [
+            {"checkpoint_id": checkpoint_id, "component_name": "model"},
+        ],
     })
     new_checkpoint = _checkpoint(reader, initialized)
     assert new_checkpoint.payload["progress"] == {"step": 1, "epoch": 0, "offset": 1}
@@ -200,15 +386,17 @@ def test_speech_store_records_samples_and_measures_the_selected_checkpoint(speec
     # Transfer the authoritative files, then evaluate from the saved recipe with
     # no generated manifest or project recipe file.
     copied = store_directory / "copy"
+    request.addfinalizer(lambda: shutil.rmtree(store_work_directory(copied), ignore_errors=True))
     copied.mkdir()
     shutil.copyfile(store_directory / "store.sqlite", copied / "store.sqlite")
     shutil.copytree(store_directory / "blobs", copied / "blobs")
     (project / "recipes/fixture.jsonl").unlink()
+    (project / moved_recipe).unlink()
     evaluation_only = deepcopy(config)
     evaluation_only["plan"] = "evaluate"
     evaluation_only["evaluation_input"] = {"input_kind": "checkpoint", "input_checkpoint_id": checkpoint_id}
     evaluation_only["components"] = [item for item in evaluation_only["components"] if item["role"] != "trainer"]
-    evaluation_only["components"][0]["settings"] = {"version_id": version_id, "corpus": "data/corpora"}
+    evaluation_only["components"][0]["settings"] = {"version_id": version_id}
     copied_run, _ = _run(copied, project, "evaluate-from-recipe", evaluation_only)
     copied_reader = Store(copied, read_only=True)
     latest, = copied_reader.read(record="evaluations", run_id=copied_run).payload["evaluations"]
@@ -237,3 +425,155 @@ def test_speech_store_uses_the_selection_policy_for_a_partial_epoch(speech_proje
         final, = evaluations
         assert final["input_checkpoint_id"] == checkpoint["checkpoint_id"]
         assert "evaluators" in names
+
+
+def test_public_wer_accepts_short_and_silent_audio_and_keeps_only_completed_measurements(
+    speech_project, store_directory,
+):
+    project, original, _ = speech_project
+    training = deepcopy(original)
+    training["plan"] = "train"
+    training["components"] = [item for item in training["components"] if item["role"] != "evaluator"]
+    trainer = next(item for item in training["components"] if item["role"] == "trainer")
+    trainer["settings"].pop("evaluators")
+    trainer["settings"].update(max_steps=1, selection_metric=None)
+    trained, _ = _run(store_directory, project, "waveform-training", training)
+    checkpoint_id = _checkpoint(Store(store_directory, read_only=True), trained).payload["checkpoint_id"]
+
+    (project / "src/waveform_fixture.py").write_text('''from types import SimpleNamespace
+
+import torch
+
+from speech_fixture import FixedTextModel
+
+
+class BoundaryTextModel(FixedTextModel):
+    def recognize(self, waveform, lengths):
+        assert waveform.shape == (1, lengths.item()) and lengths.item() in (64, 160, 2048)
+        return [SimpleNamespace(text="cat" if torch.any(waveform) else "")]
+
+
+class NonfiniteOutputModel(BoundaryTextModel):
+    def enhance(self, waveform, sample_rate=16000):
+        result = super().enhance(waveform, sample_rate)
+        if waveform.numel() == 2048:
+            return torch.full_like(result, float("inf"))
+        return result
+''')
+    corpus = project.parent / "paired"
+    corpus.mkdir()
+    link = "data/corpora/voicebank_demand"
+    (project / link).symlink_to(corpus, target_is_directory=True)
+    hashes = {}
+    for name, samples in (
+        ("silent", np.zeros(64)), ("short", np.linspace(-0.25, 0.25, 160)),
+        ("normal", np.linspace(-0.25, 0.25, 2048)), ("invalid", np.full(2048, np.nan)),
+    ):
+        path = corpus / f"{name}.wav"
+        sf.write(path, samples, 16000, subtype="FLOAT")
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest = "recipes/waveform-pairs.jsonl"
+    with (project / manifest).open("w") as stream:
+        for sample_id, clean in (("silent", "silent"), ("short", "short"), ("normal", "normal"), ("invalid", "normal")):
+            stream.write(json.dumps(dict(
+                id=sample_id, split="test", transcript="cat", clean=f"{clean}.wav", noisy=f"{sample_id}.wav",
+                clean_sha256=hashes[clean], noisy_sha256=hashes[sample_id],
+            )) + "\n")
+
+    evaluation = deepcopy(original)
+    evaluation["plan"] = "evaluate"
+    evaluation["evaluation_input"] = {"input_kind": "checkpoint", "input_checkpoint_id": checkpoint_id}
+    evaluation["external_corpora"] = [{"corpus_id": "voicebank_demand", "path": link}]
+    evaluation["components"] = [item for item in evaluation["components"] if item["role"] not in ("trainer", "transform")]
+    dataset, model, evaluator = evaluation["components"]
+    dataset["settings"] = {"manifest": manifest}
+
+    store = Store(store_directory)
+    cases = [
+        ("control", 3, "BoundaryTextModel", None, ["silent", "short", "normal"]),
+        ("invalid-wav", None, "BoundaryTextModel", "invalid: Non-finite values in decoded audio",
+         ["silent", "short", "normal"]),
+        ("invalid-enhancement", None, "NonfiniteOutputModel", "normal: Non-finite values in WER enhanced waveform",
+         ["silent", "short"]),
+    ]
+    for case, limit, model_class, reason, measured in cases:
+        model["class_name"] = f"waveform_fixture.{model_class}"
+        evaluator["settings"]["limit"] = limit
+        run = store.start(project_root=project, request_id=case, **evaluation).payload["run_id"]
+        status = store.wait(run_id=run, request_id=case + "-wait", timeout=90).payload
+        reader = Store(store_directory, read_only=True)
+        evaluation_info, = reader.read(record="evaluations", run_id=run).payload["evaluations"]
+        result = reader.read(record="evaluation", evaluation_id=evaluation_info["evaluation_id"]).payload
+        assert {item["sample_id"]: item["value"]["hypothesis"] for item in result["measurements"]} == {
+            sample_id: "" if sample_id == "silent" else "cat" for sample_id in measured
+        }
+        if reason is None:
+            assert status["state"] == "succeeded"
+            aggregate, = result["aggregates"]
+            assert aggregate["value"]["complete"]
+            assert aggregate["value"]["wer"] == 1 / 3
+            assert {item["sample_id"] for item in aggregate["aggregate_inputs"]} == set(measured)
+        else:
+            assert status["state"] == "failed"
+            assert reason in status["stages"][0]["reason"]
+            assert result["aggregates"] == []
+
+
+def test_voicebank_reads_declared_paths_for_new_repeated_and_held_recipes(speech_project, store_directory):
+    project, configuration, _ = speech_project
+    (project / "src/corpus_probe.py").write_text('''
+import hashlib
+import json
+from automl import runtime
+
+
+class Probe:
+    def __init__(self, settings):
+        pass
+
+    def evaluate(self, components):
+        version, dataset = components["dataset"].open_for_run("dataset")
+        sample = dataset.get_sample("test")
+        hashes = [hashlib.sha256(wave.numpy().tobytes()).hexdigest() for wave in sample.data]
+        runtime.record_log("audio", json.dumps({"version": version, "hashes": hashes}).encode())
+''', encoding="utf-8")
+    original = configuration["external_corpora"]
+    alternate = []
+    for entry in original:
+        target = (project / entry["path"]).resolve(strict=True)
+        path = f"data/alternate-{entry['corpus_id']}"
+        (project / path).symlink_to(target, target_is_directory=True)
+        alternate.append({**entry, "path": path})
+    wrong_ids = [{**entry, "corpus_id": "other-" + entry["corpus_id"]} for entry in original]
+    swapped = [{**entry, "path": opposite["path"]} for entry, opposite in zip(original, reversed(original))]
+    store = Store(store_directory)
+    reader = Store(store_directory, read_only=True)
+
+    def probe(key, declarations, *, version=None, error=None):
+        dataset = deepcopy(configuration["components"][0])
+        if version is not None:
+            dataset["settings"] = {"version_id": version}
+        run = store.start(
+            request_id=key, project_root=project, plan="evaluate", external_corpora=declarations,
+            components=[dataset, {"name": "probe", "role": "evaluator", "class_name": "corpus_probe.Probe"}],
+            prediction={"component_name": "dataset", "version_id": "probe-input", "sample_id": "input",
+                        "split": "test", "content": b"input for runtime evaluation"},
+        ).payload["run_id"]
+        status = store.wait(request_id=key + "-wait", run_id=run, timeout=90).payload
+        logs = reader.read(record="logs", run_id=run).payload["logs"]
+        observations = [log for log in logs if log["name"] == "audio"]
+        if error is not None:
+            assert status["state"] == "failed" and error in status["stages"][0]["reason"]
+            assert observations == []
+            return
+        assert status["state"] == "succeeded", status
+        log, = observations
+        return json.loads(reader.read(record="log", log_id=log["log_id"]).blobs[log["digest"]])
+
+    probe("new-with-wrong-ids", wrong_ids, error="must declare corpora")
+    observed = probe("register-on-alternate-paths", alternate)
+    version_id = observed["version"]
+    probe("reregister-with-wrong-ids", wrong_ids, error="must declare corpora")
+    assert probe("read-stored-recipe", original, version=version_id) == observed
+    probe("read-stored-recipe-with-wrong-ids", wrong_ids, version=version_id, error="must declare corpus")
+    probe("read-stored-recipe-with-swapped-paths", swapped, version=version_id, error="Audio checksum mismatch")

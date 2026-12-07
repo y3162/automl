@@ -2,6 +2,7 @@
 
 import json
 import math
+from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 
@@ -14,6 +15,25 @@ from ..store_components import final_evaluators, read_checkpoint, restore_models
 from .evaluation import Accuracy, _prediction_map
 from .model import FlattenImages, MLPClassifier, SoftmaxClassifier
 from .trainer import MiniBatchSGD
+
+
+def _transform_state_mode(settings):
+    mode = settings.pop("transform_state", "checkpoint")
+    if mode not in ("checkpoint", "fresh"):
+        raise ValueError("transform_state must be checkpoint or fresh")
+    return mode
+
+
+@contextmanager
+def _transform_scope(transform, state=None):
+    """Restore the caller's transform state after this procedure."""
+    original = MiniBatchSGD.checkpoint_transform_states({}, transform=transform)
+    try:
+        if state is not None:
+            MiniBatchSGD.restore_transform_states(state, transform=transform)
+        yield original
+    finally:
+        MiniBatchSGD.restore_transform_states(original, transform=transform)
 
 
 class StoreFlattenImages(FlattenImages):
@@ -36,6 +56,7 @@ class StoreMiniBatchSGD(MiniBatchSGD):
     def __init__(self, settings):
         self.final_evaluators = final_evaluators(settings)
         values = {name: value for name, value in settings.items() if name != "final_evaluators"}
+        self.transform_state = _transform_state_mode(values)
         super().__init__(**MiniBatchSGD.resolve_settings(values, Path.cwd()))
 
     def _update_epoch(self, model, transform, samples, version_id, epoch, position):
@@ -54,7 +75,9 @@ class StoreMiniBatchSGD(MiniBatchSGD):
             if not math.isfinite(loss):
                 raise ValueError(f"non-finite MNIST training loss at epoch {epoch}")
             total_loss += loss * len(batch)
-        runtime.record_log(f"training/epoch/{epoch}", json_bytes({"epoch": epoch, "loss": total_loss / len(samples)}))
+        runtime.record_log(f"training/epoch/{epoch}", json_bytes({
+            "epoch": epoch, "loss": total_loss / len(samples), "learning_rate": self.learning_rate,
+        }))
         return position
 
     def run(self, components):
@@ -69,14 +92,26 @@ class StoreMiniBatchSGD(MiniBatchSGD):
             pending = previous["training"]["pending_validation"]
             version_id = previous["training"]["dataset_version"]
 
-        with components["dataset"].open(version_id) as (version_id, dataset):
+        with _transform_scope(transform) as fresh_state, components["dataset"].open(version_id) as (version_id, dataset):
+            if previous is not None and self.transform_state == "checkpoint":
+                self.restore_transform_states(previous["training"], transform=transform)
             samples = list(islice(dataset.iter_samples(split="train"), self.limit))
             if not samples:
                 raise ValueError("empty MNIST training split")
+
+            def save(pending_validation):
+                progress = {"epoch": epoch}
+                training = self.checkpoint_transform_states({
+                    "pending_validation": pending_validation, "dataset_version": version_id,
+                }, transform=transform)
+                # Validate the same state representation a reader will decode.
+                training = json.loads(json_bytes(training))
+                self.restore_transform_states(training, transform=transform)
+                self.validate_resume(training, progress)
+                return save_checkpoint(epoch, progress, models, training, position), training
+
             if epoch == 0:
-                save_checkpoint(0, {"epoch": 0}, models, {
-                    "pending_validation": False, "dataset_version": version_id,
-                }, position)
+                save(False)
             best = None
             while pending or epoch < self.epochs:
                 if runtime.stop_requested():
@@ -85,11 +120,12 @@ class StoreMiniBatchSGD(MiniBatchSGD):
                     epoch += 1
                     position = self._update_epoch(model, transform, samples, version_id, epoch, position)
                 # Each validation measures a checkpoint that already contains the exact trained state.
-                checkpoint = save_checkpoint(epoch, {"epoch": epoch}, models, {
-                    "pending_validation": True, "dataset_version": version_id,
-                }, position)
+                checkpoint, training = save(True)
                 evaluation = runtime.record_evaluation(epoch, checkpoint_id=checkpoint)
-                score = components["validation"].measure(evaluation, version_id, dataset, model, transform)
+                score = runtime.call_evaluator(
+                    "validation", components["validation"].measure_checkpoint,
+                    evaluation, version_id, dataset, model, transform, training, fresh_state=fresh_state,
+                )
                 if best is None or score > best[0]:
                     best = (score, checkpoint)
                 pending = False
@@ -101,16 +137,12 @@ class StoreMiniBatchSGD(MiniBatchSGD):
         return {"checkpoint_id": best[1], "evaluators": self.final_evaluators}
 
 
-def _read_predictions(version_id):
+def _prediction_content(version_id):
     version = runtime.read(record="version", version_id=version_id).payload
     if version["kind"] != "bytes" or len(version["samples"]) != 1:
         raise ValueError("MNIST predictions require one sample containing a JSON object")
     sample = runtime.read(record="sample", version_id=version_id, sample_id=version["samples"][0]["sample_id"])
-    content = sample.blobs[sample.payload["digest"]]
-    predictions = json.loads(content, object_pairs_hook=_prediction_map)
-    if not isinstance(predictions, dict):
-        raise ValueError("MNIST predictions must map sample IDs to digits")
-    return predictions
+    return sample.blobs[sample.payload["digest"]]
 
 
 class StoreAccuracy(Accuracy):
@@ -119,23 +151,40 @@ class StoreAccuracy(Accuracy):
         if type(self.ordinal) is not int:
             raise ValueError("ordinal must be an integer")
         values = {name: value for name, value in settings.items() if name != "ordinal"}
+        self.transform_state = _transform_state_mode(values)
         super().__init__(**Accuracy.resolve_settings(values, Path.cwd()))
+
+    def measure_checkpoint(self, evaluation_id, version_id, dataset, model, transform, training, *, fresh_state=None):
+        state = training if self.transform_state == "checkpoint" else fresh_state
+        with _transform_scope(transform, state):
+            return self.measure(evaluation_id, version_id, dataset, model, transform)
 
     def evaluate(self, components):
         incoming = runtime.evaluation_input()
         evaluation = runtime.record_evaluation(self.ordinal)
-        model, transform, version_id, predictions = None, None, None, None
         if incoming["input_kind"] == "checkpoint":
             model, transform = components["model"], components["transform"]
             state = read_checkpoint(incoming["input_checkpoint_id"])
             restore_models({"model": model}, state)
-            version_id = state["training"]["dataset_version"]
-        elif incoming["input_kind"] == "prediction":
-            predictions = _read_predictions(incoming["input_version_id"])
+            training = state["training"]
+            with components["dataset"].open(training["dataset_version"]) as (version_id, dataset):
+                self.measure_checkpoint(evaluation, version_id, dataset, model, transform, training)
+            return
+        if incoming["input_kind"] == "prediction":
+            content = _prediction_content(incoming["input_version_id"])
+        elif incoming["input_kind"] == "evaluation_blob":
+            output = runtime.read(
+                "evaluation_blob", evaluation_id=incoming["input_blob_evaluation_id"],
+                name=incoming["input_blob_name"],
+            )
+            content = output.blobs[output.payload["digest"]]
         else:
-            raise ValueError("MNIST accuracy requires a checkpoint or a prediction version")
-        with components["dataset"].open(version_id) as (version_id, dataset):
-            self.measure(evaluation, version_id, dataset, model, transform, predictions=predictions)
+            raise ValueError("MNIST accuracy requires a checkpoint or predictions")
+        predictions = json.loads(content, object_pairs_hook=_prediction_map)
+        if not isinstance(predictions, dict):
+            raise ValueError("MNIST predictions must map sample IDs to digits")
+        with components["dataset"].open() as (version_id, dataset):
+            self.measure(evaluation, version_id, dataset, None, None, predictions=predictions)
 
     def measure(self, evaluation_id, version_id, dataset, model, transform, *, predictions=None):
         observed, inputs = {}, []
@@ -144,9 +193,13 @@ class StoreAccuracy(Accuracy):
             if runtime.stop_requested():
                 raise runtime.Interrupted("MNIST classification evaluation stopped")
             sample_id = sample.sample_id
+            conditions = {}
             if predictions is None:
                 features = transform.apply([sample.data])
                 prediction = np.asarray(model.predict(features.data)).item()
+                conditions["transform"] = {
+                    "component": "transform", "position": len(observed) + 1, "reproduction": features.reproduction,
+                }
             elif sample_id in predictions:
                 prediction = predictions[sample_id]
             else:
@@ -156,7 +209,7 @@ class StoreAccuracy(Accuracy):
             label = sample.metadata["label"]
             matched = prediction == label
             runtime.record_measurement(evaluation_id, version_id, sample_id, {
-                "label": label, "prediction": prediction, "correct": matched,
+                "label": label, "prediction": prediction, "correct": matched, **conditions,
             })
             observed[sample_id] = prediction
             inputs.append({"version_id": version_id, "sample_id": sample_id})

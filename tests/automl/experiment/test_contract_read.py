@@ -1,6 +1,7 @@
 """Exercise the Store read contract over independently seeded fact records."""
 
 from pathlib import Path
+from shutil import rmtree
 from tempfile import TemporaryDirectory
 
 import pytest
@@ -9,6 +10,7 @@ from automl.experiment import Error, Store
 from automl.experiment.database import Database
 from automl.experiment.records import normalize_read
 from automl.experiment.values import digest_bytes, json_text
+from automl.paths import store_work_directory
 
 
 _AT = "2026-12-03T00:00:00Z"
@@ -17,6 +19,7 @@ _SOURCE = b"source archive"
 _STATE = b"checkpoint bytes"
 _SHARED = b"checkpoint and sample bytes"
 _WAVEFORM = b"\x00\xff\x01"
+_EXTERNAL_CORPORA = [{"corpus_id": "source", "path": "data/source"}]
 
 
 def _insert(conn, table, **fields):
@@ -26,15 +29,23 @@ def _insert(conn, table, **fields):
 
 
 def _seed_run(conn, source):
-    _insert(conn, "runs", id=1, plan="train_then_evaluate", state="failed",
-            accepted_at=_AT, finished_at=_AT, source_digest=source)
-    _insert(conn, "runs", id=2, plan="future_plan", state="future_state",
-            accepted_at=_AT, origin_run_id=1, source_digest=source)
-    for name, role in [("Ω", "model"), ("data", "data"), ("alpha", "model")]:
+    arguments = {"prediction": None, "evaluation_input": None, "external_corpora": _EXTERNAL_CORPORA}
+    for run_id in (1, 2, 3):
+        _insert(conn, "requests", request_id=f"start-{run_id}", operation="start",
+                arguments=json_text(arguments), result=json_text({"run_id": run_id}))
+    _insert(conn, "runs", id=1, launch_id="1" * 32, start_request_id="start-1",
+            plan="train_then_evaluate", state="failed", accepted_at=_AT, finished_at=_AT, source_digest=source)
+    _insert(conn, "runs", id=2, launch_id="2" * 32, start_request_id="start-2",
+            plan="future_plan", state="future_state", accepted_at=_AT, origin_run_id=1, source_digest=source)
+    _insert(conn, "runs", id=3, launch_id="3" * 32, start_request_id="start-3",
+            plan="train", state="succeeded", accepted_at=_AT, finished_at=_AT, source_digest=source,
+            link_kind="initialization")
+    for name, role in [("Ω", "model"), ("data", "data"), ("alpha", "model"), ("score", "evaluator")]:
         _insert(conn, "components", run_id=1, name=name, role=role,
                 class_name="fixture:Component", settings="{}")
     for name in ("Ω", "alpha"):
-        _insert(conn, "initial_components", run_id=1, component_name=name)
+        _insert(conn, "components", run_id=3, name=name, role="model",
+                class_name="fixture:Component", settings="{}")
     for distribution in ("Ωtools", "alpha"):
         _insert(conn, "packages", run_id=1, distribution=distribution, version="1")
     for kind, state, reason in [
@@ -68,6 +79,8 @@ def _seed_checkpoints(conn, state, shared):
             original_state_digest=state, state_digest=state)
     _insert(conn, "checkpoints", id=2, run_id=1, ordinal=-1,
             original_state_digest=shared, state_digest=shared)
+    for name, checkpoint in [("Ω", 2), ("alpha", 2), ("alpha", 1)]:
+        _insert(conn, "initialization_inputs", run_id=3, component_name=name, checkpoint_id=checkpoint)
     for process in (2, 0):
         _insert(conn, "checkpoint_extents", checkpoint_id=1, process=process, end_position=1)
     for process, position in [(2, 1), (0, 1), (2, 2), (0, 2)]:
@@ -76,6 +89,8 @@ def _seed_checkpoints(conn, state, shared):
 
 
 def _seed_evaluations(conn, waveform):
+    _insert(conn, "evaluation_calls", id=1, run_id=1, stage="evaluate", component_name="score",
+            started_at=_AT, finished_at=_AT, outcome="returned")
     _insert(conn, "evaluations", id=1, run_id=1, ordinal=8, input_kind="checkpoint",
             input_checkpoint_id=1)
     for version_id, sample_id, value in [
@@ -84,17 +99,17 @@ def _seed_evaluations(conn, waveform):
         ("a-recipe", "a", "42"),
     ]:
         _insert(conn, "measurements", evaluation_id=1, version_id=version_id,
-                sample_id=sample_id, value=value)
+                sample_id=sample_id, value=value, evaluation_call_id=1)
     _insert(conn, "evaluations", id=2, run_id=1, ordinal=-2, input_kind="measurement",
             input_measurement_evaluation_id=1, input_measurement_version_id="z-bytes",
             input_measurement_sample_id="b")
     for ordinal in (11, -2):
-        _insert(conn, "aggregates", evaluation_id=1, ordinal=ordinal, value="null")
+        _insert(conn, "aggregates", evaluation_id=1, ordinal=ordinal, value="null", evaluation_call_id=1)
     for version_id, sample_id in [("z-bytes", "b"), ("a-recipe", "z"), ("a-recipe", "a")]:
-        _insert(conn, "aggregate_inputs", evaluation_id=1, ordinal=11,
+        _insert(conn, "aggregate_inputs", evaluation_id=1, ordinal=11, measurement_evaluation_id=1,
                 version_id=version_id, sample_id=sample_id)
     for name in ("β/audio", "a/audio"):
-        _insert(conn, "evaluation_blobs", evaluation_id=1, name=name, digest=waveform)
+        _insert(conn, "evaluation_blobs", evaluation_id=1, name=name, digest=waveform, evaluation_call_id=1)
     conn.execute("UPDATE stages SET input_kind='checkpoint', input_checkpoint_id=1 "
                  "WHERE run_id=1 AND kind='evaluate'")
 
@@ -116,20 +131,23 @@ def fact_store():
     store_parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=store_parent, prefix="read-contract-") as directory:
         database = Database(directory)
-        with database.transaction(write=True, create=True) as conn:
-            source = database.put_blob(conn, _SOURCE)
-            state = database.put_blob(conn, _STATE)
-            shared = database.put_blob(conn, _SHARED)
-            empty = database.put_blob(conn, b"")
-            waveform = database.put_blob(conn, _WAVEFORM)
-            _seed_run(conn, source)
-            _seed_versions(conn, shared)
-            _seed_checkpoints(conn, state, shared)
-            _seed_evaluations(conn, waveform)
-            _insert(conn, "logs", id=1, run_id=1, name="stdout", digest=waveform)
-            _insert(conn, "logs", id=2, run_id=1, name="stderr", digest=empty)
-            _seed_judgments(conn)
-        yield database
+        try:
+            with database.transaction(write=True, create=True) as conn:
+                source = database.put_blob(conn, _SOURCE)
+                state = database.put_blob(conn, _STATE)
+                shared = database.put_blob(conn, _SHARED)
+                empty = database.put_blob(conn, b"")
+                waveform = database.put_blob(conn, _WAVEFORM)
+                _seed_run(conn, source)
+                _seed_versions(conn, shared)
+                _seed_checkpoints(conn, state, shared)
+                _seed_evaluations(conn, waveform)
+                _insert(conn, "logs", id=1, run_id=1, name="stdout", digest=waveform)
+                _insert(conn, "logs", id=2, run_id=1, name="stderr", digest=empty)
+                _seed_judgments(conn)
+            yield database
+        finally:
+            rmtree(store_work_directory(database.root), ignore_errors=True)
 
 
 @pytest.fixture
@@ -155,18 +173,28 @@ def test_read_run_has_source_and_ordered_children(reader):
         "input_kind": "checkpoint", "input_checkpoint_id": 1, "input_version_id": None,
         "input_measurement_evaluation_id": None, "input_measurement_version_id": None,
         "input_measurement_sample_id": None,
+        "input_blob_evaluation_id": None, "input_blob_name": None,
     }
-    assert [row["name"] for row in run["components"]] == ["alpha", "data", "Ω"]
+    assert [row["name"] for row in run["components"]] == ["alpha", "data", "score", "Ω"]
     assert run["components"][0]["settings"] == {}
-    assert [row["component_name"] for row in run["initial_components"]] == ["alpha", "Ω"]
+    assert run["initialization_inputs"] == []
+    assert run["external_corpora"] == _EXTERNAL_CORPORA
+    assert run["accepted_evaluation_input"] is None
+    initialized = reader.read(record="run", run_id=3).payload
+    assert initialized["initialization_inputs"] == [
+        {"run_id": 3, "component_name": "alpha", "checkpoint_id": 1},
+        {"run_id": 3, "component_name": "alpha", "checkpoint_id": 2},
+        {"run_id": 3, "component_name": "Ω", "checkpoint_id": 2},
+    ]
     assert [row["distribution"] for row in run["packages"]] == ["alpha", "Ωtools"]
     runs = reader.read(record="runs")
     assert runs.blobs == {}
     assert set(runs.payload) == {"runs"}
-    assert [row["run_id"] for row in runs.payload["runs"]] == [1, 2]
-    first, second = runs.payload["runs"]
-    children = {"stages", "components", "initial_components", "packages"}
-    assert first == {name: value for name, value in run.items() if name not in children}
+    assert [row["run_id"] for row in runs.payload["runs"]] == [1, 2, 3]
+    first, second, _ = runs.payload["runs"]
+    detail_fields = {"stages", "components", "initialization_inputs", "packages", "external_corpora",
+                     "accepted_evaluation_input", "environment_observations"}
+    assert first == {name: value for name, value in run.items() if name not in detail_fields}
     assert second["state"] == "future_state"
     assert second["plan"] == "future_plan"
     assert second["finished_at"] is None
@@ -258,17 +286,21 @@ def test_read_evaluations_keep_measurement_references_and_named_bytes(reader):
     assert measurement.blobs == {}
     assert measurement.payload == evaluation.payload["measurements"][2]
     assert [type(item) for item in measurement.payload["value"]] == [int, float]
+    assert measurement.payload["evaluation_call_id"] == 1
     lower, higher = evaluation.payload["aggregates"]
     assert lower["ordinal"] == -2
     assert lower["value"] is None
     assert lower["aggregate_inputs"] == []
-    assert [(row["version_id"], row["sample_id"]) for row in higher["aggregate_inputs"]] == [
-        ("a-recipe", "a"), ("a-recipe", "z"), ("z-bytes", "b"),
+    assert higher["evaluation_call_id"] == 1
+    assert [(row["measurement_evaluation_id"], row["version_id"], row["sample_id"])
+            for row in higher["aggregate_inputs"]] == [
+        (1, "a-recipe", "a"), (1, "a-recipe", "z"), (1, "z-bytes", "b"),
     ]
     assert [row["name"] for row in evaluation.payload["evaluation_blobs"]] == ["a/audio", "β/audio"]
     blob = reader.read(record="evaluation_blob", evaluation_id=1, name="β/audio")
     assert blob.payload == evaluation.payload["evaluation_blobs"][1]
     assert blob.blobs == {digest_bytes(_WAVEFORM): _WAVEFORM}
+    assert blob.payload["evaluation_call_id"] == 1
 
 
 def test_read_logs_and_judgments_have_distinct_id_ordered_lists(reader):

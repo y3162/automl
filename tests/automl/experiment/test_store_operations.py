@@ -1,12 +1,15 @@
 import fcntl
 from pathlib import Path
+from shutil import rmtree
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import pytest
 
 from automl.experiment import Error, Store
 from automl.experiment.database import Database
-from automl.experiment.lifecycle import run_directory
+from automl.experiment.lifecycle import launch_workspace, liveness_identity, open_workspace
+from automl.experiment.measurement import checkpoint_input
 from automl.experiment.operations import (
     normalize_delete,
     normalize_judge,
@@ -14,6 +17,7 @@ from automl.experiment.operations import (
     normalize_wait,
 )
 from automl.experiment.values import json_text
+from automl.paths import store_work_directory
 
 
 _TIME = "2026-12-03T00:00:00Z"
@@ -24,7 +28,11 @@ def database():
     parent = Path("data/mock/store")
     parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=parent, prefix="store-operations-") as directory:
-        yield Database(Path(directory) / "store")
+        database = Database(Path(directory) / "store")
+        try:
+            yield database
+        finally:
+            rmtree(store_work_directory(database.root), ignore_errors=True)
 
 
 @pytest.fixture
@@ -32,15 +40,25 @@ def store(database):
     return Store(database.root)
 
 
-def _run(database, db, *, state="succeeded", plan="train", origin=None, link=None, checkpoint=None):
+def _run(database, db, *, state="succeeded", plan="train", origin=None, link=None, checkpoint=None,
+         evaluation_input=None):
     source = database.put_blob(db, b"source")
-    return db.execute(
+    launch_id = uuid4().hex
+    start_request_id = f"start-{launch_id}"
+    arguments = {"evaluation_input": evaluation_input, "prediction": None, "external_corpora": []}
+    db.execute(
+        "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, '{}')",
+        (start_request_id, json_text(arguments)),
+    )
+    run_id = db.execute(
         """INSERT INTO runs (plan, state, accepted_at, finished_at, source_digest,
-                             origin_run_id, link_kind, link_checkpoint_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                             origin_run_id, link_kind, link_checkpoint_id, launch_id, start_request_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (plan, state, _TIME, _TIME if state == "succeeded" else None,
-         source, origin, link, checkpoint),
+         source, origin, link, checkpoint, launch_id, start_request_id),
     ).lastrowid
+    db.execute("UPDATE requests SET result = ? WHERE request_id = ?", (json_text({"run_id": run_id}), start_request_id))
+    return run_id
 
 
 def _checkpoint(database, db, run_id, ordinal=1):
@@ -167,7 +185,7 @@ def test_stop_retains_first_request_and_accepts_terminal_runs(database, store):
     assert reader.status(run_id=terminal).payload["stop_request_id"] is None
     assert reader.status(run_id=terminal).payload["state"] == "succeeded"
     with database.transaction() as db:
-        assert {row["request_id"] for row in db.execute("SELECT * FROM requests")} == {
+        assert {row[0] for row in db.execute("SELECT request_id FROM requests WHERE operation = 'stop'")} == {
             "first", "second", "finished",
         }
     with pytest.raises(Error) as missing:
@@ -208,23 +226,24 @@ def test_status_reads_unknown_states_and_distinguishes_null_and_absent_reasons(d
 
 
 def _protect(database, db, method, owner, checkpoint_id):
-    if method in ("continuation", "initialization"):
+    if method == "continuation":
         return _run(database, db, state="accepted", origin=owner, link=method, checkpoint=checkpoint_id)
+    if method == "initialization":
+        run_id = _run(database, db, state="accepted", link=method)
+        db.execute(
+            "INSERT INTO components (run_id, name, role, class_name, settings) "
+            "VALUES (?, 'model', 'model', 'parts.Model', '{}')",
+            (run_id,),
+        )
+        db.execute(
+            "INSERT INTO initialization_inputs (run_id, component_name, checkpoint_id) VALUES (?, 'model', ?)",
+            (run_id, checkpoint_id),
+        )
+        return run_id
 
     if method == "accepted evaluation":
-        run_id = _run(database, db, state="accepted", plan="evaluate")
-        evaluation_input = {
-            "input_kind": "checkpoint",
-            "input_checkpoint_id": checkpoint_id,
-            "input_version_id": None,
-            "input_measurement_evaluation_id": None,
-            "input_measurement_version_id": None,
-            "input_measurement_sample_id": None,
-        }
-        db.execute(
-            "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, ?)",
-            ("accept", json_text({"evaluation_input": evaluation_input}), json_text({"run_id": run_id})),
-        )
+        run_id = _run(database, db, state="accepted", plan="evaluate",
+                      evaluation_input=checkpoint_input(checkpoint_id))
         db.execute(
             "INSERT INTO stages (run_id, kind, state) VALUES (?, 'evaluate', 'pending')",
             (run_id,),
@@ -278,15 +297,15 @@ def test_checkpoint_protection_waits_for_consumer_liveness_lock(database, store)
         checkpoint_id, _ = _checkpoint(database, db, owner)
         consumer = _protect(database, db, "continuation", owner, checkpoint_id)
         db.execute("INSERT INTO stages (run_id, kind, state) VALUES (?, 'train', 'pending')", (consumer,))
+        launch_id = db.execute("SELECT launch_id FROM runs WHERE id = ?", (consumer,)).fetchone()[0]
 
-    run_work = run_directory(database.root, consumer)
-    workspace = run_work / "writer-example"
+    workspace = launch_workspace(database.root, consumer, launch_id)
     workspace.mkdir(parents=True)
-    (run_work / "current").write_text(workspace.name, encoding="ascii")
     reader = Store(database.root, read_only=True)
-    with (workspace / "writer.json").open("x+b") as liveness:
+    with open_workspace(workspace) as directory_fd, (workspace / "writer.json").open("x+b") as liveness:
         fcntl.flock(liveness, fcntl.LOCK_EX)
-        liveness.write(b'{"pid":123}')
+        identity = liveness_identity(database.root, consumer, launch_id, directory_fd, liveness)
+        liveness.write(json_text({**identity, "pid": 123}).encode("ascii"))
         liveness.flush()
         with pytest.raises(Error) as protected:
             store.delete_checkpoint_state(request_id="remove", checkpoint_id=checkpoint_id)

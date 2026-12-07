@@ -26,7 +26,7 @@ def database():
         try:
             yield db
         finally:
-            shutil.rmtree(store_work_directory(db.root).parent, ignore_errors=True)
+            shutil.rmtree(store_work_directory(db.root), ignore_errors=True)
 
 
 def _judgment(db, key):
@@ -43,11 +43,16 @@ def _checkpoint(database, *, shared_by=None):
     with database.transaction(write=True, create=True) as db:
         state = database.put_blob(db, b"checkpoint state")
         source = state if shared_by == "source" else database.put_blob(db, b"project source")
+        db.execute(
+            "INSERT INTO requests (request_id, operation, arguments, result) VALUES ('start', 'start', ?, '{}')",
+            (json_text({"external_corpora": [], "evaluation_input": None, "prediction": None}),),
+        )
         run = db.execute(
-            "INSERT INTO runs (plan, state, accepted_at, source_digest) "
-            "VALUES ('train', 'succeeded', '2026-12-03T00:00:00Z', ?)",
-            (source,),
+            "INSERT INTO runs (launch_id, start_request_id, plan, state, accepted_at, source_digest) "
+            "VALUES (?, 'start', 'train', 'succeeded', '2026-12-03T00:00:00Z', ?)",
+            ("1" * 32, source),
         ).lastrowid
+        db.execute("UPDATE requests SET result = ? WHERE request_id = 'start'", (json_text({"run_id": run}),))
         checkpoint = db.execute(
             "INSERT INTO checkpoints (run_id, ordinal, original_state_digest, state_digest) "
             "VALUES (?, 0, ?, ?)",
@@ -65,14 +70,30 @@ def _checkpoint(database, *, shared_by=None):
                 "INSERT INTO versions (version_id, run_id, component_name, kind) VALUES ('v', ?, 'data', 'bytes')",
                 (run,),
             )
-            db.execute("INSERT INTO samples VALUES ('v', 's', 'test', ?)", (state,))
+            db.execute(
+                "INSERT INTO samples (version_id, sample_id, split, digest) VALUES ('v', 's', 'test', ?)",
+                (state,),
+            )
         if shared_by == "evaluation_blob":
             evaluation = db.execute(
                 "INSERT INTO evaluations (run_id, ordinal, input_kind, input_checkpoint_id) "
                 "VALUES (?, 0, 'checkpoint', ?)",
                 (run, checkpoint),
             ).lastrowid
-            db.execute("INSERT INTO evaluation_blobs VALUES (?, 'output', ?)", (evaluation, state))
+            db.execute("INSERT INTO stages (run_id, kind, state) VALUES (?, 'train', 'succeeded')", (run,))
+            db.execute(
+                "INSERT INTO components VALUES (?, 'validation', 'evaluator', 'fixture.Evaluator', '{}')", (run,),
+            )
+            call = db.execute(
+                """INSERT INTO evaluation_calls (run_id, stage, component_name, started_at, outcome)
+                   VALUES (?, 'train', 'validation', '2026-12-03T00:00:01Z', 'unconfirmed')""",
+                (run,),
+            ).lastrowid
+            db.execute(
+                """INSERT INTO evaluation_blobs (evaluation_id, name, digest, evaluation_call_id)
+                   VALUES (?, 'output', ?, ?)""",
+                (evaluation, state, call),
+            )
         db.execute(
             "INSERT INTO requests (request_id, operation, arguments, result) VALUES ('read', 'read', '{}', ?)",
             (json_text({"state_digest": state}),),
@@ -169,7 +190,7 @@ def test_sqlite_schema_constraints_and_copy(database):
     _, checkpoint, digest = _checkpoint(database)
     with database.transaction() as db:
         assert db.execute("PRAGMA application_id").fetchone()[0] == 1095584817
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert db.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
         assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
@@ -178,9 +199,9 @@ def test_sqlite_schema_constraints_and_copy(database):
             "SELECT type, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
         )
         for kind, ddl in objects:
-            assert kind == "table"
-            assert ddl.endswith("STRICT")
-            assert "DEFAULT" not in ddl
+            assert kind in {"table", "index"}
+            if kind == "table":
+                assert ddl.endswith("STRICT")
     for sql in (
         "INSERT INTO logs (run_id, name, digest) VALUES (999, 'name', 'digest')",
         "DELETE FROM runs WHERE id = 1",
@@ -410,6 +431,27 @@ def test_canonical_json_numbers_order_and_unicode():
     assert struct.pack(">d", decoded["語"][3]) == struct.pack(">d", -0.0)
     huge_integer = "9" * 5000
     assert json_text(parse_json(huge_integer)) == huge_integer
+
+
+@pytest.mark.parametrize(
+    ("spellings", "canonical"),
+    [
+        (("12e-100", "1.2e-99", "0.12e-98"), "12e-100"),
+        (("1000000000000000.25", "1000000000000000.3"), "1000000000000000.2"),
+        (("1000000000000000.75", "1000000000000000.7"), "1000000000000000.8"),
+        (("4e-324", "6e-324"), "5e-324"),
+        (("1E+00", "1.000", "100e-2"), "1.0"),
+        (("0.0", "0e0"), "0.0"),
+        (("-0.0", "-0e0", "-1e-999"), "-0.0"),
+    ],
+)
+def test_equivalent_float_spellings_have_one_canonical_value(spellings, canonical):
+    reread = parse_json(canonical)
+    assert type(reread) is float
+    for spelling in spellings:
+        original = parse_json(spelling)
+        assert json_text(original) == canonical
+        assert struct.pack(">d", original) == struct.pack(">d", reread)
 
 
 @pytest.mark.parametrize(

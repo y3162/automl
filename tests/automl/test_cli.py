@@ -73,6 +73,7 @@ def test_cli_errors_without_opening_store(factory, capsys, arguments):
         "plan: train\ncomponents: []\nplan: evaluate\n",
         "plan: train\ncomponents: [{name: first, settings: {lr: 1, lr: 2}}]\n",
         "plan: train\ncomponents: [{name: first, settings: {lr: .nan}}]\n",
+        "plan: train\ncomponents: [{name: first, settings: {lr: 1e999}}]\n",
         "plan: train\ncomponents: [{name: first, settings: &a {again: *a}}]\n",
         "plan: train\ncomponents: []\nrequest_id: in-file\n",
         "plan: train\ncomponents: []\nproject_root: other\n",
@@ -134,14 +135,15 @@ def test_commands_forward_keyword_fields_to_store(factory, capsys, arguments, me
 def test_start_accepts_individual_json_fields(factory, capsys):
     components = [{"name": "encoder", "role": "model", "class_name": "example.Model"}]
     corpora = [{"corpus_id": "images", "path": "data/images"}]
+    inputs = [{"checkpoint_id": 3, "component_name": "encoder"}]
     factory.return_value.start.return_value = Result({"run_id": 7})
     assert invoke(capsys, "start", "--request-id", "init", "--plan", "train",
-                  "--components", json.dumps(components), "--origin-run-id", "2", "--link-kind", "initialization",
-                  "--link-checkpoint-id", "3", "--initial-components", '["encoder"]',
+                  "--components", json.dumps(components), "--link-kind", "initialization",
+                  "--initialization-inputs", json.dumps(inputs),
                   "--external-corpora", json.dumps(corpora)) == (0, {"run_id": 7}, None)
     factory.return_value.start.assert_called_once_with(
-        request_id="init", project_root=Path.cwd(), plan="train", components=components, origin_run_id=2,
-        link_kind="initialization", link_checkpoint_id=3, initial_components=["encoder"], external_corpora=corpora,
+        request_id="init", project_root=Path.cwd(), plan="train", components=components,
+        link_kind="initialization", initialization_inputs=inputs, external_corpora=corpora,
     )
 
 
@@ -194,10 +196,15 @@ def test_cannot_export_to_a_file(factory, capsys, tmp_path):
     directory = tmp_path / "file"
     directory.write_bytes(b"existing data")
     digest = hashlib.sha256(b"checkpoint state").hexdigest()
-    factory.return_value.read.return_value = Result({"state_digest": digest}, {digest: b"checkpoint state"})
-    detail = rejected(capsys, "read", "--read-only", "--record", "checkpoint", "--checkpoint-id", "1",
-                      "--blob-dir", str(directory))
-    assert "write blobs" in detail
+    result = {"state_digest": digest}
+    factory.return_value.read.return_value = Result(result, {digest: b"checkpoint state"})
+    code, payload, error = invoke(
+        capsys, "read", "--read-only", "--record", "checkpoint", "--checkpoint-id", "1",
+        "--blob-dir", str(directory),
+    )
+    assert (code, payload) == (1, None)
+    assert "write blobs" in error.pop("detail")
+    assert error == {"code": "output_error", "acceptance": "unrecorded", "operation": "read", "result": result}
     assert directory.read_bytes() == b"existing data"
 
 
@@ -232,8 +239,11 @@ class Plain:
         pass
 
 class Trainer(Plain):
+    def __init__(self, settings):
+        self.rate = settings["rate"] * settings["scale"]
+
     def run(self, components):
-        record_checkpoint(1, {"step": 1}, b"training state", [])
+        record_checkpoint(1, {"step": 1, "rate": self.rate}, b"training state", [])
         raise RuntimeError("failed intentionally")
 
 class Evaluator(Plain):
@@ -257,8 +267,11 @@ def component(name, role, class_name="Plain"):
 def test_yaml_and_json_start_share_the_same_receipt_and_failed_runs_keep_state(project, capsys):
     project, store = project
     components = [component("x", "data"), component("w", "model"), component("train", "trainer", "Trainer")]
+    settings = {"rate": 0.001, "label": "1e-3", "steps": 1, "scale": 1.0}
+    components[-1]["settings"] = settings
     config = project / "train.yaml"
-    config.write_text(yaml.safe_dump(dict(plan="train", components=components)), encoding="utf-8")
+    document = json.dumps(dict(plan="train", components=components)).replace('"rate": 0.001', '"rate": 1e-3')
+    config.write_text(document, encoding="utf-8")
     started = subprocess.run(
         [sys.executable, "-P", "-m", "automl", *store, "start", "--config", str(config), "--request-id", "train"],
         capture_output=True, text=True, timeout=45,
@@ -269,6 +282,18 @@ def test_yaml_and_json_start_share_the_same_receipt_and_failed_runs_keep_state(p
     run_id = str(run["run_id"])
     assert invoke(capsys, *store, "start", "--plan", "train", "--components", json.dumps(components[::-1]),
                   "--request-id", "train") == (0, run, None)
+    changed = [*components[:-1], {**components[-1], "settings": {**settings, "scale": 1}}]
+    code, payload, error = invoke(capsys, *store, "start", "--plan", "train", "--components",
+                                  json.dumps(changed), "--request-id", "train")
+    assert (code, payload, error["code"]) == (1, None, "request_conflict")
+
+    code, record, error = invoke(capsys, *store, "read", "--read-only", "--record", "run", "--run-id", run_id)
+    assert (code, error) == (0, None)
+    saved = next(item["settings"] for item in record["components"] if item["name"] == "train")
+    assert saved == settings
+    assert {name: type(value) for name, value in saved.items()} == {
+        name: type(value) for name, value in settings.items()
+    }
 
     code, status, error = invoke(capsys, *store, "wait", "--run-id", run_id, "--timeout", "15",
                                  "--request-id", "await")
@@ -278,6 +303,7 @@ def test_yaml_and_json_start_share_the_same_receipt_and_failed_runs_keep_state(p
                                   "--read-only", "--request-id", "observe-checkpoints")
     assert (code, error) == (0, None)
     checkpoint, = records["checkpoints"]
+    assert checkpoint["progress"] == {"step": 1, "rate": 0.001}
     digest = checkpoint["state_digest"]
     blob_dir = project / "export"
     code, record, error = invoke(capsys, *store, "read", "--record", "checkpoint",

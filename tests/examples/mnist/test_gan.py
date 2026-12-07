@@ -21,7 +21,10 @@ def test_mean_image_mae_uses_only_occupied_quantized_tiles():
     pgm = b"P5\n56 56\n255\n" + sheet.tobytes()
     real_mean = np.where(left > 0, 0.25, 0.75)
     # Generated mean is 2/3 on the left and 1/3 on the right.
-    assert mean_image_mae(real_mean, pgm, 3) == pytest.approx(5 / 12)
+    actual_mae = mean_image_mae(real_mean, pgm, 3)
+    expected_mae = 5 / 12
+    assert np.isfinite([actual_mae, expected_mae]).all()
+    assert actual_mae == pytest.approx(expected_mae)
 
 
 @pytest.mark.parametrize(("step", "progress"), [
@@ -192,6 +195,9 @@ def test_gan_checkpoint_reproduces_the_updates_from_recorded_images_and_noise(ga
         discriminator_loss = discriminator.update(images, fake, rate)
         gradient, generator_loss = discriminator.generator_gradient(fake)
         generator.update(noise, fake, gradient, rate)
+        assert np.isfinite([
+            logged["discriminator_loss"], discriminator_loss, logged["generator_loss"], generator_loss,
+        ]).all()
         assert logged["discriminator_loss"] == pytest.approx(discriminator_loss)
         assert logged["generator_loss"] == pytest.approx(generator_loss)
 
@@ -243,18 +249,22 @@ def test_gan_evaluation_measures_the_real_split_and_the_generated_grid(gan_exper
             real_logit = discriminator.logits(sample.data.reshape(1, 784)).item()
             generated_logit = discriminator.logits(fake).item()
             loss = (np.logaddexp(0, -real_logit) + np.logaddexp(0, generated_logit)) / 2
-            assert record["value"] == pytest.approx({"real_logit": real_logit, "generated_logit": generated_logit,
-                                                    "loss": loss})
+            expected = {"real_logit": real_logit, "generated_logit": generated_logit, "loss": loss}
+            assert np.isfinite([*record["value"].values(), *expected.values()]).all()
+            assert record["value"] == pytest.approx(expected)
             losses.append(loss)
         assert len(losses) == evaluation["result"]["count"] == count
         aggregate = experiment.get_aggregate(run, eid, "discriminator_loss")
         assert evaluation["complete"] is True and aggregate["provisional"] is False
-        assert aggregate["value"] == evaluation["result"]["discriminator_loss"] == pytest.approx(np.mean(losses))
+        expected_loss = np.mean(losses)
+        assert np.isfinite([aggregate["value"], evaluation["result"]["discriminator_loss"], expected_loss]).all()
+        assert aggregate["value"] == evaluation["result"]["discriminator_loss"] == pytest.approx(expected_loss)
 
         mae = experiment.get_aggregate(run, eid, "mean_image_mae")
         assert mae["conditions"]["sample_grid"] == evaluation["result"]["sample_grid"]
         assert not mae["provisional"] and mae["conditions"]["actual_count"] == count
         expected_mae = np.abs(np.mean(real_images, axis=0, dtype=np.float64) - np.mean(saved_tiles, axis=0)).mean()
+        assert np.isfinite([mae["value"], evaluation["result"]["mean_image_mae"], expected_mae]).all()
         assert mae["value"] == evaluation["result"]["mean_image_mae"] == pytest.approx(expected_mae)
 
 
@@ -296,9 +306,12 @@ def test_incomplete_gan_evaluation_preserves_measurements_and_can_be_repeated(
         assert (row["target"]["generation_index"], row["target"]["generation_seed"]) == (index, seed)
         value = row["value"]
         pair_loss = (np.logaddexp(0, -value["real_logit"]) + np.logaddexp(0, value["generated_logit"])) / 2
+        assert np.isfinite([*value.values(), pair_loss]).all()
         assert value["loss"] == pytest.approx(pair_loss)
         pair_losses.append(pair_loss)
-    assert loss["value"] == pytest.approx(np.mean(pair_losses))
+    expected_loss = np.mean(pair_losses)
+    assert np.isfinite([loss["value"], expected_loss]).all()
+    assert loss["value"] == pytest.approx(expected_loss)
     inputs = experiment.read_aggregate_inputs(run, eid, "discriminator_loss", limit=count)["inputs"]
     assert [(r["run_id"], r["evaluation_id"], r["result_id"]) for r in inputs] == [
         (run, eid, sample_id) for sample_id in sample_ids]

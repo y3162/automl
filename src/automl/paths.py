@@ -7,6 +7,9 @@ from hashlib import sha256
 from pathlib import Path
 
 
+STORE_STAGING_PREFIX = ".automl-store-staging-"
+
+
 def work_directory(store: Path, *, fallback: Path) -> Path:
     """Map store/<case> to work/<case>, keeping each caller's custom-root layout."""
     for parent in (store, *store.parents):
@@ -15,12 +18,20 @@ def work_directory(store: Path, *, fallback: Path) -> Path:
     return fallback
 
 
+def store_path_digest(store: Path | str) -> str:
+    """Identify a Store location independently of how its path was spelled."""
+    return sha256(os.fsencode(Path(store).resolve())).hexdigest()
+
+
 def store_work_directory(store: Path | str) -> Path:
     """Find the work area for a normalized Store path without creating it."""
     store = Path(store).resolve()
-    digest = sha256(os.fsencode(store)).hexdigest()
-    fallback = store.parent / "work" / ".stores" / digest
-    directory = work_directory(store, fallback=fallback)
+    digest = store_path_digest(store)
+    base = next(
+        (parent.parent / "work" for parent in (store, *store.parents) if parent.name == "store"),
+        store.parent / "work",
+    )
+    directory = base / ".stores" / digest
     if directory.resolve().is_relative_to(store):
         return store.parent / f".automl-work-{digest}"
     return directory

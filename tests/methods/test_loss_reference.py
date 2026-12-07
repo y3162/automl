@@ -5,6 +5,8 @@ import math
 import pytest
 import torch
 
+from speech_numeric_assertions import assert_finite, assert_finite_close
+
 from methods.asr_guided_se.v1.loss import frame_denominators, frame_weight_and_valid, weighted_mean
 
 
@@ -47,10 +49,11 @@ def test_weighted_frame_reduction_matches_scalar_reference(lengths):
             actual_numerator += 2 * weighted_mean(tensor[shard], weight, valid, 2, total_weight=1).item()
 
         assert actual_numerator == numerator
+        assert_finite((actual, expected))
         assert actual.item() == pytest.approx(expected, abs=1e-12)
         actual.backward()
         expected_gradient = torch.tensor(
             [[[weight / denominator if denominator else 0.0 for weight in row]] * 2 for row in weights],
             dtype=tensor.dtype,
         )
-        torch.testing.assert_close(tensor.grad, expected_gradient, rtol=0, atol=1e-15)
+        assert_finite_close(tensor.grad, expected_gradient, rtol=0, atol=1e-15)

@@ -5,22 +5,13 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Barrier
 
 import pytest
 
 from automl.experiment import Error
 
-from .support import component, evaluator, inputs, rejected, training
-
-
-def _process_is_live(pid):
-    try:
-        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
-        return False
-    return state not in {"Z", "X"}
+from .support import component, evaluator, inputs, process_is_live, rejected, training
 
 
 def test_writer_and_child_outlive_the_accepting_process(workspace):
@@ -39,8 +30,8 @@ print(json.dumps(result.payload))
                               check=True, timeout=20)
     run_id = json.loads(accepted.stdout)["run_id"]
     before = workspace.entered("child", run_id=run_id)
-    assert _process_is_live(before["pid"])
-    assert _process_is_live(before["ppid"])
+    assert process_is_live(before["pid"])
+    assert process_is_live(before["ppid"])
     workspace.release("child")
     workspace.wait(run_id)
     assert workspace.log(run_id, "stdout") == b"training checkpoint recorded\n"
@@ -61,7 +52,7 @@ def test_stop_finishes_the_child_and_retains_committed_facts(workspace, cooperat
     assert [(row["kind"], row["state"]) for row in status["stages"]] == [
         ("train", "interrupted"), ("evaluate", "skipped"),
     ]
-    assert not _process_is_live(child["pid"])
+    assert not process_is_live(child["pid"])
     assert len(workspace.reader.read(record="usages", run_id=run_id).payload["usages"]) == 3
     assert len(workspace.reader.read(record="evaluations", run_id=run_id).payload["evaluations"]) == 1
     assert workspace.checkpoint(run_id) > 0
@@ -87,7 +78,7 @@ def test_stop_during_construction_skips_pending_stages(workspace):
     assert status["stages"] == [
         {"kind": "train", "state": "skipped"}, {"kind": "evaluate", "state": "skipped"},
     ]
-    assert not _process_is_live(child["pid"])
+    assert not process_is_live(child["pid"])
     assert workspace.reader.read(record="checkpoints", run_id=run_id).payload == {"checkpoints": []}
 
 
@@ -104,7 +95,7 @@ def test_stop_during_evaluation_keeps_successful_training_and_partial_evaluation
     assert [(row["kind"], row["state"]) for row in status["stages"]] == [
         ("train", "succeeded"), ("evaluate", "interrupted"),
     ]
-    assert not _process_is_live(child["pid"])
+    assert not process_is_live(child["pid"])
     checkpoint_id = workspace.checkpoint(run_id)
     before_stop, = workspace.reader.read(record="evaluations", run_id=run_id).payload["evaluations"]
     assert before_stop["input_checkpoint_id"] == checkpoint_id
@@ -129,11 +120,14 @@ def test_stop_order_is_decided_before_normal_child_exit(workspace):
     completed = workspace.start()
     final = workspace.wait(completed)
     assert workspace.store.stop(request_id="stop-after-exit", run_id=completed).payload == {"run_id": completed}
-    assert workspace.reader.status(run_id=completed).payload == final
+    assert workspace.reader.status(run_id=completed).payload == {
+        key: value for key, value in final.items() if key not in {"observed_at", "deadline_reached"}
+    }
     assert final["stop_request_id"] is None
 
 
-def test_loss_of_writer_interrupts_only_on_writable_observation(workspace):
+@pytest.mark.parametrize("operation", ["status", "wait"])
+def test_loss_of_writer_interrupts_only_on_writable_observation(workspace, operation):
     origin = workspace.start()
     workspace.wait(origin)
     checkpoint = workspace.checkpoint(origin)
@@ -145,17 +139,22 @@ def test_loss_of_writer_interrupts_only_on_writable_observation(workspace):
     run_id = workspace.start(components=training({"gate": "train", "verify": True}), **continuation)
     child = workspace.entered("train", run_id=run_id)
     assert child["ppid"] != os.getpid()
-    assert _process_is_live(child["pid"]) and _process_is_live(child["ppid"])
+    assert process_is_live(child["pid"]) and process_is_live(child["ppid"])
     os.kill(child["ppid"], signal.SIGKILL)
     deadline = time.monotonic() + 10
-    while any(_process_is_live(child[key]) for key in ("pid", "ppid")) and time.monotonic() < deadline:
+    while any(process_is_live(child[key]) for key in ("pid", "ppid")) and time.monotonic() < deadline:
         time.sleep(.015)
-    assert not _process_is_live(child["pid"]), "Child outlived the writer"
+    assert not process_is_live(child["pid"]), "Child outlived the writer"
 
     recorded = workspace.reader.wait(run_id=run_id, timeout=0).payload
     assert recorded["state"] == "running"
     assert recorded["finished_at"] is None
-    reconciled = workspace.store.status(request_id="reconcile", run_id=run_id).payload
+    if operation == "wait":
+        reconciled = workspace.store.wait(request_id="reconcile", run_id=run_id, timeout=10).payload
+        assert reconciled.pop("deadline_reached") is False
+        assert reconciled.pop("observed_at") is not None
+    else:
+        reconciled = workspace.store.status(request_id="reconcile", run_id=run_id).payload
     assert reconciled["state"] == "interrupted"
     assert reconciled["finished_at"] is not None
     assert reconciled["stop_request_id"] is None
@@ -207,9 +206,12 @@ def test_one_continuation_can_overlap_initialization_and_evaluate(workspace):
     )
     assert replay.payload == {"run_id": continue_run}
 
+    initialization_inputs = [
+        {"checkpoint_id": checkpoint, "component_name": name} for name in ("aux_model", "model")
+    ]
     initialize = workspace.start(
         components=training({"gate": "initialize"}, component("aux_model", "model")),
-        link_kind="initialization", link_checkpoint_id=checkpoint, initial_components=["model", "aux_model"],
+        link_kind="initialization", initialization_inputs=initialization_inputs[::-1],
     )
     workspace.entered("initialize", run_id=initialize)
     evaluation_run = workspace.start(
@@ -229,12 +231,16 @@ def test_one_continuation_can_overlap_initialization_and_evaluate(workspace):
     with rejected("invalid_request"):
         workspace.store.delete_checkpoint_state(request_id="delete", checkpoint_id=checkpoint)
     initialized = workspace.reader.read(record="run", run_id=initialize).payload
-    assert initialized["origin_run_id"] == origin
+    assert initialized["origin_run_id"] is None
+    assert initialized["initialization_inputs"] == [
+        {"run_id": initialize, **item} for item in initialization_inputs
+    ]
     assert json.loads(workspace.log(initialize, "link")) == {
-        "link_kind": "initialization", "link_checkpoint_id": checkpoint,
-        "initial_components": ["aux_model", "model"],
+        "link_kind": "initialization", "initialization_inputs": initialization_inputs,
     }
-    assert workspace.log(initialize, "linked_state") == b"checkpoint state"
+    for item in initialization_inputs:
+        name = f"initialized/{item['component_name']}/{item['checkpoint_id']}"
+        assert workspace.log(initialize, name) == b"checkpoint state"
     workspace.release("initialize")
     workspace.wait(initialize)
     with rejected("invalid_request"):

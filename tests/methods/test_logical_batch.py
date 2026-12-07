@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from speech_numeric_assertions import assert_finite, assert_finite_close
+
 from methods.asr_guided_se.v1.config import GuidanceV1
 from methods.asr_guided_se.v1.data import WaveBatch
 from methods.asr_guided_se.v1.loss import guidance_labels
@@ -111,10 +113,20 @@ def test_partition_preserves_logical_gan_update(parallel):
     whole = run_updates(devices[:1], [(0, 3)])
     parts = run_updates(devices, [(0, 2), (int(parallel), 1)])
     for expected, actual in zip(whole[0], parts[0], strict=True):
+        assert_finite(expected, "expected metrics")
+        assert_finite(actual, "actual metrics")
         assert actual == pytest.approx(expected, abs=2e-6, rel=2e-5)
     for expected, actual in zip(whole[1], parts[1], strict=True):
-        torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+        assert_finite_close(actual, expected, atol=2e-6, rtol=2e-5)
     assert whole[2] == parts[2]
+
+
+@pytest.mark.parametrize(("actual", "expected"), [(math.inf, math.inf), (math.inf, 0.0), (0.0, math.inf), (math.nan, 0.0)])
+def test_nonfinite_values_fail_the_numerical_comparison(actual, expected):
+    with pytest.raises(AssertionError, match="finite"):
+        assert_finite_close(torch.tensor([actual]), torch.tensor([expected]), atol=2e-6, rtol=2e-5)
+    with pytest.raises(AssertionError, match="finite"):
+        assert_finite(({"loss": actual}, {"loss": expected}))
 
 
 def test_logical_gan_update_matches_scalar_magnitude():
@@ -133,6 +145,7 @@ def test_logical_gan_update_matches_scalar_magnitude():
     assert sum(weights) == 52
     expected = math.fsum(terms) / 52
     metrics = run_updates(["cpu"], [(0, 2), (0, 1)])[0]
+    assert_finite((metrics[0]["magnitude"], expected))
     assert metrics[0]["magnitude"] == pytest.approx(expected, rel=2e-5, abs=2e-6)
 
 
@@ -150,7 +163,7 @@ def test_tdt_only_skips_enhanced_recognition_and_retains_targets():
     both = guidance_labels(GuidanceV1(tdt_loss_enabled=True, error_weight_enabled=True), wave, span, **args)
     assert calls == ["clean", "clean", "enhanced"] and both[0].shape == wave.shape
     assert only[2] == both[2] == [[3]]
-    torch.testing.assert_close(only[1], both[1], rtol=0, atol=0)
+    assert_finite_close(only[1], both[1], rtol=0, atol=0)
     assert torch.equal(state, torch.get_rng_state())
 
 
@@ -207,9 +220,10 @@ def test_fused_semambapp_update_across_devices():
         return metrics, tensors
     expected, before = update(False)
     actual, after = update(True)
+    assert_finite((actual, expected))
     assert actual == pytest.approx(expected, rel=2e-5, abs=2e-6)
     for a, b in zip(before, after, strict=True):
-        torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-6)
+        assert_finite_close(a, b, rtol=2e-5, atol=2e-6)
 
 
 @pytest.mark.gpu
@@ -223,12 +237,12 @@ def test_ordered_scan_matches_native_mixer_forward_and_gradients():
     upstream = torch.randn_like(hidden)
     expected = _fused_mixer(mixer, hidden)
     actual = _ordered_fused_mixer(mixer, hidden)
-    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+    assert_finite_close(actual, expected, rtol=2e-5, atol=2e-6)
     inputs = (hidden, *mixer.parameters())
     a = torch.autograd.grad(actual, inputs, upstream)
     b = torch.autograd.grad(expected, inputs, upstream)
     for partial, reference in zip(a, b, strict=True):
-        torch.testing.assert_close(partial, reference, rtol=2e-5, atol=2e-6)
+        assert_finite_close(partial, reference, rtol=2e-5, atol=2e-6)
 
 
 @pytest.mark.parametrize("during_validation", [False, True], ids=["between-updates", "in-validation"])

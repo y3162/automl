@@ -19,9 +19,9 @@ class ProductLogistic(_ProductLogistic):
         super().__init__(**_ProductLogistic.resolve_settings(settings, Path.cwd()))
 
 
-def read_state(checkpoint_id):
+def read_checkpoint(checkpoint_id):
     result = runtime.read("checkpoint", checkpoint_id=checkpoint_id)
     content = result.blobs.get(result.payload["state_digest"])
     if content is None:
         raise ValueError(f"XOR checkpoint {checkpoint_id} has no state")
-    return decode_states(content)
+    return result.payload, decode_states(content)

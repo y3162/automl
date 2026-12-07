@@ -76,7 +76,8 @@ class StoreAdversarialTrainer(AdversarialTrainer):
                         "step": step, "noise_seed": noise_seed,
                     })
                 runtime.record_log(f"training/step/{step}", json_bytes({
-                    "step": step, "discriminator_loss": discriminator_loss, "generator_loss": generator_loss,
+                    "step": step, "rate": self.rate, "discriminator_loss": discriminator_loss,
+                    "generator_loss": generator_loss,
                 }))
                 if step % self.save_every == 0:
                     checkpoint, last_saved = save(), step
@@ -86,7 +87,10 @@ class StoreAdversarialTrainer(AdversarialTrainer):
                 raise runtime.Interrupted("GAN stopped between updates")
             if "validation" in components:
                 evaluation = runtime.record_evaluation(step, checkpoint_id=checkpoint)
-                components["validation"].measure(evaluation, version_id, dataset, generator, discriminator)
+                runtime.call_evaluator(
+                    "validation", components["validation"].measure,
+                    evaluation, version_id, dataset, generator, discriminator,
+                )
 
         if self.final_evaluators is None:
             return None

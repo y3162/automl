@@ -15,10 +15,11 @@ run_id=$(automl start --request-id "$request_prefix-start" \
     --config configs/examples/xor/inline.yaml |
     python -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
 automl wait --request-id "$request_prefix-wait" --run-id "$run_id"
-automl read --read-only --record evaluations --run-id "$run_id"
+automl read --record evaluations --run-id "$run_id" --limit 10
+automl read --record evaluation_calls --run-id "$run_id" --limit 10
 ```
 
-`wait` の `state` と各段階で学習と評価の状態を確認できる。評価一覧で取得した `evaluation_id` を使い、`automl read --read-only --record evaluation --evaluation-id ID` で測定と集計を参照する。 [記録の読み取り](docs/30_detailed_design/10_evaluation_history_api.md)
+`wait` の `state` と `observed_at` で観測した状態と時刻を、`deadline_reached` で待機期限に達したかを確認する。評価一覧で得た `evaluation_id` を使って `automl read --record evaluation --evaluation-id ID` を実行すると、測定と集計を取得できる。各測定の `evaluation_call_id` から、登録した部品と呼び出しの結果を確認できる。履歴の閲覧では要求 ID を省略できる。後で同じページを再送する必要があるときは `--request-id` を付ける。 [記録の読み取り](docs/30_detailed_design/10_evaluation_history_api.md)
 
 ## 実験例とデータ準備
 

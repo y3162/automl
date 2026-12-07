@@ -7,12 +7,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import yaml
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("nnAudio")
 pytest.importorskip("torchaudio")
 
+from speech_numeric_assertions import assert_finite, assert_finite_close
+
+from automl.experiment import load_start_config
 from automl.experiment.config import load_implementation
 from methods.asr_guided_se.v1 import semambapp
 from methods.asr_guided_se.v1.data import WaveBatch
@@ -51,7 +53,7 @@ class FrozenFixture(torch.nn.Module):
 
 def test_training_config_selects_the_versioned_backbone():
     root = Path(__file__).resolve().parents[2]
-    config = yaml.safe_load((root / "configs/asr_guided_se/v1/train.yaml").read_text())
+    config = load_start_config(root / "configs/asr_guided_se/v1/train.yaml")
     model = next(item for item in config["components"] if item["name"] == "model")
     component = load_implementation(model["class_name"])
     assert component is SpeechEnhancementModel
@@ -130,30 +132,32 @@ def test_reference_gan_update_with_accumulation():
         expected = dict(generator=36.0371628, discriminator=5.8139176, tdt=0.00566724,
                         adversarial=5.6360559, matching=26.891161, mel=4.7970333,
                         magnitude=0.9903367, phase=4.9529495, complex=5.2288241, consistency=1.2450476)
+        assert_finite((metrics, expected))
         assert metrics == pytest.approx(expected, rel=2e-5, abs=1e-7)
         state = load_tensors(model.state_dict())
         assert set(state) == {"generator", "mrd", "cqt"}
         assert set(state["generator"]) == set(model.generator.state_dict())
         assert state["generator"]["generator.encoder_layer_index"].item() == 3
-        assert state["generator"]["generator.asr_fuse.bias"][:4].tolist() == pytest.approx(
-            [0.08472943, 0.05746167, -0.07238643, 0.04355210], abs=2e-7)
+        bias = state["generator"]["generator.asr_fuse.bias"][:4].tolist()
+        expected_bias = [0.08472943, 0.05746167, -0.07238643, 0.04355210]
+        assert_finite((bias, expected_bias))
+        assert bias == pytest.approx(expected_bias, abs=2e-7)
         restored = SpeechEnhancementModel(architecture, guidance, seed=0, asr=FrozenFixture())
         restored.load_state_dict(state)
         with torch.no_grad():
-            torch.testing.assert_close(restored.generator(clean, noisy)["audio"], model.generator(clean, noisy)["audio"],
-                                       rtol=0, atol=0)
+            assert_finite_close(restored.generator(clean, noisy)["audio"], model.generator(clean, noisy)["audio"],
+                                rtol=0, atol=0)
         update.end_epoch()
         device = torch.device("cpu")
-        training_state = load_tensors(update.training_state(device))
+        trainer = GuidedSEMambaPPTrainer(device="cpu")
+        training_state = load_tensors(trainer._training_state(update, None, 0))
         expected = update.step([batch])
         resumed = GANUpdate(restored)
         resumed.restore_training(training_state, device)
         assert resumed.step([batch]) == expected
         for name in state:
-            torch.testing.assert_close(getattr(restored, name).state_dict(), getattr(model, name).state_dict(),
-                                       rtol=0, atol=0)
+            assert_finite_close(getattr(restored, name).state_dict(), getattr(model, name).state_dict(), rtol=0, atol=0)
 
-        trainer = GuidedSEMambaPPTrainer(device="cpu")
         models = {"model": restored}
         progress = {"step": 1, "epoch": 1, "offset": 0}
         python_rng, numpy_rng, torch_rng = random.getstate(), np.random.get_state(), torch.get_rng_state()
@@ -186,7 +190,7 @@ def test_errors_are_local_to_clean_token_times_and_content():
     values = torch.arange(5., requires_grad=True)
     result = weighted_mean(values[None, :], weights, valid, 1)
     result.backward()
-    torch.testing.assert_close(values.grad, torch.tensor([.2, .4, .4, 0., 0.]))
+    assert_finite_close(values.grad, torch.tensor([.2, .4, .4, 0., 0.]))
 
 
 def test_parakeet_v2_convolves_the_entire_padded_batch():
@@ -200,10 +204,10 @@ def test_parakeet_v2_convolves_the_entire_padded_batch():
     convolved = torch.nn.Sequential.forward(module.conv, features.transpose(1, 2).unsqueeze(1))
     expected = module.out(convolved.transpose(1, 2).flatten(2))
     assert lengths.tolist() == [5, 3]
-    torch.testing.assert_close(embeddings, expected, atol=0, rtol=0)
+    assert_finite_close(embeddings, expected, atol=0, rtol=0)
     actual_grad, = torch.autograd.grad(embeddings.sum(), features)
     expected_grad, = torch.autograd.grad(expected.sum(), features)
-    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
+    assert_finite_close(actual_grad, expected_grad, atol=0, rtol=0)
 
 
 def test_parakeet_v2_filterbank_and_waveform_gradient():
@@ -215,7 +219,26 @@ def test_parakeet_v2_filterbank_and_waveform_gradient():
     mel, lengths = checkpoint_features(featurizer, batch, torch.tensor([1024, 521]))
     assert lengths.tolist() == [7, 4]
     assert torch.count_nonzero(mel[1, :, 4:]) == 0
-    assert mel[1, :, 3].tolist() == pytest.approx([-0.873455, -1.4119275, -1.4897461, -1.4779474], abs=2e-6)
+    actual = mel[1, :, 3].tolist()
+    expected = [-0.873455, -1.4119275, -1.4897461, -1.4779474]
+    assert_finite((actual, expected))
+    assert actual == pytest.approx(expected, abs=2e-6)
     (mel * torch.linspace(-0.5, 0.5, mel.numel()).reshape_as(mel)).sum().backward()
-    assert batch.grad[1, 519:523].tolist() == pytest.approx(
-        [0.00016557425, 0.0061284853, 0.0057882136, 0.0045900596], abs=3e-7)
+    actual = batch.grad[1, 519:523].tolist()
+    expected = [0.00016557425, 0.0061284853, 0.0057882136, 0.0045900596]
+    assert_finite((actual, expected))
+    assert actual == pytest.approx(expected, abs=3e-7)
+
+
+@pytest.mark.parametrize("waveform", [torch.tensor([0.25]), torch.linspace(-0.25, 0.25, 160), torch.zeros(160)])
+def test_parakeet_filterbank_zero_pads_short_waveforms(waveform):
+    features = pytest.importorskip("nemo.collections.asr.parts.preprocessing.features")
+    featurizer = features.FilterbankFeatures(n_fft=512, n_window_size=320, n_window_stride=160, nfilt=4,
+                                             pad_to=0, dither=0.).eval()
+    original = waveform.unsqueeze(0)
+    padded = torch.zeros(1, 257)
+    padded[:, :waveform.numel()] = original
+    actual, lengths = checkpoint_features(featurizer, original, torch.tensor([waveform.numel()]))
+    expected, expected_lengths = checkpoint_features(featurizer, padded, torch.tensor([257]))
+    assert lengths.tolist() == expected_lengths.tolist() == [2]
+    assert_finite_close(actual, expected, rtol=0, atol=0)

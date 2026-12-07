@@ -1,4 +1,4 @@
-"""Record XOR measurements from a checkpoint, prediction file, or prior measurement."""
+"""Record XOR measurements from a checkpoint, predictions, or a prior measurement."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -12,7 +12,7 @@ from ..components.features import feature_array
 from ..components.scoring import Accuracy as _Accuracy
 from ..components.scoring import ErrorRate as _ErrorRate
 from ..components.scoring import _read_predictions
-from .model import read_state
+from .model import read_checkpoint
 
 
 def _check_stop():
@@ -36,7 +36,7 @@ class Accuracy(_Accuracy):
         predictions = selected = None
         if kind == "checkpoint":
             model = deepcopy(components["model"])
-            state = read_state(target["input_checkpoint_id"])
+            _, state = read_checkpoint(target["input_checkpoint_id"])
             model.load_state_dict(state["models"]["model"])
             components = {**components, "model": model}
         elif kind == "prediction":
@@ -46,6 +46,11 @@ class Accuracy(_Accuracy):
                 raise ValueError("XOR prediction input must contain one JSON file")
             sample = runtime.read("sample", version_id=version_id, sample_id=version["samples"][0]["sample_id"])
             predictions = _read_predictions(sample.blobs[sample.payload["digest"]])
+        elif kind == "evaluation_blob":
+            output = runtime.read(
+                "evaluation_blob", evaluation_id=target["input_blob_evaluation_id"], name=target["input_blob_name"],
+            )
+            predictions = _read_predictions(output.blobs[output.payload["digest"]])
         elif kind == "measurement":
             version_id = target["input_measurement_version_id"]
             sample_id = target["input_measurement_sample_id"]
@@ -58,11 +63,12 @@ class Accuracy(_Accuracy):
         else:
             raise ValueError(f"unknown XOR evaluation input {kind!r}")
 
-        report = self.score(components, ordinal=self.ordinal, predictions=predictions, selected=selected)
+        evaluation_id = runtime.record_evaluation(self.ordinal)
+        report = self.score(components, evaluation_id=evaluation_id, predictions=predictions, selected=selected)
         if not report["complete"]:
             raise ValueError(report["incomplete_reason"])
 
-    def score(self, components, *, ordinal, checkpoint_id=None, predictions=None, selected=None):
+    def score(self, components, *, evaluation_id, validation=False, predictions=None, selected=None):
         """Measure a split, including validation during the training stage."""
         _check_stop()
         version_id, samples = components["dataset"].open_split(self.split)
@@ -93,7 +99,6 @@ class Accuracy(_Accuracy):
                     raise ValueError(f"prediction file has no prediction for ID {sample.sample_id}")
                 return predictions[sample.sample_id], []
 
-        evaluation_id = runtime.record_evaluation(ordinal, checkpoint_id=checkpoint_id)
         observed = {}
 
         def record_result(sample_id, value, stages):
@@ -111,10 +116,13 @@ class Accuracy(_Accuracy):
             **report, "metric": self.metric, "split": self.split, "dataset_version": version_id,
             "on_error": self.on_error, "max_retries": self.max_retries,
         }
+        if validation:
+            value["validation"] = True
         _check_stop()
-        runtime.record_aggregate(evaluation_id, 0, value, inputs)
         if self.save_predictions:
             runtime.record_evaluation_blob(evaluation_id, "predictions.json", json_bytes(observed))
+        # Commit the final scoring outcome after the measurements and optional output.
+        runtime.record_aggregate(evaluation_id, 0, value, inputs)
         return report
 
 

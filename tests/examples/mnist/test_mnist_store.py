@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import yaml
 
-from automl.experiment import Error, Store
+from automl.experiment import Error, Store, load_start_config
 from automl.experiment.state import decode_states
 from examples.mnist.gan.model import Discriminator, Generator
 from examples.mnist.prepare import CORPUS_PATH, deployed_files, setup_data
@@ -23,7 +23,7 @@ CONFIGS = Path("configs/examples/mnist")
 
 
 def _configuration(project, relative, **adjustments):
-    args = yaml.safe_load((project / CONFIGS / relative).read_text(encoding="utf-8"))
+    args = load_start_config(project / CONFIGS / relative)
     adjustments.setdefault("dataset", {}).setdefault("validation_size", 4)
     for component in args["components"]:
         component.setdefault("settings", {}).update(adjustments.get(component["name"], {}))
@@ -56,6 +56,46 @@ def _evaluations(store, run):
 def _checkpoint_state(store, checkpoint):
     result = _resource(store, "checkpoint", checkpoint_id=checkpoint["checkpoint_id"])
     return decode_states(result.blobs[result.payload["state_digest"]])
+
+
+def _model_parameters(state, name):
+    with np.load(BytesIO(state["models"][name]), allow_pickle=False) as arrays:
+        return dict(arrays)
+
+
+def _use_counting_transform(project, *configs):
+    (project / "src/counting_mnist.py").write_text(
+        """
+from automl.transform import TransformResult
+from examples.mnist.classifier.model import FlattenImages
+
+
+class CountingFlip(FlattenImages):
+    stateful = True
+
+    def __init__(self, settings):
+        self.count = 0
+
+    def export_state(self):
+        return {"count": self.count}
+
+    def import_state(self, state):
+        if type(state.get("count")) is not int or state["count"] < 0:
+            raise ValueError("expected a nonnegative transform counter")
+        self.count = state["count"]
+
+    def apply(self, data, *, reproduction=None):
+        if reproduction is None:
+            self.count += 1
+            reproduction = {"count": self.count, "sign": (-1) ** self.count}
+        features = super().apply(data).data
+        return TransformResult(features * reproduction["sign"], reproduction)
+""",
+        encoding="utf-8",
+    )
+    for args in configs:
+        transform = next(part for part in args["components"] if part["name"] == "transform")
+        transform["class_name"] = "counting_mnist.CountingFlip"
 
 
 def _usage(store, run):
@@ -123,7 +163,19 @@ def test_classifier_measures_and_selects_from_frozen_epochs(mnist_store, mnist_p
     rescored, = _evaluations(mnist_store, scored)
     assert rescored["input_kind"] == "prediction" and rescored["input_version_id"] == "digits"
     assert rescored["aggregates"][0]["value"] == test["aggregates"][0]["value"]
-    assert [row["value"] for row in rescored["measurements"]] == [row["value"] for row in test["measurements"]]
+    assert [row["value"] for row in rescored["measurements"]] == [
+        {key: value for key, value in row["value"].items() if key != "transform"}
+        for row in test["measurements"]
+    ]
+
+    source = _input("evaluation_blob", input_blob_evaluation_id=test["evaluation_id"],
+                    input_blob_name="predictions.json")
+    reused = _start(mnist_store, mnist_project, options, evaluation_input=source)
+    _wait(mnist_store, reused)
+    result, = _evaluations(mnist_store, reused)
+    assert {field: result[field] for field in source} == source
+    assert result["aggregates"][0]["value"] == rescored["aggregates"][0]["value"]
+    assert [row["value"] for row in result["measurements"]] == [row["value"] for row in rescored["measurements"]]
 
 
 @pytest.mark.parametrize(("content", "confirmed", "reason"), [
@@ -144,9 +196,10 @@ def test_invalid_prediction_preserves_only_confirmed_measurements(mnist_store, m
     assert evaluation["aggregates"] == evaluation["evaluation_blobs"] == []
 
 
-def test_classifier_resumes_interrupted_validation_at_saved_epoch(mnist_store, mnist_project):
-    args = _configuration(mnist_project, "classifier/train.yaml", trainer={"epochs": 2, "limit": 6, "batch_size": 4},
+def test_classifier_resumes_interrupted_validation_with_its_transform_state(mnist_store, mnist_project):
+    args = _configuration(mnist_project, "classifier/train.yaml", trainer={"epochs": 2, "limit": 6, "batch_size": 6},
                           validation={"limit": 3}, evaluator={"limit": 5})
+    _use_counting_transform(mnist_project, args)
     reference = _start(mnist_store, mnist_project, args)
     _wait(mnist_store, reference)
     pause_module = mnist_project / "src/pause_validation.py"
@@ -160,6 +213,7 @@ from examples.mnist.classifier.store_components import StoreAccuracy
 
 class PauseValidation(StoreAccuracy):
     def measure(self, evaluation_id, version_id, dataset, model, transform):
+        transform.apply([next(dataset.iter_samples(split=self.split)).data])
         runtime.record_log("validation-ready", b"ready")
         while not runtime.stop_requested():
             time.sleep(0.01)
@@ -190,6 +244,8 @@ class PauseValidation(StoreAccuracy):
     ]
     _, pending = _read(mnist_store, "checkpoints", run_id=paused)["checkpoints"]
     assert pending["progress"] == {"epoch": 1}
+    initial = _checkpoint_state(mnist_store, pending)
+    assert initial["training"]["transform_states"] == {"transform": {"count": 1}}
 
     resumed = _start(mnist_store, mnist_project, args, origin_run_id=paused, link_kind="continuation",
                      link_checkpoint_id=pending["checkpoint_id"])
@@ -204,7 +260,135 @@ class PauseValidation(StoreAccuracy):
 
     assert samples(paused) + samples(resumed) == samples(reference)
     assert [row["progress"]["epoch"] for row in after] == [1, 2]
-    assert len(_evaluations(mnist_store, resumed)) == 3
+    assert _checkpoint_state(mnist_store, after[-1])["training"]["transform_states"] == {"transform": {"count": 2}}
+    resumed_validation, _, _ = _evaluations(mnist_store, resumed)
+    reference_validation, _, _ = _evaluations(mnist_store, reference)
+    assert [row["value"] for row in resumed_validation["measurements"]] == [
+        row["value"] for row in reference_validation["measurements"]
+    ]
+
+    rate = 0.03125
+    changed_args = _configuration(
+        mnist_project, "classifier/train.yaml", trainer={
+            "epochs": 2, "limit": 6, "batch_size": 6, "transform_state": "fresh", "learning_rate": rate,
+        }, validation={"limit": 3, "transform_state": "fresh"}, evaluator={"limit": 5},
+    )
+    _use_counting_transform(mnist_project, changed_args)
+    changed = _start(mnist_store, mnist_project, changed_args, origin_run_id=paused,
+                     link_kind="continuation", link_checkpoint_id=pending["checkpoint_id"])
+    _wait(mnist_store, changed)
+    rows = _usage(mnist_store, changed)
+    assert all(row["conditions"]["transform"]["reproduction"] == {"count": 1, "sign": -1} for row in rows)
+    _, validation, _ = _evaluations(mnist_store, changed)
+    assert [row["value"]["transform"]["reproduction"]["count"] for row in validation["measurements"]] == [1, 2, 3]
+    original = _model_parameters(initial, "model")
+    labels = np.array([int(row["sample_id"].split("/")[1]) % 10 for row in rows])
+    features = np.repeat((-labels * 25 / 255)[:, None], 784, axis=1)
+    logits = features @ original["weight"] + original["bias"]
+    probabilities = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probabilities /= probabilities.sum(axis=1, keepdims=True)
+    delta = (probabilities - np.eye(10)[labels]) / len(labels)
+    expected = {
+        "weight": original["weight"] - rate * (features.T @ delta),
+        "bias": original["bias"] - rate * delta.sum(axis=0),
+    }
+    *_, final = _read(mnist_store, "checkpoints", run_id=changed)["checkpoints"]
+    actual = _model_parameters(_checkpoint_state(mnist_store, final), "model")
+    for name in expected:
+        assert np.isfinite(actual[name]).all() and np.isfinite(expected[name]).all()
+        np.testing.assert_allclose(actual[name], expected[name], rtol=0, atol=2e-7)
+
+
+def test_classifier_evaluates_stateful_transform_from_checkpoint_or_fresh(mnist_store, mnist_project):
+    args = _configuration(mnist_project, "classifier/train.yaml",
+                          trainer={"epochs": 1, "limit": 3, "batch_size": 3}, validation={"limit": 4})
+    evaluate = _configuration(mnist_project, "classifier/evaluate.yaml", evaluator={
+        "limit": 4, "split": "validation", "save_predictions": False,
+    })
+    _use_counting_transform(mnist_project, args, evaluate)
+    trained = _start(mnist_store, mnist_project, args)
+    _wait(mnist_store, trained)
+    validation, _ = _evaluations(mnist_store, trained)
+    point = validation["input_checkpoint_id"]
+    reader = Store(mnist_project / "data/mock/store", read_only=True)
+    saved = reader.read(record="checkpoint", checkpoint_id=point)
+    state = decode_states(saved.blobs[saved.payload["state_digest"]])
+    parameters = _model_parameters(state, "model")
+    assert state["training"]["transform_states"] == {"transform": {"count": 1}}
+
+    predictions = {}
+    for mode, initial_count in (("checkpoint", 1), ("fresh", 0)):
+        evaluator = next(part for part in evaluate["components"] if part["name"] == "evaluator")
+        evaluator["settings"]["transform_state"] = mode
+        run = _start(mnist_store, mnist_project, evaluate, evaluation_input=_input(
+            "checkpoint", input_checkpoint_id=point,
+        ))
+        _wait(mnist_store, run)
+        evaluation, = reader.read(record="evaluations", run_id=run).payload["evaluations"]
+        detail = reader.read(record="evaluation", evaluation_id=evaluation["evaluation_id"]).payload
+        assert detail["input_checkpoint_id"] == point
+        if mode == "checkpoint":
+            assert [row["value"] for row in detail["measurements"]] == [
+                row["value"] for row in validation["measurements"]
+            ]
+        values = []
+        for position, measurement in enumerate(detail["measurements"], 1):
+            value = measurement["value"]
+            label = int(measurement["sample_id"].split("/")[1]) % 10
+            count = position + initial_count
+            sign = (-1) ** count
+            assert value["transform"] == {
+                "component": "transform", "position": position, "reproduction": {"count": count, "sign": sign},
+            }
+            pixels = np.full(784, sign * label * 25 / 255, dtype=np.float64)
+            logits = pixels @ parameters["weight"] + parameters["bias"]
+            assert np.isfinite(logits).all()
+            expected = np.argmax(logits)
+            assert value["prediction"] == expected and value["correct"] == (expected == label)
+            values.append(value["prediction"])
+        predictions[mode] = values
+    assert predictions["checkpoint"] != predictions["fresh"]
+
+
+def test_classifier_keeps_confirmed_measurement_when_finite_inputs_overflow(mnist_store, mnist_project):
+    (mnist_project / "src/overflow_mnist.py").write_text(
+        """
+import numpy as np
+
+from automl.transform import TransformResult
+from examples.mnist.classifier.store_components import StoreFlattenImages, StoreSoftmaxClassifier
+
+
+class LargeWeights(StoreSoftmaxClassifier):
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.parameters["weight"].fill(2)
+
+
+class ExtremePixels(StoreFlattenImages):
+    def apply(self, data, *, reproduction=None):
+        features = super().apply(data, reproduction=reproduction)
+        values = np.where(features.data == 0, np.float32(0), np.finfo(np.float32).max)
+        return TransformResult(values, features.reproduction)
+""",
+        encoding="utf-8",
+    )
+    train = _configuration(mnist_project, "classifier/train.yaml", trainer={"epochs": 1, "limit": 3})
+    next(part for part in train["components"] if part["name"] == "model")["class_name"] = "overflow_mnist.LargeWeights"
+    run = _start(mnist_store, mnist_project, train)
+    _wait(mnist_store, run)
+    initial, _ = _read(mnist_store, "checkpoints", run_id=run)["checkpoints"]
+    evaluate = _configuration(mnist_project, "classifier/evaluate.yaml", evaluator={"limit": 2})
+    transform = next(part for part in evaluate["components"] if part["name"] == "transform")
+    transform["class_name"] = "overflow_mnist.ExtremePixels"
+    evaluated = _start(mnist_store, mnist_project, evaluate, evaluation_input=_input(
+        "checkpoint", input_checkpoint_id=initial["checkpoint_id"],
+    ))
+    status = _wait(mnist_store, evaluated, "failed")
+    assert "non-finite affine output" in status["stages"][0]["reason"]
+    measured, = _evaluations(mnist_store, evaluated)
+    assert [row["sample_id"] for row in measured["measurements"]] == ["test/0"]
+    assert measured["aggregates"] == measured["evaluation_blobs"] == []
 
 
 def test_copy_and_reevaluate_mnist_with_the_recorded_external_version(mnist_store, mnist_project, tmp_path):
@@ -242,11 +426,19 @@ def test_copy_and_reevaluate_mnist_with_the_recorded_external_version(mnist_stor
         relocated[role] = copy
     setup_data(clone, relocated)
     assert (clone / CORPUS_PATH).is_symlink()
+    mount = clone / "data/relocated-mnist"
+    mount.symlink_to((clone / CORPUS_PATH).resolve(strict=True), target_is_directory=True)
+    evaluation["external_corpora"] = [{"corpus_id": "mnist", "path": "data/relocated-mnist"}]
     after = _start(restored, clone, evaluation, evaluation_input=evaluation_input)
     _wait(restored, after)
     measured, = _evaluations(restored, after)
     assert measured["input_checkpoint_id"] == test["input_checkpoint_id"]
     assert [row["value"] for row in measured["measurements"]] == [row["value"] for row in test["measurements"]]
+
+    mislabeled = {**evaluation, "external_corpora": [{"corpus_id": "other", "path": str(CORPUS_PATH)}]}
+    undeclared = _start(restored, clone, mislabeled, evaluation_input=evaluation_input)
+    status = _wait(restored, undeclared, "failed")
+    assert "must declare corpus 'mnist'" in status["stages"][0]["reason"]
 
     with relocated["test_images"].open("r+b") as stream:
         stream.seek(-1, 2)
@@ -307,6 +499,7 @@ def test_gan_keeps_repeated_draws_and_restores_model_weights_and_rng(mnist_store
     for index, row in enumerate(test["measurements"]):
         image = np.full((1, 784), index * 25 / 255, dtype=np.float32)
         generated = generator.generate(rng.standard_normal((1, generator.latent_dim), dtype=np.float32))
+        assert np.isfinite(generated).all()
         expected = np.rint(generated.reshape(28, 28) * 255).astype(np.uint8)
         np.testing.assert_array_equal(tiles[index], expected)
         images.append(image.reshape(28, 28))
@@ -314,31 +507,117 @@ def test_gan_keeps_repeated_draws_and_restores_model_weights_and_rng(mnist_store
         value = row["value"]
         assert (value["generation_index"], value["generation_seed"]) == (index, 12)
         logits = discriminator.logits(image).item(), discriminator.logits(generated).item()
-        assert (value["real_logit"], value["generated_logit"]) == pytest.approx(logits)
+        saved_logits = value["real_logit"], value["generated_logit"]
+        assert np.isfinite(logits).all() and np.isfinite(saved_logits).all()
+        assert saved_logits == pytest.approx(logits)
         losses.append((np.logaddexp(0, -logits[0]) + np.logaddexp(0, logits[1])) / 2)
     loss, mae = test["aggregates"]
-    assert loss["value"]["value"] == pytest.approx(np.mean(losses))
-    assert mae["value"]["value"] == pytest.approx(np.abs(np.mean(images, axis=0) - np.mean(fake, axis=0)).mean())
+    actual = loss["value"]["value"], mae["value"]["value"]
+    expected = np.mean(losses), np.abs(np.mean(images, axis=0) - np.mean(fake, axis=0)).mean()
+    assert np.isfinite(actual).all() and np.isfinite(expected).all()
+    assert actual == pytest.approx(expected)
 
 
-def test_gan_initialization_can_restore_only_the_named_generator(mnist_store, mnist_project):
+@pytest.mark.parametrize("initialize_discriminator", [False, True])
+def test_gan_initialization_restores_each_selected_model_from_its_input(
+    mnist_store, mnist_project, initialize_discriminator,
+):
     args = _gan(mnist_project)
     trained = _start(mnist_store, mnist_project, args)
     _wait(mnist_store, trained)
     points = _read(mnist_store, "checkpoints", run_id=trained)["checkpoints"]
     source = _checkpoint_state(mnist_store, points[-1])
-    changed = _gan(mnist_project, trainer={"steps": 1, "final_evaluators": None}, discriminator={"seed": 8})
+    inputs = [{"checkpoint_id": points[-1]["checkpoint_id"], "component_name": "generator"}]
+    expected_discriminator = Discriminator(seed=8).state_dict()
+    if initialize_discriminator:
+        second = _start(mnist_store, mnist_project, _gan(mnist_project, discriminator={"seed": 9}))
+        _wait(mnist_store, second)
+        point = _read(mnist_store, "checkpoints", run_id=second)["checkpoints"][-1]
+        inputs.append({"checkpoint_id": point["checkpoint_id"], "component_name": "discriminator"})
+        expected_discriminator = _checkpoint_state(mnist_store, point)["models"]["discriminator"]
+        assert expected_discriminator != source["models"]["discriminator"]
+    seed, rate = 19, .05
+    changed = _gan(mnist_project, trainer={"steps": 1, "seed": seed, "rate": rate, "final_evaluators": None},
+                   discriminator={"seed": 8})
     changed["plan"] = "train"
     initialized = _start(mnist_store, mnist_project, changed, link_kind="initialization",
-                         link_checkpoint_id=points[-1]["checkpoint_id"], initial_components=["generator"])
+                         initialization_inputs=inputs)
     _wait(mnist_store, initialized)
     run = _read(mnist_store, "run", run_id=initialized)
-    assert run["origin_run_id"] == trained
-    initial, _ = _read(mnist_store, "checkpoints", run_id=initialized)["checkpoints"]
+    assert run["origin_run_id"] is None
+    assert run["initialization_inputs"] == [
+        {"run_id": initialized, **item} for item in sorted(inputs, key=lambda item: item["component_name"])
+    ]
+    initial, final = _read(mnist_store, "checkpoints", run_id=initialized)["checkpoints"]
     state = _checkpoint_state(mnist_store, initial)
     assert state["progress"] == {"step": 0}
     assert state["models"]["generator"] == source["models"]["generator"]
-    assert state["models"]["discriminator"] == Discriminator(seed=8).state_dict()
+    assert state["models"]["discriminator"] == expected_discriminator
+    rng = np.random.default_rng(seed)
+    expected_samples = [f"train/{index}" for index in rng.integers(2, size=3)]
+    expected_noise = int(rng.integers(2**63, dtype=np.uint64))
+    draws = _usage(mnist_store, initialized)
+    assert [row["sample_id"] for row in draws] == expected_samples
+    assert [row["conditions"]["noise_seed"] for row in draws] == [expected_noise] * 3
+    _assert_gan_update(state, _checkpoint_state(mnist_store, final), draws, rate)
+
+
+def test_gan_continuation_uses_new_learning_rate_with_retained_draws(mnist_store, mnist_project):
+    args = _gan(mnist_project, trainer={"steps": 2, "save_every": 1})
+    trained = _start(mnist_store, mnist_project, args)
+    _wait(mnist_store, trained)
+    _, first, last = _read(mnist_store, "checkpoints", run_id=trained)["checkpoints"]
+    rate = 0.125
+    changed = _gan(mnist_project, trainer={"steps": 2, "rate": rate, "seed": 99})
+    resumed = _start(mnist_store, mnist_project, changed, origin_run_id=trained, link_kind="continuation",
+                     link_checkpoint_id=first["checkpoint_id"])
+    _wait(mnist_store, resumed)
+    final, = _read(mnist_store, "checkpoints", run_id=resumed)["checkpoints"]
+    original = _checkpoint_state(mnist_store, first)
+    baseline = _checkpoint_state(mnist_store, last)
+    actual = _checkpoint_state(mnist_store, final)
+    assert actual["training"]["rng"] == baseline["training"]["rng"]
+    assert actual["models"] != baseline["models"]
+
+    draws = _usage(mnist_store, resumed)
+    assert [(row["sample_id"], row["conditions"]) for row in draws] == [
+        (row["sample_id"], row["conditions"]) for row in _usage(mnist_store, trained)[-len(draws):]
+    ]
+    _assert_gan_update(original, actual, draws, rate)
+
+
+def _assert_gan_update(before, after, draws, rate):
+    images = np.repeat(
+        np.array([int(row["sample_id"].split("/")[1]) * 25 / 255 for row in draws])[:, None],
+        784,
+        axis=1,
+    )
+    generator = _model_parameters(before, "generator")
+    discriminator = _model_parameters(before, "discriminator")
+    latent_dim = generator["weight"].shape[0]
+    noise = np.random.default_rng(draws[0]["conditions"]["noise_seed"]).standard_normal(
+        (len(draws), latent_dim), dtype=np.float32,
+    ).astype(np.float64)
+
+    def sigmoid(values):
+        return 1 / (1 + np.exp(-values))
+
+    fake = sigmoid(noise @ generator["weight"] + generator["bias"])
+    real_delta = (sigmoid(images @ discriminator["weight"] + discriminator["bias"]) - 1) / (2 * len(images))
+    fake_delta = sigmoid(fake @ discriminator["weight"] + discriminator["bias"]) / (2 * len(fake))
+    discriminator_weight = discriminator["weight"] - rate * (images.T @ real_delta + fake.T @ fake_delta)
+    discriminator_bias = discriminator["bias"] - rate * (real_delta.sum(axis=0) + fake_delta.sum(axis=0))
+    delta = (sigmoid(fake @ discriminator_weight + discriminator_bias) - 1) / len(fake)
+    generator_delta = (delta @ discriminator_weight.T) * fake * (1 - fake)
+    for name, expected_weight, expected_bias in (
+        ("discriminator", discriminator_weight, discriminator_bias),
+        ("generator", generator["weight"] - rate * (noise.T @ generator_delta),
+         generator["bias"] - rate * generator_delta.sum(axis=0)),
+    ):
+        parameters = _model_parameters(after, name)
+        for observed, expected in ((parameters["weight"], expected_weight), (parameters["bias"], expected_bias)):
+            assert np.isfinite(observed).all() and np.isfinite(expected).all()
+            np.testing.assert_allclose(observed, expected, rtol=0, atol=2e-7)
 
 
 @pytest.mark.parametrize(("component", "split", "count"), [("validation", "validation", 4), ("evaluator", "test", 8)])
@@ -387,6 +666,14 @@ def test_gan_compare_checks_matching_inputs_and_exports_the_run_ids(mnist_store,
         (mnist_project / CONFIGS / name).write_text(yaml.safe_dump(args))
     monkeypatch.setattr(compare, "TRAINING", ((2, "train.yaml"), (3, "384_steps.yaml")))
     monkeypatch.setattr(compare, "EVALUATIONS", (("validation", 3, 11), ("test", 4, 12)))
+    read = mnist_store.read
+
+    def read_checkpoints_one_at_a_time(*args, **kwargs):
+        if kwargs.get("record") == "checkpoints":
+            kwargs["limit"] = 1
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(mnist_store, "read", read_checkpoints_one_at_a_time)
     compare.compare(mnist_store, project_root=mnist_project)
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [(row["step"], row["split"], row["count"]) for row in rows] == [

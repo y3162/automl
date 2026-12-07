@@ -18,7 +18,9 @@ automl read --read-only --record evaluation_blob --evaluation-id "$EVAL" --name 
 
 ## 続きと初期化
 
-続きには元の実行と保存点を指定する。学習手順は保存点の両モデルの重みと乱数状態を復元し、元と同じ設定なら次の更新で同じ画像順とノイズを使う。別の試行を初期化する場合は `link_kind="initialization"` と保存点を指定する。`initial_components=["generator"]` なら生成器の状態を引き継ぎ、識別器は指定した初期設定で作る。初期化の進捗と学習用乱数は新しい設定から始める。[続きと初期化の規則](../../../20_basic_design/05_checkpoints_and_resume.md)
+続きには元の実行と保存点を指定する。保存点の両モデルの重みと乱数状態を復元するため、同じ設定なら次の更新で同じ画像順とノイズを使う。SGD には今回の `rate` を適用し、各更新のログに記録する。構成の `seed` は新規学習と初期化の乱数列の開始条件になる。生成器と識別器の演算で非有限の出力を検出した場合はそこで処理を停止し、確定済みの測定を保持する。
+
+初期化には `link_kind="initialization"` と `initialization_inputs` を指定する。`[{"checkpoint_id": 12, "component_name": "generator"}]` なら生成器を保存点 12 から読み込み、識別器は新しい設定で作る。別の保存点の識別器も使う場合は、その保存点 ID と `component_name="discriminator"` の組を追加する。進捗と学習用乱数は新しい設定から始める。 [続きと初期化の規則](../../../20_basic_design/05_checkpoints_and_resume.md)
 
 ## 学習更新の数値回帰
 

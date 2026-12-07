@@ -1,8 +1,10 @@
 import pytest
 
 from automl.evaluator import Evaluator
+from automl.experiment import load_start_config
 from automl.experiment.config import Components, load_config, resolve_config
 from automl.experiment.errors import ExperimentError
+from automl.experiment.values import json_text, parse_json
 from automl.trainer import Trainer
 
 
@@ -24,6 +26,33 @@ class SelectEvaluator(Evaluator):
 
     def evaluate(self, components, context, model, *, predictions=None):
         return {"complete": True}
+
+
+def test_yaml_and_json_use_the_same_number_types(tmp_path):
+    literals = [
+        "1", "1.0", "1e0", "1e-3", "1.5E3", "-7E+02",
+        "-0", "-0.0", "-0e+2", "5e-324", "-1e-999",
+        "1" + "0" * 4500,
+    ]
+    path = tmp_path / "numeric.yaml"
+    path.write_text("values:\n" + "".join(f"  - {literal}\n" for literal in literals), encoding="utf-8")
+    expected = parse_json("[" + ",".join(literals) + "]")
+    actual = load_start_config(path)["values"]
+    assert [type(value) for value in actual] == [type(value) for value in expected]
+    assert json_text(actual) == json_text(expected)
+
+
+def test_yaml_quoting_and_merge_preserve_explicit_settings(tmp_path):
+    path = tmp_path / "quoted.yaml"
+    path.write_text(
+        'defaults: &defaults {rate: 1e-3, label: "1e-3"}\n'
+        "settings: {<<: *defaults, rate: '1e-3'}\n",
+        encoding="utf-8",
+    )
+    actual = load_start_config(path)
+    assert actual["defaults"] == {"rate": 0.001, "label": "1e-3"}
+    assert actual["settings"] == {"rate": "1e-3", "label": "1e-3"}
+    assert load_config(path, tmp_path) == actual
 
 
 def test_repeated_implementation_switch_discards_saved_settings(tmp_path):

@@ -1,6 +1,6 @@
 """Local machine-learning experiments and their recorded facts."""
 
-__all__ = ["Store", "Error", "Result"]
+__all__ = ["Store", "Error", "Result", "load_start_config"]
 
 
 def __getattr__(name):
@@ -10,6 +10,9 @@ def __getattr__(name):
     if name in {"Error", "Result"}:
         from . import values
         return getattr(values, name)
+    if name == "load_start_config":
+        from .config import load_start_config
+        return load_start_config
     # Existing projects can still import the pre-Store Python interfaces explicitly.
     if name == "Experiment":
         from .api import Experiment

@@ -4,6 +4,7 @@ from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from uuid import uuid4
 
 import pytest
 
@@ -17,22 +18,29 @@ from automl.paths import store_work_directory
 def _run(database, *, corpora=(), origin=None, checkpoint=None):
     with database.transaction(write=True, create=True) as db:
         digest = database.put_blob(db, b"test source")
+        launch_id = uuid4().hex
+        request_id = f"start-{launch_id}"
+        arguments = {
+            "external_corpora": [{"corpus_id": corpus, "path": f"data/{corpus}"} for corpus in corpora],
+            "evaluation_input": None,
+            "prediction": None,
+        }
+        db.execute(
+            "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, '{}')",
+            (request_id, json_text(arguments)),
+        )
         run = db.execute(
-            "INSERT INTO runs (plan, state, accepted_at, source_digest, "
+            "INSERT INTO runs (launch_id, start_request_id, plan, state, accepted_at, source_digest, "
             "origin_run_id, link_kind, link_checkpoint_id) "
-            "VALUES ('train', 'running', '2026-12-03T00:00:00Z', ?, ?, ?, ?)",
-            (digest, origin, "continuation" if checkpoint else None, checkpoint),
+            "VALUES (?, ?, 'train', 'running', '2026-12-03T00:00:00Z', ?, ?, ?, ?)",
+            (launch_id, request_id, digest, origin, "continuation" if checkpoint else None, checkpoint),
         ).lastrowid
         db.executemany(
             "INSERT INTO components (run_id, name, role, class_name, settings) VALUES (?, ?, ?, ?, '{}')",
             [(run, "data", "data", "cases.Data"), (run, "trainer", "trainer", "cases.Trainer")],
         )
-        arguments = {
-            "external_corpora": [{"corpus_id": corpus, "path": f"data/{corpus}"} for corpus in corpora]
-        }
         db.execute(
-            "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, ?)",
-            (f"start-{run}", json_text(arguments), json_text({"run_id": run})),
+            "UPDATE requests SET result = ? WHERE request_id = ?", (json_text({"run_id": run}), request_id),
         )
     return run
 
@@ -186,6 +194,28 @@ def test_recipe_version_preserves_corpus_and_version_sample_references(store_run
     assert saved["samples"][0]["sample_inputs"] == [
         {**ref, "version_id": "recipe", "sample_id": "test"} for ref in reversed(refs)
     ]
+
+
+def test_identical_recipe_registration_checks_the_current_run_declaration(store_run):
+    database, run = store_run
+    _register(database, run, _bytes())
+    version = _recipe(inputs=_version_inputs())
+    _register(database, run, version)
+    undeclared = _run(database)
+    with pytest.raises(Error, match="must declare corpora"):
+        _register(database, undeclared, version)
+    saved, _ = _read(database, "version", version_id="recipe")
+    assert saved["run_id"] == run
+
+
+def test_identical_byte_version_can_be_resubmitted_without_its_original_mount(store_run):
+    database, first = store_run
+    version = _bytes() | {"version_inputs": [_version_inputs()[0]]}
+    assert _register(database, first, version) == "bytes"
+    later = _run(database)
+    assert _register(database, later, version) == "bytes"
+    saved, _ = _read(database, "version", version_id="bytes")
+    assert saved["run_id"] == first
 
 
 @pytest.mark.parametrize("change", ["recipe", "criteria", "input", "sample ref", "split", "kind", "sample"])

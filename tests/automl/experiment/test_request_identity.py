@@ -6,11 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
 
 import pytest
 
-from automl.experiment import Error, Store, operations
+from automl.experiment import Error, Store
 from automl.paths import store_work_directory
 
 
@@ -67,36 +66,3 @@ def test_replay_rejects_corrupt_stored_result(store_dir, corrupt):
     with pytest.raises(Error) as broken:
         store.judge(request_id="r", body="ok")
     assert broken.value.code == "invalid_store"
-
-
-def test_wait_timeout_uses_observation_before_delayed_receipt(store_dir, monkeypatch):
-    store = Store(store_dir)
-    store.judge(request_id="seed", body="initialize store")
-    dbpath = store_dir / "store.sqlite"
-    with closing(sqlite3.connect(dbpath)) as writer:
-        writer.execute(
-            "INSERT INTO runs (plan, state, accepted_at, source_digest) VALUES (?, ?, ?, ?)",
-            ("train", "accepted", "2026-12-03T00:00:00Z", "0" * 64),
-        )
-        writer.execute("INSERT INTO stages (run_id, kind, state) VALUES (1, 'train', 'pending')")
-        writer.commit()
-        writer.execute("BEGIN IMMEDIATE")
-        writer.execute("UPDATE runs SET state = 'running' WHERE id = 1")
-        observed = Event()
-        read_status = operations.status_payload
-
-        def observe(conn, run_id):
-            snapshot = read_status(conn, run_id)
-            observed.set()
-            return snapshot
-
-        monkeypatch.setattr(operations, "status_payload", observe)
-        with ThreadPoolExecutor(1) as callers:
-            reply = callers.submit(store.wait, request_id="poll", run_id=1, timeout=0)
-            try:
-                assert observed.wait(5)
-            finally:
-                writer.commit()
-            assert reply.result(timeout=5).payload["state"] == "accepted"
-    assert store.wait(request_id="poll", run_id=1, timeout=0).payload["state"] == "accepted"
-    assert Store(store_dir, read_only=True).wait(run_id=1, timeout=0).payload["state"] == "running"

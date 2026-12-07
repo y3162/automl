@@ -1,18 +1,16 @@
 """Writer rendezvous, liveness and terminal run state."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import os
-from pathlib import Path
 import re
 from selectors import DefaultSelector, EVENT_READ
 import stat
 import subprocess
-from tempfile import mkdtemp
 from threading import Thread
 
-from automl.paths import store_work_directory, sync_path
+from automl.paths import store_path_digest, store_work_directory, sync_path
 
 from .facts import record_log
 from .values import ACTIVE, TERMINAL, Error, json_text, parse_json
@@ -36,26 +34,43 @@ def run_directory(store, run_id):
     return store_work_directory(store) / "runs" / str(run_id)
 
 
-def active_workspace(store, run_id):
-    directory = run_directory(store, run_id)
+def launch_workspace(store, run_id, launch_id):
+    if not isinstance(launch_id, str) or not re.fullmatch(r"[a-f0-9]{32}", launch_id):
+        raise ValueError("Invalid launch ID")
+    return run_directory(store, run_id) / launch_id
+
+
+@contextmanager
+def open_workspace(workspace):
+    """Keep accesses to the record and logs relative to one directory."""
+    descriptor = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        name = (directory / "current").read_text(encoding="ascii")
-    except (OSError, UnicodeError):
-        return None
-    if re.fullmatch(r"writer-[a-z0-9_]+", name):
-        return directory / name
-    return None
+        yield descriptor
+    finally:
+        os.close(descriptor)
 
 
-def launch_writer(database, run_id, request_id, external_corpora):
+def liveness_identity(store, run_id, launch_id, directory_fd, live):
+    """Bind the record to its launch, directory, and actual locked inode."""
+    directory_info = os.fstat(directory_fd)
+    lock_info = os.fstat(live.fileno())
+    return {
+        "store_path_digest": store_path_digest(store),
+        "run_id": run_id,
+        "launch_id": launch_id,
+        "directory": [directory_info.st_dev, directory_info.st_ino],
+        "lock": [lock_info.st_dev, lock_info.st_ino],
+    }
+
+
+def launch_writer(database, run_id, request_id, external_corpora, launch_id):
     """Publish liveness before the caller commits the accepted run."""
     from .source import process_command, process_environment
 
-    directory = run_directory(database.root, run_id)
+    workspace = launch_workspace(database.root, run_id, launch_id)
     process = None
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        workspace = Path(mkdtemp(prefix="writer-", dir=directory))
+        workspace.mkdir(parents=True, mode=0o700)
         (workspace / "launch.json").write_text(
             json_text({
                 "request_id": request_id,
@@ -69,8 +84,9 @@ def launch_writer(database, run_id, request_id, external_corpora):
                 with (workspace / "writer.stderr").open("wb") as errors:
                     process = subprocess.Popen(
                         process_command("automl.experiment.writer", database.root, run_id,
-                                        workspace, ready_write),
-                        cwd=database.root.parent, env=process_environment(), stdin=subprocess.DEVNULL,
+                                        launch_id, ready_write),
+                        cwd=database.root.parent, env=process_environment(workspace=workspace),
+                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
                         pass_fds=(ready_write,),
                     )
@@ -83,13 +99,7 @@ def launch_writer(database, run_id, request_id, external_corpora):
         finally:
             os.close(ready_read)
 
-        # A rolled-back allocation may reuse the same run ID. Each attempt
-        # owns a different lock, and only the selected writer may claim the run.
-        publication = workspace / "publish"
-        publication.write_text(workspace.name, encoding="ascii")
-        sync_path(publication)
-        publication.replace(directory / "current")
-        sync_path(directory)
+        sync_path(workspace.parent)
     except BaseException as exc:
         if process is not None:
             process.kill()
@@ -103,19 +113,26 @@ def launch_writer(database, run_id, request_id, external_corpora):
     Thread(target=process.wait, name=f"automl-writer-{run_id}", daemon=True).start()
 
 
-def captured_logs(workspace):
+def captured_logs(directory_fd):
     logs = {}
     for name in _LOG_NAMES:
         try:
-            logs[name] = (workspace / name).read_bytes()
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         except FileNotFoundError:
             logs[name] = b""
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise Error("invalid_store", f"Captured {name} must be a regular file.")
+                logs[name] = stream.read()
     return logs
 
 
-def finalize(database, db, run_id, *, returncode, logs, lost=False):
+def finalize(database, db, run_id, launch_id, *, returncode, logs, lost=False):
     """Commit the result once the generated child has exited or was never launched."""
-    run = db.execute("SELECT plan, state, stop_request_id FROM runs WHERE id=?", (run_id,)).fetchone()
+    run = db.execute(
+        "SELECT plan, state, stop_request_id FROM runs WHERE id=? AND launch_id=?", (run_id, launch_id),
+    ).fetchone()
     if run is None or run["state"] in TERMINAL:
         return
     if run["state"] not in ACTIVE or run["plan"] not in _STAGES:
@@ -160,42 +177,50 @@ def finalize(database, db, run_id, *, returncode, logs, lost=False):
 
 
 @contextmanager
-def _released_workspace(store, run_id):
-    workspace = active_workspace(store, run_id)
-    if workspace is None:
-        yield None
-        return
-    try:
-        fd = os.open(workspace / "writer.json", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        yield None
-        return
-    with os.fdopen(fd, "r+b") as live:
-        if not stat.S_ISREG(os.fstat(live.fileno()).st_mode):
+def _released_workspace(store, run_id, launch_id):
+    with ExitStack() as stack:
+        try:
+            workspace = launch_workspace(store, run_id, launch_id)
+            directory_fd = stack.enter_context(open_workspace(workspace))
+            fd = os.open("writer.json", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+            live = stack.enter_context(os.fdopen(fd, "r+b"))
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except (OSError, ValueError):
             yield None
             return
+        if not regular:
+            yield None
+            return
+
         try:
             fcntl.flock(live, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            mark = parse_json(live.read(256).decode("ascii"))
+            mark = parse_json(live.read(1024).decode("ascii"))
+            identity = liveness_identity(store, run_id, launch_id, directory_fd, live)
         except (Error, OSError, ValueError):
-            mark = None
+            yield None
+            return
         pid = mark.get("pid") if isinstance(mark, dict) else None
-        yield workspace if type(pid) is int and pid > 0 else None
+        if type(pid) is not int or pid <= 0 or mark != {**identity, "pid": pid}:
+            yield None
+            return
+        # Read captured logs relative to the same directory even if its name changes.
+        yield directory_fd
 
 
-def writer_exited(store, run_id):
+def writer_exited(store, run_id, launch_id):
     """Probe for a released liveness lock without changing the store."""
-    with _released_workspace(store, run_id) as workspace:
-        return workspace is not None
+    with _released_workspace(store, run_id, launch_id) as directory_fd:
+        return directory_fd is not None
 
 
 def reconcile_run(database, db, run_id):
     """Leave a run active until an exclusive lock confirms both processes ended."""
-    row = db.execute("SELECT state FROM runs WHERE id=?", (run_id,)).fetchone()
+    row = db.execute("SELECT state, launch_id FROM runs WHERE id=?", (run_id,)).fetchone()
     if row is None or row["state"] not in ACTIVE:
         return row["state"] if row is not None else None
-    with _released_workspace(database.root, run_id) as workspace:
-        if workspace is None:
+    launch_id = row["launch_id"]
+    with _released_workspace(database.root, run_id, launch_id) as directory_fd:
+        if directory_fd is None:
             return row["state"]
-        finalize(database, db, run_id, returncode=None, logs=captured_logs(workspace), lost=True)
+        finalize(database, db, run_id, launch_id, returncode=None, logs=captured_logs(directory_fd), lost=True)
     return "interrupted"

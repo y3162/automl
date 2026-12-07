@@ -4,21 +4,25 @@ import shutil
 import sqlite3
 from collections import Counter
 from contextlib import closing, contextmanager
+from io import BytesIO
 from pathlib import Path
 from threading import Event
+from zipfile import ZipFile
 
 import pytest
-import yaml
 
 pytest.importorskip("torch")
 pytest.importorskip("torchaudio")
 
-from automl.experiment import Experiment
+from speech_numeric_assertions import assert_finite_close
+
+from automl.experiment import Experiment, Store, load_start_config
+from automl.experiment.values import json_text
 from corpora.index import setup_audio
 from methods.asr_guided_se.v1 import data as voicebank_data
 from methods.asr_guided_se.v1.catalog import audit_catalog
 from methods.asr_guided_se.v1.data import SNR_RECIPE, VoiceBankPairs, prepare_manifest, prepare_snr_manifest
-from methods.asr_guided_se.v1.voicebank_recipe import open_source_path
+from methods.asr_guided_se.v1.voicebank_recipe import open_source_path, render_pair
 
 
 def test_local_recipe_reproduces_the_recorded_version_and_changes_only_the_shift(tmp_path):
@@ -32,9 +36,12 @@ def test_local_recipe_reproduces_the_recorded_version_and_changes_only_the_shift
 
     minus15 = prepare_snr_manifest(tmp_path, -15.0)
     assert minus15.name == "voicebank_m15db.jsonl"
-    # Original dataset version of the A0–A7 manifest, including sample order.
-    expected_version = "b0d4e0bc29a3cbe3a951d07bb29a96c9b872a69ed9c647abf273d5c0c1b6f98c"
-    assert hashlib.sha256(minus15.read_bytes()).hexdigest() == expected_version
+    expected_manifest_sha = "b0d4e0bc29a3cbe3a951d07bb29a96c9b872a69ed9c647abf273d5c0c1b6f98c"
+    assert hashlib.sha256(minus15.read_bytes()).hexdigest() == expected_manifest_sha
+    parameters = {"recipe": str(SNR_RECIPE), "snr_shift_db": -15, "sha256": expected_manifest_sha}
+    expected_rows, provenance = VoiceBankPairs(parameters, root=tmp_path)._read_run_manifest()
+    assert len(expected_rows) == 12_396 and provenance["kind"] == "snr_recipe"
+    assert provenance["manifest_sha256"] == expected_manifest_sha
     minus10 = prepare_snr_manifest(tmp_path, -10)
     assert minus10.name == "voicebank_m10db.jsonl"
     splits = Counter()
@@ -51,13 +58,13 @@ def test_local_recipe_reproduces_the_recorded_version_and_changes_only_the_shift
     ablations = [(False, False, False), (True, False, False), (False, True, False), (False, False, True),
                  (True, True, False), (True, False, True), (False, True, True), (True, True, True)]
     for path, enabled in zip(sorted((tmp_path / directory).glob("A*.yaml")), ablations, strict=True):
-        config = yaml.safe_load(path.read_text())
+        config = load_start_config(path)
         assert config["plan"] == "train"
         assert {item["corpus_id"] for item in config["external_corpora"]} == {
             "vctk_0_80", "demand_48khz", "babble", "ssn",
         }
         parts = {item["name"]: item for item in config["components"]}
-        assert parts["dataset"]["settings"]["sha256"] == expected_version
+        assert parts["dataset"]["settings"]["sha256"] == expected_manifest_sha
         assert parts["dataset"]["settings"]["recipe"] == str(SNR_RECIPE)
         assert parts["dataset"]["settings"]["snr_shift_db"] == -15
         guidance = parts["model"]["settings"]["guidance"]
@@ -72,9 +79,10 @@ def test_local_recipe_reproduces_the_recorded_version_and_changes_only_the_shift
         stream.write(duplicated)
     with pytest.raises(ValueError, match="Duplicate VoiceBank sample ID"):
         prepare_snr_manifest(tmp_path, -15)
-    assert hashlib.sha256(minus15.read_bytes()).hexdigest() == expected_version
-    minus15.write_text(minus10.read_text())
-    dataset = VoiceBankPairs({"manifest": str(minus15.relative_to(tmp_path)), "sha256": expected_version}, root=tmp_path)
+    assert hashlib.sha256(minus15.read_bytes()).hexdigest() == expected_manifest_sha
+    staged = tmp_path / "recipes/mismatched.jsonl"
+    shutil.copyfile(minus10, staged)
+    dataset = VoiceBankPairs({"manifest": "recipes/mismatched.jsonl", "sha256": expected_manifest_sha}, root=tmp_path)
     with pytest.raises(ValueError, match="manifest checksum mismatch"):
         dataset.open_for_run("dataset")
 
@@ -143,6 +151,7 @@ def test_prepare_manifest_checks_candidate_before_replacing_a_valid_manifest(tmp
     add_pair("trainset_28spk", "p001_001")
     setup_audio(tmp_path, {"voicebank_demand": corpus}, jobs=1)
     published = prepare_manifest(tmp_path)
+    assert published == tmp_path / "recipes/voicebank28.jsonl"
     original = published.read_bytes()
     dataset = VoiceBankPairs.build({}, root=tmp_path)
     version = dataset.create_version("prepared")
@@ -150,17 +159,19 @@ def test_prepare_manifest_checks_candidate_before_replacing_a_valid_manifest(tmp
 
     def register(component_name, definition):
         assert component_name == "dataset"
-        assert definition["version_id"] == version
-        assert definition["kind"] == "recipe"
-        assert definition["criteria"]["manifest_sha256"] == version
+        canonical = {key: value for key, value in definition.items() if key != "version_id"}
+        assert definition["version_id"] == hashlib.sha256(json_text(canonical).encode("utf-8")).hexdigest()
+        assert definition["version_id"] != version  # The legacy catalog uses the file digest.
+        assert definition["recipe"]["paired_corpus_id"] == "voicebank_demand"
         corpus_input, = definition["version_inputs"]
         assert corpus_input["corpus_id"] == "voicebank_demand"
         sample, = definition["samples"]
         assert sample["sample_id"] == "p001_001" and sample["split"] == "train"
         assert len(sample["sample_inputs"]) == 2
-        return version
+        return definition["version_id"]
 
     monkeypatch.setattr(voicebank_data.runtime, "register_version", register)
+    monkeypatch.setattr(voicebank_data.runtime, "record_log", lambda name, data: None)
     assert dataset.open_for_run("dataset")[1].sample_ids("train") == ["p001_001"]
 
     add_pair("testset", "p001_001")
@@ -170,6 +181,115 @@ def test_prepare_manifest_checks_candidate_before_replacing_a_valid_manifest(tmp
     assert published.read_bytes() == original
     assert list(published.parent.iterdir()) == [published]
     assert dataset.open_version(version).sample_ids("train") == ["p001_001"]
+
+
+def test_prepared_default_and_moved_manifest_have_the_same_public_version(tmp_path, monkeypatch, store_directory):
+    import soundfile as sf
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("MKL_NUM_THREADS", "1")
+    project = tmp_path / "project"
+    source = Path(__file__).resolve().parents[2] / "src"
+    for package in ("methods", "corpora"):
+        shutil.copytree(source / package, project / "src" / package, ignore=shutil.ignore_patterns("__pycache__"))
+    (project / "src/read_pairs.py").write_text('''\
+from automl import runtime
+
+
+class UnusedModel:
+    def __init__(self, settings):
+        pass
+
+
+class ReadPairs:
+    def __init__(self, settings):
+        pass
+
+    def run(self, components):
+        version_id, pairs = components["dataset"].open_for_run("dataset")
+        for position, sample in enumerate(pairs.iter_samples(split="train"), 1):
+            runtime.record_usage(0, position, version_id, sample.sample_id, {
+                "waves": [track.tolist() for track in sample.data],
+                "transcript": sample.metadata["transcript"],
+            })
+''', encoding="utf-8")
+    corpus = tmp_path / "voicebank"
+    for name, value in [("clean", .25), ("noisy", .5)]:
+        directory = corpus / f"{name}_trainset_28spk_wav"
+        directory.mkdir(parents=True)
+        sf.write(directory / "p001_001.wav", [value, -value], 16000, subtype="PCM_16")
+    (corpus / "log_trainset_28spk.txt").write_text("p001_001 bus 10\n", encoding="utf-8")
+    (corpus / "trainset_28spk_txt").mkdir()
+    (corpus / "trainset_28spk_txt/p001_001.txt").write_text("original transcript\n", encoding="utf-8")
+    setup_audio(project, {"voicebank_demand": corpus}, jobs=1)
+    manifest = prepare_manifest(project)
+    original = manifest.read_bytes()
+    sha = hashlib.sha256(original).hexdigest()
+    (manifest.parent / ".automl-preparing-partial").write_bytes(b"a concurrent preparation candidate")
+    store = Store(store_directory)
+
+    def run(request_id, settings, input_path=None, input_bytes=None, *, corpus_path="data/corpora/voicebank_demand"):
+        run_id = store.start(
+            request_id=request_id, project_root=project, plan="train",
+            external_corpora=[{"corpus_id": "voicebank_demand", "path": corpus_path}],
+            components=[
+                {"name": "trainer", "role": "trainer", "class_name": "read_pairs.ReadPairs"},
+                {"name": "model", "role": "model", "class_name": "read_pairs.UnusedModel"},
+                {"name": "dataset", "role": "data", "class_name": "methods.asr_guided_se.v1.data.VoiceBankPairs",
+                 "settings": settings},
+            ],
+        ).payload["run_id"]
+        state = store.wait(request_id=request_id + "-wait", run_id=run_id, timeout=90).payload
+        reader = Store(store_directory, read_only=True)
+        logs = reader.read(record="logs", run_id=run_id).payload["logs"]
+        if state["state"] != "succeeded":
+            stderr = next(item for item in logs if item["name"] == "stderr")
+            diagnostic = reader.read(record="log", log_id=stderr["log_id"]).blobs[stderr["digest"]]
+            pytest.fail(f"{state!r}\n{diagnostic.decode('utf-8', errors='replace')}")
+        record = reader.read(record="run", run_id=run_id)
+        with ZipFile(BytesIO(record.blobs[record.payload["source_digest"]])) as frozen:
+            assert "recipes/.automl-preparing-partial" not in frozen.namelist()
+            if input_path is not None:
+                assert frozen.read(input_path) == input_bytes
+            else:
+                assert not any(name.startswith("recipes/") for name in frozen.namelist())
+        usage, = reader.read(record="usages", run_id=run_id).payload["usages"]
+        inputs = [log["log_id"] for log in logs if log["name"] == "dataset-input-dataset"]
+        if input_path is not None:
+            log_id, = inputs
+            log = reader.read(record="log", log_id=log_id)
+            assert json.loads(log.blobs[log.payload["digest"]]) == {
+                "kind": "manifest", "path": input_path, "version_id": usage["version_id"],
+                "manifest_sha256": hashlib.sha256(input_bytes).hexdigest(),
+            }
+        else:
+            assert inputs == []
+        assert usage["sample_id"] == "p001_001"
+        assert usage["conditions"]["waves"] == [[.5, -.5], [1., -1.]]
+        return usage
+
+    default = run("default-manifest", {"sha256": sha}, "recipes/voicebank28.jsonl", original)
+    alias = "recipes/relocated/pairs.jsonl"
+    (project / alias).parent.mkdir()
+    manifest.rename(project / alias)
+    moved = run("renamed-manifest", {"manifest": alias, "sha256": sha}, alias, original)
+    assert moved["version_id"] == default["version_id"]
+    version = Store(store_directory, read_only=True).read(record="version", version_id=default["version_id"]).payload
+    assert version["recipe"]["pairs"] == [json.loads(original)]
+    assert version["run_id"] == default["run_id"]
+
+    changed = (json.dumps(json.loads(original) | {"transcript": "updated transcript"}) + "\n").encode("utf-8")
+    (project / alias).write_bytes(changed)
+    updated = run("changed-manifest", {"manifest": alias}, alias, changed)
+    assert updated["version_id"] != default["version_id"]
+    assert updated["conditions"]["transcript"] == "updated transcript"
+
+    (project / alias).unlink()
+    (project / "data/corpora/voicebank_demand").unlink()
+    (project / "data/recordings").symlink_to(corpus, target_is_directory=True)
+    reused = run("retained-version", {"version_id": default["version_id"]}, corpus_path="data/recordings")
+    assert reused["version_id"] == default["version_id"]
+    assert reused["conditions"] == default["conditions"]
 
 
 @pytest.mark.parametrize("setting", ["manifest", "corpus"])
@@ -210,7 +330,6 @@ def _snr_pair(root):
 @pytest.mark.parametrize("replace_file", [False, True], ids=["rewrite", "replace"])
 def test_recipe_uses_verified_snapshot_and_checks_later_reads(tmp_path, monkeypatch, replace_file):
     import soundfile as sf
-    import torch
 
     monkeypatch.setenv("AUTOML_STORE", str(tmp_path / "data/store"))
     settings, manifest, row, paths = _snr_pair(tmp_path)
@@ -223,7 +342,7 @@ def test_recipe_uses_verified_snapshot_and_checks_later_reads(tmp_path, monkeypa
     clean, noisy = view.get_sample("utterance").data
     assert clean.shape == noisy.shape == (160,)
     assert clean[80].item() > 0.5
-    torch.testing.assert_close(clean, noisy * (2 / 3))
+    assert_finite_close(clean, noisy * (2 / 3))
 
     speech = paths["speech"]
     original = speech.read_bytes()
@@ -244,11 +363,28 @@ def test_recipe_uses_verified_snapshot_and_checks_later_reads(tmp_path, monkeypa
         patch.setattr(sf, "SoundFile", replace_before_decode)
         checked = view.get_sample("utterance").data
     assert not replacement.exists()
-    torch.testing.assert_close(checked, (clean, noisy), rtol=0, atol=0)
+    assert_finite_close(checked, (clean, noisy), rtol=0, atol=0)
     with pytest.raises(ValueError, match="Audio checksum mismatch"):
         view.get_sample("utterance")
     speech.write_bytes(original)
-    torch.testing.assert_close(view.get_sample("utterance").data[0], clean, rtol=0, atol=0)
+    assert_finite_close(view.get_sample("utterance").data[0], clean, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("source_value", "gain", "message"), [
+    (float("nan"), 1, "Non-finite values in decoded audio"),
+    (float("inf"), 1, "Non-finite values in decoded audio"),
+    (0.25, 1e40, "Non-finite values while mixing or converting VoiceBank utterance utterance"),
+])
+def test_recipe_rejects_nonfinite_source_or_mixed_audio(tmp_path, source_value, gain, message):
+    import soundfile as sf
+
+    settings, _, row, paths = _snr_pair(tmp_path)
+    speech = paths["speech"]
+    sf.write(speech, [source_value] * 480, 48000, subtype="FLOAT")
+    row["sources"]["speech"]["sha256"] = hashlib.sha256(speech.read_bytes()).hexdigest()
+    row["clean_gain"] = gain
+    with pytest.raises(FloatingPointError, match=message):
+        render_pair(tmp_path / settings["corpus"], row)
 
 
 @pytest.mark.parametrize(("invalid", "message"), [
@@ -446,8 +582,8 @@ def test_voicebank_lookup_rebuilds_from_registered_jsonl_and_preserves_split_ord
             view.get_sample("missing")
         sample = view.get_sample("b")
         assert sample.metadata == {"transcript": "b"}
-        torch.testing.assert_close(sample.data[0], torch.tensor([0.5, -0.25]))
-        torch.testing.assert_close(sample.data[1], torch.tensor([1.0, -0.5]))
+        assert_finite_close(sample.data[0], torch.tensor([0.5, -0.25]))
+        assert_finite_close(sample.data[1], torch.tensor([1.0, -0.5]))
 
     view = dataset.open_version(version)
     assert_content(view)

@@ -1,26 +1,24 @@
 """Commit evaluations and their facts within the writer's transaction."""
 
 from .facts import require_sample
+from .lifecycle import now
 from .values import Error, digest_bytes, integer, invalid, json_text, nonempty, object_fields
 
 
-INPUT_FIELDS = (
-    "input_kind",
-    "input_checkpoint_id",
-    "input_version_id",
-    "input_measurement_evaluation_id",
-    "input_measurement_version_id",
-    "input_measurement_sample_id",
-)
 _INPUT_REFERENCES = {
-    "checkpoint": INPUT_FIELDS[1:2],
-    "prediction": INPUT_FIELDS[2:3],
-    "measurement": INPUT_FIELDS[3:],
+    "checkpoint": ("input_checkpoint_id",),
+    "prediction": ("input_version_id",),
+    "measurement": (
+        "input_measurement_evaluation_id", "input_measurement_version_id", "input_measurement_sample_id",
+    ),
+    "evaluation_blob": ("input_blob_evaluation_id", "input_blob_name"),
 }
+INPUT_FIELDS = ("input_kind", *(field for fields in _INPUT_REFERENCES.values() for field in fields))
+_INPUT_INTEGER_FIELDS = {"input_checkpoint_id", "input_measurement_evaluation_id", "input_blob_evaluation_id"}
 
 
 def normalize_input(value):
-    """Return all six input fields with one complete, kind-specific reference."""
+    """Return the normalized input fields with one complete, kind-specific reference."""
     value = object_fields(value, "evaluation_input", required=("input_kind",),
                           optional=INPUT_FIELDS[1:])
     kind = nonempty(value["input_kind"], "input_kind")
@@ -30,7 +28,7 @@ def normalize_input(value):
     result = {field: value.get(field) for field in INPUT_FIELDS}
     for field in INPUT_FIELDS[1:]:
         if field in fields:
-            if field in ("input_checkpoint_id", "input_measurement_evaluation_id"):
+            if field in _INPUT_INTEGER_FIELDS:
                 integer(result[field], field, minimum=1)
             else:
                 nonempty(result[field], field)
@@ -43,7 +41,7 @@ def checkpoint_input(checkpoint_id):
     return normalize_input({"input_kind": "checkpoint", "input_checkpoint_id": checkpoint_id})
 
 
-def require_checkpoint(database, connection, checkpoint_id, *, run_id=None):
+def require_checkpoint(database, connection, checkpoint_id, *, run_id=None, observed_blobs=None):
     """Verify that the selected checkpoint still has a valid state blob."""
     row = connection.execute(
         "SELECT run_id, state_digest FROM checkpoints WHERE id = ?", (checkpoint_id,),
@@ -54,13 +52,15 @@ def require_checkpoint(database, connection, checkpoint_id, *, run_id=None):
         raise invalid(f"Checkpoint {checkpoint_id} was not created by run {run_id}.")
     if row["state_digest"] is None:
         raise invalid(f"Checkpoint {checkpoint_id} no longer has retained state.")
-    database.read_blob(row["state_digest"], db=connection)
+    database.require_blob(connection, row["state_digest"], observed_blobs=observed_blobs)
     return row
 
 
 def _require_row(connection, query, parameters, detail):
-    if connection.execute(query, parameters).fetchone() is None:
+    row = connection.execute(query, parameters).fetchone()
+    if row is None:
         raise Error("not_found", detail)
+    return row
 
 
 def _require_measurement(connection, evaluation_id, version_id, sample_id):
@@ -73,19 +73,26 @@ def _require_measurement(connection, evaluation_id, version_id, sample_id):
     )
 
 
-def validate_input(database, connection, normalized):
+def validate_input(database, connection, normalized, *, observed_blobs=None):
     """Check the target of a normalized evaluation input in this transaction."""
     kind = normalized["input_kind"]
     if kind == "checkpoint":
-        require_checkpoint(database, connection, normalized["input_checkpoint_id"])
+        require_checkpoint(database, connection, normalized["input_checkpoint_id"], observed_blobs=observed_blobs)
     elif kind == "prediction":
         version_id = normalized["input_version_id"]
         _require_row(
             connection, "SELECT 1 FROM versions WHERE version_id = ?", (version_id,),
             f"Version {version_id!r} does not exist.",
         )
+    elif kind == "measurement":
+        _require_measurement(connection, *(normalized[field] for field in _INPUT_REFERENCES[kind]))
     else:
-        _require_measurement(connection, *(normalized[field] for field in INPUT_FIELDS[3:]))
+        evaluation_id, name = (normalized[field] for field in _INPUT_REFERENCES[kind])
+        output = _require_row(
+            connection, "SELECT digest FROM evaluation_blobs WHERE evaluation_id = ? AND name = ?",
+            (evaluation_id, name), f"Evaluation {evaluation_id} has no named output {name!r}.",
+        )
+        database.require_blob(connection, output["digest"], observed_blobs=observed_blobs)
 
 
 def running_stage(connection, run_id):
@@ -97,6 +104,54 @@ def running_stage(connection, run_id):
     if len(stages) != 1 or stages[0]["kind"] not in ("train", "evaluate"):
         raise invalid(f"Run {run_id} must have exactly one running training or evaluation stage.")
     return stages[0]
+
+
+def start_evaluation_call(connection, run_id, component_name):
+    stage = running_stage(connection, run_id)["kind"]
+    nonempty(component_name, "component_name")
+    component = connection.execute(
+        "SELECT role FROM components WHERE run_id = ? AND name = ?",
+        (run_id, component_name),
+    ).fetchone()
+    roles = {"evaluator", "trainer"} if stage == "train" else {"evaluator"}
+    if component is None or component["role"] not in roles:
+        raise invalid(f"Component {component_name!r} cannot evaluate during the {stage} stage.")
+    return connection.execute(
+        """INSERT INTO evaluation_calls (run_id, stage, component_name, started_at, outcome)
+           VALUES (?, ?, ?, ?, 'unconfirmed')""",
+        (run_id, stage, component_name, now()),
+    ).lastrowid
+
+
+def _require_open_call(connection, run_id, evaluation_call_id):
+    if evaluation_call_id is None:
+        raise invalid("Evaluation output requires an evaluator call.")
+    integer(evaluation_call_id, "evaluation_call_id", minimum=1)
+    stage = running_stage(connection, run_id)["kind"]
+    row = connection.execute(
+        """SELECT 1 FROM evaluation_calls
+           WHERE id = ? AND run_id = ? AND stage = ? AND outcome = 'unconfirmed'""",
+        (evaluation_call_id, run_id, stage),
+    ).fetchone()
+    if row is None:
+        raise invalid(f"Evaluation call {evaluation_call_id} is not open in run {run_id}'s current stage.")
+
+
+def finish_evaluation_call(connection, run_id, evaluation_call_id, *, exception_type=None,
+                           exception_message=None):
+    _require_open_call(connection, run_id, evaluation_call_id)
+    outcome = "returned"
+    if exception_type is not None or exception_message is not None:
+        nonempty(exception_type, "exception_type")
+        if not isinstance(exception_message, str):
+            raise invalid("An evaluator exception message must be a string.")
+        outcome = "raised"
+    connection.execute(
+        """UPDATE evaluation_calls
+           SET finished_at = ?, outcome = ?, exception_type = ?, exception_message = ?
+           WHERE id = ?""",
+        (now(), outcome, exception_type, exception_message, evaluation_call_id),
+    )
 
 
 def record_evaluation(database, connection, run_id, ordinal, *, checkpoint_id=None):
@@ -119,19 +174,17 @@ def record_evaluation(database, connection, run_id, ordinal, *, checkpoint_id=No
 
     if stage["kind"] == "train":
         require_checkpoint(database, connection, checkpoint_id, run_id=run_id)
+    fields = ", ".join(INPUT_FIELDS)
+    placeholders = ", ".join("?" for _ in INPUT_FIELDS)
     return connection.execute(
-        """INSERT INTO evaluations (
-               run_id, ordinal, input_kind, input_checkpoint_id, input_version_id,
-               input_measurement_evaluation_id, input_measurement_version_id,
-               input_measurement_sample_id
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        f"INSERT INTO evaluations (run_id, ordinal, {fields}) VALUES (?, ?, {placeholders})",
         (run_id, ordinal, *(inputs[field] for field in INPUT_FIELDS)),
     ).lastrowid
 
 
-def _require_own_evaluation(connection, run_id, evaluation_id):
+def _require_own_evaluation(connection, run_id, evaluation_id, evaluation_call_id):
     integer(evaluation_id, "evaluation_id", minimum=1)
-    running_stage(connection, run_id)
+    _require_open_call(connection, run_id, evaluation_call_id)
     owner = connection.execute(
         "SELECT run_id FROM evaluations WHERE id = ?", (evaluation_id,),
     ).fetchone()
@@ -141,8 +194,8 @@ def _require_own_evaluation(connection, run_id, evaluation_id):
         raise invalid(f"Evaluation {evaluation_id} does not belong to run {run_id}.")
 
 
-def record_measurement(connection, run_id, evaluation_id, version_id, sample_id, value):
-    _require_own_evaluation(connection, run_id, evaluation_id)
+def record_measurement(connection, run_id, evaluation_id, version_id, sample_id, value, *, evaluation_call_id):
+    _require_own_evaluation(connection, run_id, evaluation_id, evaluation_call_id)
     nonempty(version_id, "version_id")
     nonempty(sample_id, "sample_id")
     value = json_text(value)
@@ -157,55 +210,63 @@ def record_measurement(connection, run_id, evaluation_id, version_id, sample_id,
         return
     require_sample(connection, version_id, sample_id)
     connection.execute(
-        "INSERT INTO measurements (evaluation_id, version_id, sample_id, value) VALUES (?, ?, ?, ?)",
-        (*key, value),
+        """INSERT INTO measurements (evaluation_id, version_id, sample_id, value, evaluation_call_id)
+           VALUES (?, ?, ?, ?, ?)""",
+        (*key, value, evaluation_call_id),
     )
 
 
-def _aggregate_inputs(inputs):
+def _aggregate_inputs(inputs, evaluation_id):
     if not isinstance(inputs, list):
         raise invalid("Aggregate inputs must be an array.")
     keys = set()
     for item in inputs:
-        item = object_fields(item, "Aggregate input", required=("version_id", "sample_id"))
-        key = (nonempty(item["version_id"], "version_id"), nonempty(item["sample_id"], "sample_id"))
+        item = object_fields(item, "Aggregate input", required=("version_id", "sample_id"),
+                             optional=("evaluation_id",))
+        key = (
+            integer(item.get("evaluation_id", evaluation_id), "Input evaluation_id", minimum=1),
+            nonempty(item["version_id"], "version_id"),
+            nonempty(item["sample_id"], "sample_id"),
+        )
         if key in keys:
             raise invalid("Aggregate inputs must refer to distinct measurements.")
         keys.add(key)
     return sorted(keys)
 
 
-def record_aggregate(connection, run_id, evaluation_id, ordinal, value, inputs):
-    _require_own_evaluation(connection, run_id, evaluation_id)
+def record_aggregate(connection, run_id, evaluation_id, ordinal, value, inputs, *, evaluation_call_id):
+    _require_own_evaluation(connection, run_id, evaluation_id, evaluation_call_id)
     integer(ordinal, "ordinal")
     value = json_text(value)
-    inputs = _aggregate_inputs(inputs)
+    inputs = _aggregate_inputs(inputs, evaluation_id)
     key = (evaluation_id, ordinal)
     previous = connection.execute(
         "SELECT value FROM aggregates WHERE evaluation_id = ? AND ordinal = ?", key,
     ).fetchone()
     if previous is not None:
         previous_inputs = connection.execute(
-            """SELECT version_id, sample_id FROM aggregate_inputs
-               WHERE evaluation_id = ? AND ordinal = ? ORDER BY version_id, sample_id""",
+            """SELECT measurement_evaluation_id, version_id, sample_id FROM aggregate_inputs
+               WHERE evaluation_id = ? AND ordinal = ? ORDER BY measurement_evaluation_id, version_id, sample_id""",
             key,
         )
         if previous["value"] != value or [tuple(row) for row in previous_inputs] != inputs:
             raise invalid(f"Aggregate ordinal {ordinal} already has different content.")
         return
-    for version_id, sample_id in inputs:
-        _require_measurement(connection, evaluation_id, version_id, sample_id)
+    for reference in inputs:
+        _require_measurement(connection, *reference)
     connection.execute(
-        "INSERT INTO aggregates (evaluation_id, ordinal, value) VALUES (?, ?, ?)", (*key, value),
+        "INSERT INTO aggregates (evaluation_id, ordinal, value, evaluation_call_id) VALUES (?, ?, ?, ?)",
+        (*key, value, evaluation_call_id),
     )
     connection.executemany(
-        "INSERT INTO aggregate_inputs (evaluation_id, ordinal, version_id, sample_id) VALUES (?, ?, ?, ?)",
+        """INSERT INTO aggregate_inputs (evaluation_id, ordinal, measurement_evaluation_id, version_id, sample_id)
+           VALUES (?, ?, ?, ?, ?)""",
         ((*key, *reference) for reference in inputs),
     )
 
 
-def record_evaluation_blob(database, connection, run_id, evaluation_id, name, content):
-    _require_own_evaluation(connection, run_id, evaluation_id)
+def record_evaluation_blob(database, connection, run_id, evaluation_id, name, content, *, evaluation_call_id):
+    _require_own_evaluation(connection, run_id, evaluation_id, evaluation_call_id)
     nonempty(name, "name")
     digest = digest_bytes(content)
     key = (evaluation_id, name)
@@ -218,6 +279,7 @@ def record_evaluation_blob(database, connection, run_id, evaluation_id, name, co
         return digest
     database.put_blob(connection, content)
     connection.execute(
-        "INSERT INTO evaluation_blobs (evaluation_id, name, digest) VALUES (?, ?, ?)", (*key, digest),
+        "INSERT INTO evaluation_blobs (evaluation_id, name, digest, evaluation_call_id) VALUES (?, ?, ?, ?)",
+        (*key, digest, evaluation_call_id),
     )
     return digest

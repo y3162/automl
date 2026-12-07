@@ -3,7 +3,7 @@
 import numpy as np
 
 from automl.transform import Transform, TransformResult
-from examples.mnist.model import ArrayModel
+from examples.mnist.model import ArrayModel, affine
 
 
 class FlattenImages(Transform):
@@ -55,7 +55,7 @@ class SoftmaxClassifier(ArrayModel):
 
     def _logits(self, features):
         _check_features(features)
-        return features @ self.parameters["weight"] + self.parameters["bias"]
+        return affine(features, self.parameters["weight"], self.parameters["bias"])
 
     def predict(self, features):
         return self._logits(features).argmax(axis=1)
@@ -91,8 +91,8 @@ class MLPClassifier(ArrayModel):
     def _forward(self, features):
         _check_features(features)
         p = self.parameters
-        hidden = np.maximum(features @ p["hidden_weight"] + p["hidden_bias"], 0)
-        return hidden, hidden @ p["output_weight"] + p["output_bias"]
+        hidden = np.maximum(affine(features, p["hidden_weight"], p["hidden_bias"]), 0)
+        return hidden, affine(hidden, p["output_weight"], p["output_bias"])
 
     def predict(self, features):
         _, logits = self._forward(features)

@@ -20,7 +20,7 @@ from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from zlib import crc32
 
-from automl.paths import store_work_directory
+from automl.paths import STORE_STAGING_PREFIX, store_work_directory
 
 from .values import Error, json_text, parse_json
 
@@ -37,6 +37,7 @@ _ZIP_END = struct.Struct("<4s4H2IH")
 
 def _skip_file(name: str) -> bool:
     return (name in {".env", ".git", ".venv", ".venvs", "__pycache__"}
+            or name.startswith((".automl-preparing-", STORE_STAGING_PREFIX))
             or name.endswith((".egg-info", ".pyc", ".pyo")))
 
 
@@ -214,15 +215,21 @@ def _site_packages() -> list[str]:
     return [paths["purelib"], paths["platlib"]]
 
 
-def process_environment(tree: Path | None = None) -> dict[str, str]:
+def process_environment(tree: Path | None = None, *, workspace: Path | None = None) -> dict[str, str]:
     """Supply writer and dependency paths to Python before child bootstrap."""
     env = os.environ.copy()
-    for name in ("PYTHONHOME", "PYTHONPLATLIBDIR", "PYTHON_PRESITE", "AUTOML_STORE"):
+    for name in ("PYTHONHOME", "PYTHONPLATLIBDIR", "PYTHON_PRESITE", "PYTHONPYCACHEPREFIX", "AUTOML_STORE"):
         env.pop(name, None)
     env.update(PYTHONPATH=os.pathsep.join(dict.fromkeys([str(_WRITER_SRC), *_site_packages()])),
                PYTHONSAFEPATH="1", PYTHONDONTWRITEBYTECODE="1")
     if tree is not None:
-        env["PWD"] = str(tree.resolve())
+        tree = tree.resolve()
+        env["PWD"] = str(tree)
+        workspace = tree.parent
+    if workspace is not None:
+        # Load Python source in each process rather than shared
+        # timestamp-based bytecode caches.
+        env["PYTHONPYCACHEPREFIX"] = str(workspace / "python-cache")
     return env
 
 

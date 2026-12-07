@@ -11,35 +11,52 @@ _ITEMS = {
     "version": ("versions", ("version_id",)),
     "sample": ("samples", ("version_id", "sample_id")),
     "evaluation": ("evaluations", ("evaluation_id",)),
+    "evaluation_call": ("evaluation_calls", ("evaluation_call_id",)),
     "evaluation_blob": ("evaluation_blobs", ("evaluation_id", "name")),
     "measurement": ("measurements", ("evaluation_id", "version_id", "sample_id")),
+    "aggregate": ("aggregates", ("evaluation_id", "ordinal")),
     "usage": ("usages", ("run_id", "process", "position")),
     "log": ("logs", ("log_id",)),
     "judgment": ("judgments", ("judgment_id",)),
 }
 
-# Each list has a fixed order and either covers the project or belongs to one run.
+# Each list has an append-ordered key and optionally belongs to a parent record.
 _LISTS = {
-    "runs": ("id", ()),
-    "versions": ("commit_order", ()),
-    "judgments": ("id", ()),
-    "checkpoints": ("id", ("run_id",)),
-    "usages": ("rowid", ("run_id",)),
-    "evaluations": ("id", ("run_id",)),
-    "logs": ("id", ("run_id",)),
+    "runs": ("id", None),
+    "versions": ("commit_order", None),
+    "judgments": ("id", None),
+    "checkpoints": ("id", "run"),
+    "usages": ("commit_order", "run"),
+    "evaluations": ("id", "run"),
+    "evaluation_calls": ("id", "run"),
+    "logs": ("id", "run"),
+    "samples": ("commit_order", "version"),
+    "sample_inputs": ("commit_order", "sample"),
+    "measurements": ("commit_order", "evaluation"),
+    "aggregates": ("commit_order", "evaluation"),
+    "aggregate_inputs": ("commit_order", "aggregate"),
+    "evaluation_blobs": ("commit_order", "evaluation"),
 }
 
-RECORD_KEYS = {name: keys for name, (_, keys) in (_ITEMS | _LISTS).items()}
+RECORD_KEYS = {name: keys for name, (_, keys) in _ITEMS.items()} | {
+    name: _ITEMS[parent][1] if parent is not None else ()
+    for name, (_, parent) in _LISTS.items()
+}
+PAGE_KEYS = ("after", "through", "limit")
+_DEFAULT_LIMIT = 100
 
 _ID_NAMES = {
     "runs": "run_id",
     "checkpoints": "checkpoint_id",
     "evaluations": "evaluation_id",
+    "evaluation_calls": "evaluation_call_id",
     "logs": "log_id",
     "judgments": "judgment_id",
 }
 
 _JSON_FIELDS = {
+    "runs": ("execution_environment",),
+    "environment_observations": ("files",),
     "stages": ("reason",),
     "components": ("settings",),
     "checkpoints": ("progress",),
@@ -52,17 +69,20 @@ _JSON_FIELDS = {
 _STAGE_ORDER = "CASE kind WHEN 'train' THEN 0 WHEN 'evaluate' THEN 1 ELSE 2 END, kind"
 _SAMPLE_INPUT_ORDER = "input_ordinal, external_sample_id"
 _MEASUREMENT_ORDER = "version_id, sample_id"
+_AGGREGATE_INPUT_ORDER = "measurement_evaluation_id, " + _MEASUREMENT_ORDER
 
 _CHILDREN = {
     "run": (
         ("stages", _STAGE_ORDER),
         ("components", "name"),
-        ("initial_components", "component_name"),
+        ("initialization_inputs", "component_name, checkpoint_id"),
         ("packages", "distribution"),
+        ("environment_observations", "ordinal"),
     ),
     "checkpoint": (("checkpoint_extents", "process"),),
     "version": (("version_inputs", "ordinal"), ("samples", "sample_id")),
     "sample": (("sample_inputs", _SAMPLE_INPUT_ORDER),),
+    "aggregate": (("aggregate_inputs", _AGGREGATE_INPUT_ORDER),),
     "evaluation": (
         ("measurements", _MEASUREMENT_ORDER),
         ("aggregates", "ordinal"),
@@ -86,31 +106,58 @@ def normalize_read(*, record=None, **selectors):
     if record not in RECORD_KEYS:
         raise invalid(f"Read record {record!r} is unknown.")
     keys = RECORD_KEYS[record]
-    object_fields(selectors, f"read {record}", required=keys)
-    for key in keys:
+    optional = PAGE_KEYS if record in _LISTS else ()
+    if record == "usages":
+        optional += ("process",)
+    object_fields(selectors, f"read {record}", required=keys, optional=optional)
+    for key, value in selectors.items():
+        if key in PAGE_KEYS:
+            continue
         if key in _ID_NAMES.values() or key in {"position", "process"}:
-            integer(selectors[key], key, minimum=0 if key == "process" else 1)
+            integer(value, key, minimum=0 if key == "process" else 1)
+        elif key == "ordinal":
+            integer(value, key)
         else:
-            nonempty(selectors[key], key)
+            nonempty(value, key)
+    if any(key in selectors for key in PAGE_KEYS):
+        selectors["after"] = integer(selectors.get("after", 0), "after", minimum=0)
+        selectors["limit"] = integer(selectors.get("limit", _DEFAULT_LIMIT), "limit", minimum=1)
+        through = selectors.get("through")
+        selectors["through"] = None if through is None else integer(through, "through", minimum=0)
     return {"record": record, **selectors}
 
 
-def _select(conn, table, selectors, *, order=None):
+def _select(conn, table, selectors, *, columns="*", order=None, key=None,
+            after=None, through=None, limit=None):
     # SQL identifiers and order expressions come exclusively from the record definitions.
     id_name = _ID_NAMES.get(table)
     terms = [f"{'id' if key == id_name else key} = ?" for key in selectors]
-    query = f"SELECT * FROM {table}"
+    parameters = list(selectors.values())
+    if after is not None:
+        terms.append(f"{key} > ?")
+        parameters.append(after)
+    if through is not None:
+        terms.append(f"{key} <= ?")
+        parameters.append(through)
+    query = f"SELECT {columns} FROM {table}"
     if terms:
         query += " WHERE " + " AND ".join(terms)
     if order is not None:
         query += " ORDER BY " + order
-    return conn.execute(query, tuple(selectors.values()))
+    if limit is not None:
+        query += " LIMIT ?"
+        parameters.append(limit)
+    return conn.execute(query, parameters)
 
 
 def _decode_row(table, row):
     payload = dict(row)
     if table in _ID_NAMES:
         payload[_ID_NAMES[table]] = payload.pop("id")
+    if table != "versions":
+        payload.pop("commit_order", None)
+    if table == "runs":
+        payload.pop("launch_id", None)
     for field in _JSON_FIELDS.get(table, ()):
         encoded = payload.pop(field)
         if encoded is None:
@@ -134,6 +181,25 @@ def read_stages(conn, run_id):
     return _many(conn, "stages", {"run_id": run_id}, _STAGE_ORDER)
 
 
+def start_arguments(conn, run_id):
+    receipt = conn.execute(
+        """SELECT requests.arguments FROM runs JOIN requests ON requests.request_id = runs.start_request_id
+           WHERE runs.id = ? AND requests.operation = 'start'""",
+        (run_id,),
+    ).fetchone()
+    if receipt is None:
+        raise Error("invalid_store", f"Run {run_id} lacks a start receipt.")
+    return stored_json(receipt["arguments"], "start arguments")
+
+
+def external_corpus_path(conn, run_id, corpus_id):
+    nonempty(corpus_id, "External corpus ID")
+    for entry in start_arguments(conn, run_id)["external_corpora"]:
+        if entry["corpus_id"] == corpus_id:
+            return entry["path"]
+    raise invalid(f"The run's start request must declare corpus {corpus_id!r}.")
+
+
 def _nest_rows(parents, children, child_name, parent_key):
     groups = defaultdict(list)
     for child in children:
@@ -142,25 +208,53 @@ def _nest_rows(parents, children, child_name, parent_key):
         parent[child_name] = groups[parent[parent_key]]
 
 
+def _list_payload(conn, record, selectors, arguments):
+    key, parent = _LISTS[record]
+    if parent is not None:
+        table, fields = _ITEMS[parent]
+        parent_selectors = {name: selectors[name] for name in fields}
+        if _select(conn, table, parent_selectors, columns="1").fetchone() is None:
+            raise Error("not_found", f"The requested {parent} does not exist.")
+    if record == "usages" and "process" in arguments:
+        selectors["process"] = arguments["process"]
+        key = "position"
+    if "limit" not in arguments:
+        return {record: _many(conn, record, selectors, key)}
+
+    # The head and the page belong to the same SQLite snapshot. Resolve the
+    # greatest selected key below the ceiling, since allocations can have gaps.
+    head = _select(conn, record, selectors, columns=key, key=key, order=f"{key} DESC",
+                   through=arguments["through"], limit=1).fetchone()
+    through = head[key] if head is not None else 0
+    rows = _select(conn, record, selectors, key=key, order=key, after=arguments["after"],
+                   through=through, limit=arguments["limit"]).fetchall()
+    next_after = rows[-1][key] if rows and rows[-1][key] < through else None
+    return {record: [_decode_row(record, row) for row in rows],
+            "page": {"through": through, "next_after": next_after}}
+
+
 def read_payload(conn, arguments):
     """Read one record with its children, or one list of table rows."""
     record = arguments["record"]
     selectors = {key: arguments[key] for key in RECORD_KEYS[record]}
     if record in _LISTS:
-        if selectors:
-            _one(conn, "runs", selectors, "run")
-        order, _ = _LISTS[record]
-        return {record: _many(conn, record, selectors, order)}
+        return _list_payload(conn, record, selectors, arguments)
 
     table, _ = _ITEMS[record]
     payload = _one(conn, table, selectors, record)
     for child, order in _CHILDREN.get(record, ()):
         payload[child] = _many(conn, child, selectors, order)
-    if record == "version":
+    if record == "run":
+        from .acceptance import accepted_evaluation_input
+
+        accepted = start_arguments(conn, selectors["run_id"])
+        payload["external_corpora"] = accepted["external_corpora"]
+        payload["accepted_evaluation_input"] = accepted_evaluation_input(accepted)
+    elif record == "version":
         inputs = _many(conn, "sample_inputs", selectors, "sample_id, " + _SAMPLE_INPUT_ORDER)
         _nest_rows(payload["samples"], inputs, "sample_inputs", "sample_id")
     elif record == "evaluation":
-        inputs = _many(conn, "aggregate_inputs", selectors, "ordinal, " + _MEASUREMENT_ORDER)
+        inputs = _many(conn, "aggregate_inputs", selectors, "ordinal, " + _AGGREGATE_INPUT_ORDER)
         _nest_rows(payload["aggregates"], inputs, "aggregate_inputs", "ordinal")
     return payload
 

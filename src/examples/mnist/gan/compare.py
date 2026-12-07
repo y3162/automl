@@ -5,9 +5,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-import yaml
-
-from automl.experiment import Store
+from automl.experiment import Store, load_start_config
 from automl.experiment.state import decode_states
 
 
@@ -18,7 +16,7 @@ DRAW_FIELDS = ("latent_dim", "rng", "draw", "draw_shape", "draw_dtype", "draw_or
 
 
 def _run(store, project, config, **inputs):
-    arguments = yaml.safe_load((project / CONFIGS / config).read_text(encoding="utf-8"))
+    arguments = load_start_config(project / CONFIGS / config)
     run = store.start(request_id=uuid4().hex, project_root=project, **arguments, **inputs).payload["run_id"]
     status = store.wait(request_id=uuid4().hex, run_id=run).payload
     if status["state"] != "succeeded":
@@ -26,32 +24,43 @@ def _run(store, project, config, **inputs):
     return run
 
 
+def _checkpoint_at_step(store, run, step):
+    bounds = {}
+    candidates = []
+    while True:
+        page = store.read(record="checkpoints", run_id=run, limit=100, **bounds).payload
+        for row in page["checkpoints"]:
+            if row.get("progress") == {"step": step} and row["state_digest"] is not None:
+                candidates.append(row)
+        after = page["page"]["next_after"]
+        if after is None:
+            checkpoint, = candidates
+            return checkpoint
+        bounds = {"after": after, "through": page["page"]["through"]}
+
+
 def compare(store, *, project_root=Path.cwd()):
     comparison_inputs = {}
     for steps, config in TRAINING:
         trained = _run(store, project_root, config)
-        producer = store.read(request_id=uuid4().hex, record="run", run_id=trained).payload
+        producer = store.read(record="run", run_id=trained).payload
         rate = next(part["settings"]["rate"] for part in producer["components"] if part["name"] == "trainer")
-        checkpoints = store.read(request_id=uuid4().hex, record="checkpoints", run_id=trained).payload["checkpoints"]
-        point, = [row for row in checkpoints if row.get("progress") == {"step": steps} and row["state_digest"]]
-        saved = store.read(request_id=uuid4().hex, record="checkpoint", checkpoint_id=point["checkpoint_id"])
+        point = _checkpoint_at_step(store, trained, steps)
+        saved = store.read(record="checkpoint", checkpoint_id=point["checkpoint_id"])
         state = decode_states(saved.blobs[point["state_digest"]])
         version_id = state["training"]["dataset_version"]
         for split, count, seed in EVALUATIONS:
             run = _run(store, project_root, f"comparison_{split}.yaml", evaluation_input={
                 "input_kind": "checkpoint", "input_checkpoint_id": point["checkpoint_id"],
-                "input_version_id": None, "input_measurement_evaluation_id": None,
-                "input_measurement_version_id": None, "input_measurement_sample_id": None,
             })
-            consumer = store.read(request_id=uuid4().hex, record="run", run_id=run).payload
-            evaluation, = store.read(request_id=uuid4().hex, record="evaluations", run_id=run).payload["evaluations"]
+            consumer = store.read(record="run", run_id=run).payload
+            evaluation, = store.read(record="evaluations", run_id=run).payload["evaluations"]
             evaluation_id = evaluation["evaluation_id"]
-            details = store.read(request_id=uuid4().hex, record="evaluation", evaluation_id=evaluation_id).payload
+            details = store.read(record="evaluation", evaluation_id=evaluation_id).payload
             aggregates = {row["value"]["metric"]: row["value"] for row in details["aggregates"]}
             mae, loss = aggregates["mean_image_mae"], aggregates["discriminator_loss"]
             rows = sorted(details["measurements"], key=lambda row: row["value"]["generation_index"])
-            grid = store.read(request_id=uuid4().hex, record="evaluation_blob",
-                              evaluation_id=evaluation_id, name="generated.pgm").payload
+            grid = store.read(record="evaluation_blob", evaluation_id=evaluation_id, name="generated.pgm").payload
             if not (
                 producer["source_digest"] == consumer["source_digest"]
                 and details["input_checkpoint_id"] == point["checkpoint_id"]

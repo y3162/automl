@@ -1,3 +1,6 @@
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,9 +11,22 @@ from automl.dataset import Sample
 from automl.experiment.config import Components
 from automl.experiment.runtime import RunContext
 from automl.experiment.store import Store
+from automl.paths import store_work_directory
 from methods.asr_guided_se.v1 import trainer as speech
 from methods.asr_guided_se.v1.evaluation import WordErrorRate
-from methods.asr_guided_se.v1.model import SpeechEnhancementModel
+from methods.asr_guided_se.v1.model import SpeechEnhancementModel, load_tensors
+
+
+@pytest.fixture
+def store_directory():
+    parent = Path(__file__).resolve().parents[2] / "data/mock/store"
+    parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=parent, prefix="speech-store-") as directory:
+        root = Path(directory)
+        try:
+            yield root
+        finally:
+            shutil.rmtree(store_work_directory(root), ignore_errors=True)
 
 
 class FixedRecognizerGenerator(torch.nn.Module):
@@ -38,7 +54,9 @@ class FixedSpeechModel(SpeechEnhancementModel):
 
 class FixtureTrainer(speech.GuidedSEMambaPPTrainer):
     def validate_checkpoint(self, training_state, progress):
-        assert training_state == {"optimizer": "fixture"}
+        state = load_tensors(training_state)
+        assert state["optimizer"] == "fixture"
+        assert bool(state["epoch_order"]) == bool(progress["offset"])
         assert progress.keys() == {"step", "epoch", "offset"}
 
     def validate_restored_checkpoint(self, models, training_state, progress):

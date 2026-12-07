@@ -10,6 +10,7 @@ from automl.evaluator import Evaluator
 from automl.experiment.runtime import Interrupted
 
 from .model import read_checkpoint
+from .waveform import require_mono
 from .wer_normalization.normalizer import EnglishTextNormalizer
 
 
@@ -108,16 +109,29 @@ class WordErrorRate(Evaluator):
             for uid in target_ids:
                 if stop_requested():
                     raise interrupted("WER evaluation stopped between utterances")
-                sample = pairs.get_sample(uid)
+                try:
+                    sample = pairs.get_sample(uid)
+                except (FloatingPointError, ValueError) as exc:
+                    raise ValueError(f"Cannot read WER utterance {uid}: {exc}") from exc
                 if sample.sample_id != uid:
                     raise ValueError(f"Requested WER target {uid}, received {sample.sample_id}")
                 reference = normalize((sample.metadata.get("transcript") or "").translate(apostrophes)).split()
                 if not reference:
                     raise ValueError(f"Missing reference words for {uid}")
                 _, noisy = sample.data
-                enhanced = model.enhance(noisy.to(self.device))
-                lengths = enhanced.new_tensor([enhanced.numel()], dtype=torch.long)
-                text = asr.recognize(enhanced.unsqueeze(0), lengths)[0].text
+                try:
+                    require_mono(noisy, "WER noisy waveform")
+                    enhanced = model.enhance(noisy.to(self.device))
+                    require_mono(enhanced, "WER enhanced waveform")
+                    if enhanced.shape != noisy.shape:
+                        raise ValueError("Enhancement changed the number of samples")
+                    lengths = enhanced.new_tensor([enhanced.numel()], dtype=torch.long)
+                    recognition, = asr.recognize(enhanced.unsqueeze(0), lengths)
+                    text = recognition.text
+                    if not isinstance(text, str):
+                        raise ValueError("The recognizer must return text")
+                except (FloatingPointError, ValueError) as exc:
+                    raise ValueError(f"Cannot evaluate WER utterance {uid}: {exc}") from exc
                 counts = kaldialign.edit_distance(reference, normalize(text.translate(apostrophes)).split())
                 edits = counts["total"]
                 record(sample.sample_id, {"hypothesis": text, "errors": edits, "words": len(reference)})

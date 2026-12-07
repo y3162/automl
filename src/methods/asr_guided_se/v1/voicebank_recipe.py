@@ -1,6 +1,7 @@
 """Locate the original 48 kHz recordings and render a VoiceBank SNR-shift pair."""
 
 import hashlib
+import math
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -13,6 +14,7 @@ from torchaudio.functional import resample
 from corpora.index import open_corpus
 
 from .catalog import CORPUS_IDS
+from .waveform import require_mono
 
 
 @contextmanager
@@ -34,10 +36,12 @@ def open_audio(path, digest, reference):
 
 
 @contextmanager
-def open_source_path(corpus, source):
+def open_source_path(corpus, source, *, corpus_path=None):
     name, *parts = PurePosixPath(source["asset"]).relative_to("corpora").parts
     corpus_id = CORPUS_IDS[name]
-    if corpus.name == "corpora" and corpus.parent.name == "data":
+    if corpus_path is not None:
+        yield corpus_path(corpus_id).joinpath(*parts)
+    elif corpus.name == "corpora" and corpus.parent.name == "data":
         with open_corpus(corpus.parent.parent, corpus_id, retained=True) as (_, directory):
             yield directory.joinpath(*parts)
     else:
@@ -46,9 +50,12 @@ def open_source_path(corpus, source):
         yield directory.joinpath(*parts)
 
 
-def read_source(corpus, source):
+def read_source(corpus, source, *, corpus_path=None):
     reference = source["asset"]
-    with open_source_path(corpus, source) as path, open_audio(path, source["sha256"], reference) as audio:
+    with (
+        open_source_path(corpus, source, corpus_path=corpus_path) as path,
+        open_audio(path, source["sha256"], reference) as audio,
+    ):
         start, end, channel = source["start"], source["end"], source["channel"]
         if audio.samplerate != 48000:
             raise ValueError(f"Expected 48000 Hz in {reference}, found {audio.samplerate} Hz")
@@ -60,15 +67,27 @@ def read_source(corpus, source):
         values = audio.read(end - start, always_2d=True, dtype="float64")
         if len(values) != end - start:
             raise ValueError(f"Incomplete 48 kHz source span in {reference}")
-        return values[:, channel]
+        track = values[:, channel]
+        if not np.isfinite(track).all():
+            raise FloatingPointError(f"Non-finite values in decoded audio {reference}, channel {channel}")
+        return track
 
 
-def render_pair(corpus, row):
-    clean = read_source(corpus, row["sources"]["speech"]) * row["clean_scale"] * row["clean_gain"]
-    noise = read_source(corpus, row["sources"]["noise"])
-    noisy = clean + row["noise_gain"] * 10 ** (-row["snr_shift_db"] / 20) * noise
+def render_pair(corpus, row, *, corpus_path=None):
+    speech = read_source(corpus, row["sources"]["speech"], corpus_path=corpus_path)
+    noise = read_source(corpus, row["sources"]["noise"], corpus_path=corpus_path)
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            clean = speech * row["clean_scale"] * row["clean_gain"]
+            noise_scale = row["noise_gain"] * 10 ** (-row["snr_shift_db"] / 20)
+            if not math.isfinite(noise_scale):
+                raise FloatingPointError("Non-finite noise scale")
+            noisy = clean + noise_scale * noise
+            clean, noisy = (torch.from_numpy(track.astype(np.float32)) for track in (clean, noisy))
+    except (FloatingPointError, OverflowError) as exc:
+        raise FloatingPointError(f"Non-finite values while mixing or converting VoiceBank utterance {row['id']}") from exc
 
-    def at_16k(audio):
-        return resample(torch.from_numpy(audio.astype(np.float32)).view(1, -1), 48000, 16000).view(-1)
-
-    return at_16k(clean), at_16k(noisy)
+    clean, noisy = (resample(track, 48000, 16000) for track in (clean, noisy))
+    require_mono(clean, f"resampled clean waveform for {row['id']}")
+    require_mono(noisy, f"resampled noisy waveform for {row['id']}")
+    return clean, noisy

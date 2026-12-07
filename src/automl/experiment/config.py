@@ -6,6 +6,7 @@ import copy
 import importlib
 import inspect
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,11 +19,20 @@ from automl.evaluator import Evaluator
 from automl.trainer import Trainer
 
 from .errors import ExperimentError
+from .values import _parse_integer, invalid, json_text
 
 T = TypeVar("T", bound=Component)
+_JSON_INTEGER = r"-?(?:0|[1-9][0-9]*)"
+_JSON_FLOAT = re.compile(rf"{_JSON_INTEGER}(?:\.[0-9]+)?[eE][+-]?[0-9]+\Z")
 
 
 class _ConfigLoader(yaml.SafeLoader):
+    def construct_config_integer(self, node):
+        number = self.construct_scalar(node)
+        if re.fullmatch(_JSON_INTEGER, number):
+            return _parse_integer(number)
+        return super().construct_yaml_int(node)
+
     def compose_mapping_node(self, anchor):
         # Check local keys before PyYAML expands merge keys. Explicit overrides
         # of an anchor are valid, two keys written in one mapping are ambiguous.
@@ -43,6 +53,29 @@ class _ConfigLoader(yaml.SafeLoader):
                 )
             seen.add(value)
         return node
+
+
+# SafeLoader already recognizes JSON decimals with a point and no exponent.
+# Resolve all JSON exponent forms, including those with neither a point nor
+# an exponent sign. Implicit resolvers only apply to unquoted scalars.
+_ConfigLoader.add_implicit_resolver("tag:yaml.org,2002:float", _JSON_FLOAT, "-0123456789")
+_ConfigLoader.add_constructor("tag:yaml.org,2002:int", _ConfigLoader.construct_config_integer)
+
+
+def load_start_config(path: str | Path) -> dict:
+    """Load YAML start fields with the same JSON number types as the CLI arguments."""
+    try:
+        with Path(path).open(encoding="utf-8") as stream:
+            fields = yaml.load(stream, Loader=_ConfigLoader)
+    except ExperimentError as error:
+        raise invalid(error.message) from error
+    except (OSError, TypeError, ValueError, RecursionError, yaml.YAMLError) as error:
+        detail = str(error).splitlines()[0]
+        raise invalid(f"Cannot read the start configuration {path} ({detail}).") from error
+    if not isinstance(fields, dict):
+        raise invalid("The start configuration must be an object.")
+    json_text(fields)
+    return fields
 
 
 def _mapping(value: Any, name: str) -> dict:

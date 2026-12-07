@@ -5,16 +5,17 @@ import shutil
 import time
 from copy import deepcopy
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
-import yaml
 
 from automl.dataset.catalog import json_bytes
-from automl.experiment import Store
+from automl.experiment import Store, load_start_config
 from automl.experiment.state import decode_states
 from examples.xor.components.model import ProductLogistic
 
@@ -43,7 +44,7 @@ def store_project():
 
 
 def _config(filename="inline.yaml"):
-    return yaml.safe_load((CONFIGS / filename).read_text(encoding="utf-8"))
+    return load_start_config(CONFIGS / filename)
 
 
 def _component(config, name):
@@ -54,8 +55,8 @@ def _start(store, project, config, **fields):
     return store.start(request_id=uuid4().hex, project_root=project, **config, **fields).payload["run_id"]
 
 
-def _wait(store, run_id, expected="succeeded"):
-    state = store.wait(request_id=uuid4().hex, run_id=run_id, timeout=45).payload
+def _wait(store, run_id, expected="succeeded", *, timeout=45):
+    state = store.wait(request_id=uuid4().hex, run_id=run_id, timeout=timeout).payload
     assert state["state"] == expected, (state, _read(store, "logs", run_id=run_id))
     return state
 
@@ -110,6 +111,7 @@ def test_inline_xor_records_the_recipe_usage_and_saved_evaluation(store_project)
     usages = _read(store, "usages", run_id=run_id)["usages"]
     assert [usage["position"] for usage in usages] == list(range(1, 49))
     assert all(usage["process"] == 0 for usage in usages)
+    assert {usage["sample_id"] for usage in usages} == {f"train/{index}" for index in range(4)}
     assert usages[0]["conditions"] == {
         "round": 1, "batch": 1, "batch_index": 0,
         "transform": {"component_name": "transform", "conditions": {}},
@@ -132,6 +134,11 @@ def test_inline_xor_records_the_recipe_usage_and_saved_evaluation(store_project)
         validation = _evaluation(store, run_id, point["ordinal"])
         assert validation["input_checkpoint_id"] == checkpoint_id
         assert validation["aggregates"][0]["value"]["split"] == "validation"
+        assert {row["sample_id"] for row in validation["measurements"]} == {
+            f"validation/{index}" for index in range(4)
+        }
+        assert all(row["value"]["transform_stages"] == [{"component_name": "transform", "conditions": {}}]
+                   for row in validation["measurements"])
 
     evaluation = _evaluation(store, run_id)
     assert evaluation["input_checkpoint_id"] == points[-1]["checkpoint_id"]
@@ -143,6 +150,19 @@ def test_inline_xor_records_the_recipe_usage_and_saved_evaluation(store_project)
     blob = store.read(request_id=uuid4().hex, record="evaluation_blob",
                       evaluation_id=evaluation["evaluation_id"], name="predictions.json")
     assert json.loads(blob.blobs[blob.payload["digest"]]) == {"test/0": 0, "test/1": 1, "test/2": 1, "test/3": 0}
+
+    source = {
+        "input_kind": "evaluation_blob", "input_blob_evaluation_id": evaluation["evaluation_id"],
+        "input_blob_name": "predictions.json",
+    }
+    rescored = _start(store, project, _eval_config(config), evaluation_input=source)
+    _wait(store, rescored)
+    result = _evaluation(store, rescored)
+    assert {field: result[field] for field in source} == source
+    assert result["aggregates"][0]["value"] == summary
+    assert {row["sample_id"]: row["value"]["prediction"] for row in result["measurements"]} == json.loads(
+        blob.blobs[blob.payload["digest"]],
+    )
     evaluator_log, = (
         log for log in _read(store, "logs", run_id=run_id)["logs"] if log["name"] == "evaluators"
     )
@@ -188,7 +208,14 @@ class RandomScale(Transform):
     history = _read(store, "run", run_id=continued)
     assert (history["origin_run_id"], history["link_checkpoint_id"]) == (original, first["checkpoint_id"])
     repeated, finished = _read(store, "checkpoints", run_id=continued)["checkpoints"]
-    assert repeated["state_digest"] == first["state_digest"]
+    _, before = _checkpoint(store, first["checkpoint_id"])
+    _, resumed = _checkpoint(store, repeated["checkpoint_id"])
+    assert resumed["training"] == before["training"]
+    assert resumed["models"] == before["models"]
+    assert resumed["progress"] == {
+        **before["progress"], "validation_evaluation_id": _evaluation(store, original, 2)["evaluation_id"],
+    }
+    assert [item["ordinal"] for item in _read(store, "evaluations", run_id=continued)["evaluations"]] == [4]
     assert finished["state_digest"] == final["state_digest"]
     point, state = _checkpoint(store, finished["checkpoint_id"])
     _assert_extent(point, 8)
@@ -202,7 +229,10 @@ class RandomScale(Transform):
     ]
 
 
-def test_stop_keeps_xor_round_boundary_for_continuation(store_project):
+@pytest.mark.parametrize(("boundary", "stopped_at"), [
+    ("update", 2), ("update", 4), ("measurement", 4), ("validation", 4),
+], ids=["unscheduled", "scheduled", "partial-validation", "scored"])
+def test_stop_keeps_xor_round_and_validation_schedule(store_project, boundary, stopped_at):
     store, project = store_project
     (project / "src/pausing_xor.py").write_text(
         """
@@ -210,31 +240,70 @@ import time
 from automl import runtime
 from examples.xor.components.learning import MiniBatch as MiniBatchUpdates
 from examples.xor.store_components.learning import MiniBatch
+from examples.xor.store_components.scoring import ErrorRate
+
+def stop_here():
+    runtime.record_log("controlled-stop", b"XOR reached the requested boundary")
+    deadline = time.monotonic() + 20.0
+    while not runtime.stop_requested():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("test did not request a stop")
+        time.sleep(0.02)
 
 class PausedUpdates(MiniBatchUpdates):
     def update_round(self, model, transform, version, features, labels, ids, rng, round_number, record_batch):
         loss = super().update_round(model, transform, version, features, labels, ids, rng, round_number, record_batch)
-        if round_number == 2:
-            runtime.record_log("round-two", b"")
-            deadline = time.monotonic() + 25
-            while not runtime.stop_requested() and time.monotonic() < deadline:
-                time.sleep(0.01)
+        if round_number == self.pause_at:
+            stop_here()
         return loss
 
 class PausedTrainer(MiniBatch):
     algorithm = PausedUpdates
+
+    def __init__(self, settings):
+        settings = settings.copy()
+        pause_at = settings.pop("pause_at", None)
+        super().__init__(settings)
+        self.training.pause_at = pause_at
+
+class PausedValidation(ErrorRate):
+    def __init__(self, settings):
+        settings = settings.copy()
+        self.boundary = settings.pop("pause_at", None)
+        super().__init__(settings)
+
+    def measure(self, samples, predict, *, record_result, **kwargs):
+        def record_then_pause(*args):
+            record_result(*args)
+            if self.boundary == "measurement":
+                stop_here()
+
+        return super().measure(samples, predict, record_result=record_then_pause, **kwargs)
+
+    def score(self, components, **kwargs):
+        report = super().score(components, **kwargs)
+        if self.boundary == "validation":
+            stop_here()
+        return report
 """,
         encoding="utf-8",
     )
     config = _config()
     trainer = _component(config, "trainer")
-    original_class = trainer["class_name"]
     trainer["class_name"] = "pausing_xor.PausedTrainer"
-    trainer["settings"].update(rounds=4, save_every=4)
-    run_id = _start(store, project, config)
+    trainer["settings"].update(rounds=8, save_every=4, target_score=-1.0 if boundary == "validation" else 0.0)
+    _component(config, "validation")["class_name"] = "pausing_xor.PausedValidation"
+    normal = _start(store, project, config)
+    _wait(store, normal)
+
+    paused = deepcopy(config)
+    component = "trainer" if boundary == "update" else "validation"
+    _component(paused, component)["settings"]["pause_at"] = stopped_at if boundary == "update" else boundary
+    run_id = _start(store, project, paused)
+    reader = Store(PROJECT / "data/mock/store" / project.parent.name / "original", read_only=True)
     deadline = time.monotonic() + 30
     try:
-        while not any(row["name"] == "round-two" for row in _read(store, "logs", run_id=run_id)["logs"]):
+        while not any(row["name"] == "controlled-stop" for row in _read(reader, "logs", run_id=run_id)["logs"]):
             assert time.monotonic() < deadline, "XOR trainer did not reach the controlled stop boundary"
             time.sleep(0.05)
     finally:
@@ -243,17 +312,68 @@ class PausedTrainer(MiniBatch):
     assert [(stage["kind"], stage["state"]) for stage in status["stages"]] == [
         ("train", "interrupted"), ("evaluate", "skipped"),
     ]
-    point, = _read(store, "checkpoints", run_id=run_id)["checkpoints"]
-    saved, state = _checkpoint(store, point["checkpoint_id"])
-    assert saved["ordinal"] == state["training"]["rounds"] == 2
-    _assert_extent(saved, 8)
-    assert not _read(store, "evaluations", run_id=run_id)["evaluations"]
+    point, = _read(reader, "checkpoints", run_id=run_id)["checkpoints"]
+    saved, state = _checkpoint(reader, point["checkpoint_id"])
+    assert saved["ordinal"] == state["training"]["rounds"] == stopped_at
+    assert state["progress"]["validation_scheduled"] == (stopped_at == 4)
+    _assert_extent(saved, 4 * stopped_at)
+    if boundary == "update":
+        assert not _read(reader, "evaluations", run_id=run_id)["evaluations"]
+    else:
+        observed = _evaluation(reader, run_id, stopped_at)
+        if boundary == "measurement":
+            assert len(observed["measurements"]) == 1 and observed["aggregates"] == []
+        else:
+            assert len(observed["measurements"]) == 4 and observed["aggregates"][0]["value"]["complete"]
 
-    trainer["class_name"] = original_class
     continued = _start(store, project, config, origin_run_id=run_id, link_kind="continuation",
                        link_checkpoint_id=point["checkpoint_id"])
     _wait(store, continued)
-    assert _last_point(store, continued)["ordinal"] == 4
+    expected_round = 8 if boundary == "validation" else 4
+    actual_point = _last_point(reader, continued)
+    reference_point = _last_point(reader, normal)
+    assert actual_point["ordinal"] == reference_point["ordinal"] == expected_round
+    assert actual_point["state_digest"] == reference_point["state_digest"]
+    remaining = _read(reader, "usages", run_id=normal)["usages"][4 * stopped_at:]
+    resumed_usage = _read(reader, "usages", run_id=continued)["usages"]
+    fields = ("version_id", "sample_id", "conditions")
+    assert [{key: row[key] for key in fields} for row in resumed_usage] == [
+        {key: row[key] for key in fields} for row in remaining
+    ]
+    assert [row["ordinal"] for row in _read(reader, "evaluations", run_id=continued)["evaluations"]] == [
+        expected_round, -1,
+    ]
+    final = _evaluation(reader, continued)
+    assert final["input_checkpoint_id"] == actual_point["checkpoint_id"]
+    assert final["aggregates"][0]["value"] == _evaluation(reader, normal)["aggregates"][0]["value"]
+
+
+def test_continuation_retains_the_observed_stop_decision_across_runs(store_project):
+    store, project = store_project
+    config = _train_config(_config())
+    trainer = _component(config, "trainer")["settings"]
+    trainer.update(rounds=8, save_every=4, target_score=0.0)
+    origin = _start(store, project, config)
+    _wait(store, origin)
+    point = _last_point(store, origin)
+    result_id = _evaluation(store, origin, 4)["evaluation_id"]
+    for _ in range(2):
+        run = _start(store, project, config, origin_run_id=origin, link_kind="continuation",
+                     link_checkpoint_id=point["checkpoint_id"])
+        _wait(store, run)
+        assert not _read(store, "usages", run_id=run)["usages"]
+        assert not _read(store, "evaluations", run_id=run)["evaluations"]
+        point, = _read(store, "checkpoints", run_id=run)["checkpoints"]
+        assert point["ordinal"] == 4 and point["progress"]["validation_evaluation_id"] == result_id
+        origin = run
+
+    trainer["target_score"] = -1.0
+    run = _start(store, project, config, origin_run_id=origin, link_kind="continuation",
+                 link_checkpoint_id=point["checkpoint_id"])
+    _wait(store, run)
+    assert len(_read(store, "usages", run_id=run)["usages"]) == 16
+    validation, = _read(store, "evaluations", run_id=run)["evaluations"]
+    assert validation["ordinal"] == 8
 
 
 @pytest.mark.parametrize("partial", [False, True], ids=["model-default", "selected-weights"])
@@ -272,12 +392,12 @@ def test_initialization_starts_new_training_state(store_project, partial):
     _component(config, "model")["settings"]["bias"] = 0.7
     if partial:
         trainer["retain_parameters"] = ["weight"]
-    names = ["model"] if partial else []
-    child = _start(store, project, config, link_kind="initialization", link_checkpoint_id=source["checkpoint_id"],
-                   initial_components=names)
+    inputs = [{"checkpoint_id": source["checkpoint_id"], "component_name": "model"}]
+    child = _start(store, project, config, link_kind="initialization", initialization_inputs=inputs)
     _wait(store, child)
     run = _read(store, "run", run_id=child)
-    assert run["origin_run_id"] == original
+    assert run["origin_run_id"] is None
+    assert run["initialization_inputs"] == [{"run_id": child, **inputs[0]}]
     point, state = _checkpoint(store, _last_point(store, child)["checkpoint_id"])
     assert point["ordinal"] == state["training"]["rounds"] == 1
     _assert_extent(point, 4)
@@ -362,13 +482,46 @@ def test_best_checkpoint_requires_complete_validation(store_project, min_count, 
         assert [row["ordinal"] for row in _read(store, "evaluations", run_id=run_id)["evaluations"]] == [2, 4]
 
 
+def test_overflowing_xor_product_is_not_recorded_as_a_prediction(store_project):
+    store, project = store_project
+    config = _config()
+    _component(config, "trainer")["settings"].update(rounds=1)
+    _component(config, "evaluator")["settings"]["on_error"] = "continue"
+    splits = _component(config, "dataset")["settings"]["splits"]
+    splits["train"] = [[0.0, 0.0, 1]]
+    splits["test"] = [[1e100, 1e100, 1], [1e200, 1e200, 1], [0.0, 0.0, 1]]
+    run = _start(store, project, config)
+    status = _wait(store, run, "failed")
+    assert [stage["state"] for stage in status["stages"]] == ["succeeded", "failed"]
+
+    reader = Store(PROJECT / "data/mock/store" / project.parent.name / "original", read_only=True)
+    point = _last_point(reader, run)
+    _, state = _checkpoint(reader, point["checkpoint_id"])
+    assert state["models"]["model"] == {"weight": 0.0, "bias": 0.2}
+    evaluation = _evaluation(reader, run)
+    assert evaluation["input_checkpoint_id"] == point["checkpoint_id"]
+    assert [(row["sample_id"], row["value"]["prediction"]) for row in evaluation["measurements"]] == [
+        ("test/0", 1), ("test/2", 1),
+    ]
+    value = evaluation["aggregates"][0]["value"]
+    assert value["count"] == value["correct"] == 2
+    assert value["planned_count"] == 3 and value["failed_count"] == 1
+    assert value["provisional"] is True and value["complete"] is False
+    assert value["failed"] == [
+        {"sample_id": "test/1", "reason": "non-finite XOR product feature", "attempts": 1},
+    ]
+    output = reader.read(record="evaluation_blob", evaluation_id=evaluation["evaluation_id"], name="predictions.json")
+    assert json.loads(output.blobs[output.payload["digest"]]) == {"test/0": 1, "test/2": 1}
+
+
 def test_csv_product_target_quickly_reaches_accuracy_and_evaluates_the_same_version(store_project):
     store, project = store_project
     config = _config("product_target.yaml")
     data = _component(config, "dataset")["settings"]
     data["sha256"] = sha256((project / data["path"]).read_bytes()).hexdigest()
     run_id = _start(store, project, config)
-    _wait(store, run_id)
+    # This case records the full CSV and several hundred uses and measurements.
+    _wait(store, run_id, timeout=180)
     point = _last_point(store, run_id)
     assert point["ordinal"] == 1
     validation = _evaluation(store, run_id, 1)["aggregates"][0]["value"]
@@ -379,7 +532,7 @@ def test_csv_product_target_quickly_reaches_accuracy_and_evaluates_the_same_vers
     score["components"].append(_component(config, "model"))
     target = {"input_kind": "checkpoint", "input_checkpoint_id": point["checkpoint_id"]}
     evaluated = _start(store, project, score, evaluation_input=target)
-    _wait(store, evaluated)
+    _wait(store, evaluated, timeout=180)
     evaluation = _evaluation(store, evaluated)
     report = evaluation["aggregates"][0]["value"]
     assert evaluation["input_checkpoint_id"] == point["checkpoint_id"]
@@ -390,6 +543,104 @@ def test_csv_product_target_quickly_reaches_accuracy_and_evaluates_the_same_vers
     assert (version["kind"], len(version["samples"]), version["run_id"]) == ("bytes", 512, run_id)
     sample = store.read(request_id=uuid4().hex, record="sample", version_id=version_id, sample_id="104")
     assert sample.blobs[sample.payload["digest"]].startswith(b"104,")
+
+
+def test_checkpoint_is_measured_with_the_selected_model_code_and_settings(store_project):
+    store, project = store_project
+    module = "src/variant.py"
+
+    def implementation(reverse):
+        return f"""from examples.xor.store_components.model import ProductLogistic
+
+
+class Variant(ProductLogistic):
+    def __init__(self, settings):
+        settings = settings.copy()
+        self.complement = settings.pop("complement")
+        super().__init__(settings)
+
+    def predict(self, features):
+        predictions = super().predict(features)
+        return 1 - predictions if self.complement != {reverse!r} else predictions
+"""
+
+    original_code = implementation(False)
+    changed_code = implementation(True)
+    source = project / module
+    source.write_text(original_code, encoding="utf-8")
+    config = _train_config(_config())
+    model_config = _component(config, "model")
+    model_config.update(class_name="variant.Variant", settings={"complement": False})
+    _component(config, "trainer")["settings"].update(rounds=4, save_every=2)
+    created = _start(store, project, config)
+    _wait(store, created)
+    # Select an earlier retained point explicitly.
+    point = min(_read(store, "checkpoints", run_id=created)["checkpoints"], key=lambda item: item["ordinal"])
+    checkpoint_id = point["checkpoint_id"]
+    target = {"input_kind": "checkpoint", "input_checkpoint_id": checkpoint_id}
+
+    score = _eval_config(config)
+    matched = _start(store, project, score, evaluation_input=target)
+    _wait(store, matched)
+    _component(score, "model")["settings"]["complement"] = True
+    changed_settings = _start(store, project, score, evaluation_input=target)
+    _wait(store, changed_settings)
+    _component(score, "model")["settings"]["complement"] = False
+    source.write_text(changed_code, encoding="utf-8")
+    changed_model = _start(store, project, score, evaluation_input=target)
+    _wait(store, changed_model)
+
+    _component(score, "model").update(
+        class_name="examples.xor.store_components.model.TinyMLP", settings={},
+    )
+    incompatible = _start(store, project, score, evaluation_input=target)
+    status = _wait(store, incompatible, expected="failed")
+    assert "checkpoint must contain exactly" in status["stages"][0]["reason"]
+
+    source.unlink()
+    reader = Store(store._database.root, read_only=True)
+    saved = reader.read(record="checkpoint", checkpoint_id=checkpoint_id)
+    assert saved.payload["run_id"] == created
+    digest = saved.payload["state_digest"]
+    assert digest == point["state_digest"] == sha256(saved.blobs[digest]).hexdigest()
+    state = decode_states(saved.blobs[digest])["models"]["model"]
+    rows = _component(config, "dataset")["settings"]["splits"]["test"]
+    logits = [state["weight"] * x * y + state["bias"] for x, y, _ in rows]
+    assert np.isfinite(logits).all()
+    expected = {f"test/{index}": int(value >= 0) for index, value in enumerate(logits)}
+    assert list(expected.values()) == [label for _, _, label in rows]
+
+    original = reader.read(record="run", run_id=created)
+    original_digest = original.payload["source_digest"]
+    version_id = None
+    for run_id, code, settings, complement in (
+        (created, original_code, False, False),
+        (matched, original_code, False, False),
+        (changed_settings, original_code, True, True),
+        (changed_model, changed_code, False, True),
+    ):
+        run = reader.read(record="run", run_id=run_id)
+        model = _component(run.payload, "model")
+        assert (model["class_name"], model["settings"]) == ("variant.Variant", {"complement": settings})
+        source_digest = run.payload["source_digest"]
+        assert (source_digest == original_digest) == (code == original_code)
+        with ZipFile(BytesIO(run.blobs[source_digest])) as archive:
+            assert archive.read(module).decode() == code
+        if run_id == created:
+            continue
+        entry, = reader.read(record="evaluations", run_id=run_id).payload["evaluations"]
+        evaluation_id = entry["evaluation_id"]
+        evaluation = reader.read(record="evaluation", evaluation_id=evaluation_id).payload
+        assert evaluation["input_checkpoint_id"] == checkpoint_id
+        predictions = {key: 1 - value if complement else value for key, value in expected.items()}
+        assert {r["sample_id"]: r["value"]["prediction"] for r in evaluation["measurements"]} == predictions
+        summary = evaluation["aggregates"][0]["value"]
+        assert (summary["split"], summary["count"], summary["error_rate"]) == ("test", 4, float(complement))
+        if version_id is None:
+            version_id = summary["dataset_version"]
+        assert summary["dataset_version"] == version_id
+        blob = reader.read(record="evaluation_blob", evaluation_id=evaluation_id, name="predictions.json")
+        assert json.loads(blob.blobs[blob.payload["digest"]]) == predictions
 
 
 @pytest.mark.parametrize(("filename", "overrides", "batches"), [

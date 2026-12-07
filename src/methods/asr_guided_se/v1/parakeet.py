@@ -11,6 +11,9 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+from .waveform import require_finite
 
 TDT_V2_MODEL_ID = "nvidia/parakeet-tdt-0.6b-v2"
 TDT_V2_DECODING = {
@@ -91,9 +94,16 @@ def checkpoint_features(featurizer, waveform, lengths):
     """
     from nemo.collections.asr.parts.preprocessing.features import normalize_batch
 
+    minimum = max(featurizer.n_fft // 2 + 1, featurizer.hop_length)
+    short = lengths < minimum
+    if torch.any(short):
+        # Reflect padding needs more than half an FFT of input. Normalization
+        # needs two frames. Extend short inputs with zeros for this frontend.
+        waveform = F.pad(waveform, (0, max(0, minimum - waveform.shape[-1])))
+        times = torch.arange(waveform.shape[-1], device=waveform.device)
+        waveform = waveform.masked_fill(short[:, None] & (times >= lengths[:, None]), 0.0)
+        lengths = lengths.clamp_min(minimum)
     features_length = torch.div(lengths, featurizer.hop_length, rounding_mode="floor") + 1
-    if torch.any(features_length < 2):
-        raise ValueError("Parakeet per-feature normalization needs at least two frames")
     x = torch.cat((waveform[:, :1], waveform[:, 1:] - featurizer.preemph * waveform[:, :-1]), dim=1)
     window = featurizer.window.to(x.device, torch.float32)
     explicit_pad = x.is_cuda and torch.are_deterministic_algorithms_enabled()
@@ -106,7 +116,9 @@ def checkpoint_features(featurizer, waveform, lengths):
     mel = torch.matmul(featurizer.fb.to(power.dtype), power)
     guard = featurizer.log_zero_guard_value_fn(mel)
     mel = torch.log(mel + guard) if featurizer.log_zero_guard_type == "add" else torch.log(mel.clamp_min(guard))
+    require_finite(mel, "Parakeet log-mel features")
     normalized, _, _ = normalize_batch(mel, features_length, normalize_type=featurizer.normalize)
+    require_finite(normalized, "Parakeet normalized features")
     return normalized, features_length
 
 
@@ -230,6 +242,14 @@ class FrozenParakeet(nn.Module):
         lengths: torch.Tensor,
         layers: Sequence[int] | None = None,
     ) -> EncodeResult:
+        if waveforms.ndim != 2 or not waveforms.is_floating_point():
+            raise ValueError("Parakeet expects floating-point [batch, time] waveforms")
+        if (lengths.shape != waveforms.shape[:1] or lengths.dtype not in (torch.int32, torch.int64)
+                or lengths.device != waveforms.device
+                or torch.any((lengths < 0) | (lengths > waveforms.shape[-1]))):
+            raise ValueError("Parakeet expects one valid content length per waveform")
+        waveforms = waveforms.to(dtype=torch.float32)
+        require_finite(waveforms, "Parakeet input waveforms")
         layer_indices = self._resolve_layer_indices(layers)
         batch_size = int(waveforms.shape[0])
         valid = lengths > 0
@@ -251,7 +271,7 @@ class FrozenParakeet(nn.Module):
             lengths_valid = lengths.index_select(0, idx)
         features, feature_lengths = checkpoint_features(
             self.model.preprocessor.featurizer,
-            waveforms_valid.to(dtype=torch.float32),
+            waveforms_valid,
             lengths_valid,
         )
         layer_outputs_valid: dict[int, torch.Tensor] = {}
@@ -275,10 +295,12 @@ class FrozenParakeet(nn.Module):
                 handle.remove()
         encoded_length_valid = encoded_length_valid.to(dtype=torch.int64)
         encoded_valid, encoded_length_valid = clip_encoded_time(encoded_valid, encoded_length_valid)
+        require_finite(encoded_valid, "Parakeet encoder output")
         cut = encoded_valid.size(-1)
         for layer_index, layer_tensor in list(layer_outputs_valid.items()):
-            if layer_tensor.size(-1) != cut:
-                layer_outputs_valid[layer_index] = layer_tensor[:, :, :cut]
+            layer_tensor = layer_tensor[:, :, :cut]
+            require_finite(layer_tensor, f"Parakeet encoder layer {layer_index}")
+            layer_outputs_valid[layer_index] = layer_tensor
         missing = [index for index in layer_indices if index not in layer_outputs_valid]
         if missing:
             raise RuntimeError(f"encoder layers did not produce outputs: {missing}")
