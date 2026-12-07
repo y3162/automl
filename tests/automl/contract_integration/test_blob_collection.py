@@ -133,3 +133,34 @@ def test_directory_sync_failure_keeps_accepted_deletion_retriable(workspace, mon
         result = workspace.store.delete_checkpoint_state(request_id="remove", checkpoint_id=checkpoint_id)
         assert result.payload == error["result"]
     assert attempts == [False, False]
+
+
+def test_failing_collection_candidate_does_not_block_another(workspace, monkeypatch):
+    files = []
+    for state in ("failed collection", "independent collection"):
+        checkpoint_id = _save(workspace, state)
+        retained = workspace.reader.read(record="checkpoint", checkpoint_id=checkpoint_id)
+        files.append((retained.payload["state_digest"], checkpoint_id))
+    # The failing digest is visited first in the collection queue.
+    (failing_digest, failing_id), (other_digest, other_id) = sorted(files)
+    real_unlink = os.unlink
+
+    def unlink(path, *, dir_fd=None):
+        if dir_fd is not None and path == failing_digest:
+            raise OSError(errno.EIO, "cannot unlink this blob")
+        real_unlink(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "unlink", unlink)
+        for checkpoint_id in (failing_id, other_id):
+            with pytest.raises(Error) as raised:
+                workspace.store.delete_checkpoint_state(request_id=f"remove-{checkpoint_id}", checkpoint_id=checkpoint_id)
+            assert raised.value.code == "blob_collection_failed"
+            assert raised.value.acceptance == "accepted"
+            assert raised.value.result == {"checkpoint_id": checkpoint_id}
+            assert workspace.reader.read(record="checkpoint", checkpoint_id=checkpoint_id).payload["state_digest"] is None
+        assert (workspace.directory / "blobs" / failing_digest).exists()
+        assert not (workspace.directory / "blobs" / other_digest).exists()
+
+    workspace.store.delete_checkpoint_state(request_id=f"remove-{failing_id}", checkpoint_id=failing_id)
+    assert not (workspace.directory / "blobs" / failing_digest).exists()

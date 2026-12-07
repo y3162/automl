@@ -89,6 +89,8 @@ class WordErrorRate(Evaluator):
             version, pairs, model, log=log, record=record, stop_requested=runtime.stop_requested,
             interrupted=runtime.Interrupted,
         )
+        if not report["complete"]:
+            raise ValueError(f"WER requires at least one utterance in split {self.split!r}")
         runtime.record_aggregate(evaluation_id, 0, {**report, "name": "wer"}, [
             {"version_id": version, "sample_id": uid} for uid in inputs
         ])

@@ -1,5 +1,6 @@
 """Train XOR models and validate the saved state at selected round boundaries."""
 
+import json
 import math
 from copy import deepcopy
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from automl import runtime
-from automl.experiment.state import encode_states
+from automl.experiment.state import encode_states, json_bytes
 
 from ..components.features import feature_array, sample_label
 from ..components.learning import FullBatch as _FullBatch
@@ -119,6 +120,11 @@ class FullBatch:
             training = self.training.checkpoint_transform_states(
                 {"rounds": completed, "rng": rng.bit_generator.state}, transform=transform,
             )
+            training = json.loads(json_bytes(training))
+            self.training.validate_resume(training, progress)
+            if transform is not None and transform.stateful:
+                # Continuation imports the checkpoint into a fresh transform.
+                self.training.restore_transform_states(training, transform=deepcopy(components["transform"]))
             state = encode_states({"model": model.state_dict()}, training, progress)
             extents = [{"process": 0, "end_position": position}] if position else []
             latest = runtime.record_checkpoint(completed, progress, state, extents)
@@ -144,34 +150,33 @@ class FullBatch:
             )
             return apply_validation(report, new_result=True)
 
-        try:
-            reached = False
-            if completed:
-                save()
-                if validator is not None and progress["validation_scheduled"]:
-                    reached = (validate() if restored_validation is None
-                               else apply_validation(restored_validation, new_result=False))
-            while completed < self.training.rounds and not reached:
-                if runtime.stop_requested():
-                    raise runtime.Interrupted("XOR training stopped at a round boundary")
-                batch = 0
-                loss = self.training.update_round(
-                    model, transform, version_id, features, labels, ids, rng, completed + 1, record_batch,
-                )
-                completed += 1
-                scheduled = completed % self.training.save_every == 0 or completed == self.training.rounds
-                progress = {"rounds": completed, "loss": loss,
-                            "validation_scheduled": scheduled and validator is not None}
-                if runtime.stop_requested():
-                    raise runtime.Interrupted("XOR training stopped at a round boundary")
-                if scheduled:
+        def stop_at_boundary():
+            if runtime.stop_requested():
+                if saved_round != completed:
                     save()
-                    if progress["validation_scheduled"]:
-                        reached = validate()
-        except runtime.Interrupted:
-            if saved_round != completed:
+                raise runtime.Interrupted("XOR training stopped at a round boundary")
+
+        reached = False
+        if completed:
+            save()
+            if validator is not None and progress["validation_scheduled"]:
+                reached = (validate() if restored_validation is None
+                           else apply_validation(restored_validation, new_result=False))
+        while completed < self.training.rounds and not reached:
+            stop_at_boundary()
+            batch = 0
+            loss = self.training.update_round(
+                model, transform, version_id, features, labels, ids, rng, completed + 1, record_batch,
+            )
+            completed += 1
+            scheduled = completed % self.training.save_every == 0 or completed == self.training.rounds
+            progress = {"rounds": completed, "loss": loss,
+                        "validation_scheduled": scheduled and validator is not None}
+            stop_at_boundary()
+            if scheduled:
                 save()
-            raise
+                if progress["validation_scheduled"]:
+                    reached = validate()
 
         if self.final_evaluators is None:
             return None

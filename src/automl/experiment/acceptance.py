@@ -9,7 +9,7 @@ from automl.paths import store_work_directory
 
 from .database import PreparedBlob
 from .facts import register_prepared_version
-from .lifecycle import now, reconcile_run
+from .lifecycle import now
 from .measurement import normalize_input, require_checkpoint, validate_input
 from .source import capture_source, resolve_external_corpora, verify_components
 from .values import (
@@ -191,7 +191,7 @@ def _validate_plan(arguments):
         raise invalid("A training run cannot specify evaluation_input or prediction at start.")
 
 
-def _check_continuation(database, db, checkpoint_id):
+def _check_continuation(db, checkpoint_id, reconcile):
     rows = db.execute(
         "SELECT id, state, link_kind FROM runs WHERE link_checkpoint_id = ? ORDER BY id",
         (checkpoint_id,),
@@ -201,11 +201,11 @@ def _check_continuation(database, db, checkpoint_id):
             continue
         if run["state"] not in ACTIVE or run["link_kind"] != "continuation":
             raise invalid(f"Cannot classify continuation occupancy for run {run['id']}.")
-        if reconcile_run(database, db, run["id"]) not in TERMINAL:
+        if reconcile(db, run["id"]) not in TERMINAL:
             raise Error("continuation_busy", f"Checkpoint {checkpoint_id} is in use by continuation run {run['id']}.")
 
 
-def _resolve_origin(database, db, arguments, observed_blobs):
+def _resolve_origin(database, db, arguments, observed_blobs, reconcile):
     origin = arguments["origin_run_id"]
     kind = arguments["link_kind"]
     if origin is not None:
@@ -214,7 +214,7 @@ def _resolve_origin(database, db, arguments, observed_blobs):
             raise Error("not_found", f"Origin run {origin} does not exist.")
         if kind == "continuation":
             checkpoint_id = arguments["link_checkpoint_id"]
-            _check_continuation(database, db, checkpoint_id)
+            _check_continuation(db, checkpoint_id, reconcile)
             require_checkpoint(database, db, checkpoint_id, run_id=origin, observed_blobs=observed_blobs)
         elif origin_row["state"] not in ("failed", "interrupted"):
             raise invalid(f"Origin run {origin} must be failed or interrupted for a restart without a checkpoint.")
@@ -283,9 +283,9 @@ def _import_prediction(database, db, run_id, prediction, prepared, observed_blob
 
     def publish():
         if digest != source_digest:
-            database.publish_prepared_blob(db, prepared, observed_blobs[digest])
+            database.publish_prepared_blob(db, prepared, observed_blobs)
 
-    register_prepared_version(db, run_id, prediction["component_name"], payload, publish, verify_reused=True)
+    register_prepared_version(db, run_id, prediction["component_name"], payload, publish, verify_reused=publish)
 
 
 @contextmanager
@@ -311,13 +311,13 @@ def prepare_start(database, arguments, prediction_content, project_root):
         yield _PreparedStart(source, prediction, links)
 
 
-def accept_start(database, db, *, request_id, arguments, prepared, observed_blobs):
+def accept_start(database, db, *, request_id, arguments, prepared, observed_blobs, reconcile):
     """Validate live references and record the run in its acceptance transaction."""
-    origin = _resolve_origin(database, db, arguments, observed_blobs)
+    origin = _resolve_origin(database, db, arguments, observed_blobs, reconcile)
     evaluation_input = arguments["evaluation_input"]
     if evaluation_input is not None:
         validate_input(database, db, evaluation_input, observed_blobs=observed_blobs)
-    source_digest = database.publish_prepared_blob(db, prepared.source, observed_blobs[prepared.source.digest])
+    source_digest = database.publish_prepared_blob(db, prepared.source, observed_blobs)
     plan = arguments["plan"]
     launch_id = uuid4().hex
     run_id = db.execute(

@@ -28,11 +28,15 @@ class Generator(ArrayModel):
             raise ValueError("seed must be a nonnegative integer")
         return values
 
+    def _logits(self, noise):
+        return affine(noise, self.parameters["weight"], self.parameters["bias"])
+
     def generate(self, noise):
-        return sigmoid(affine(noise, self.parameters["weight"], self.parameters["bias"]))
+        return sigmoid(self._logits(noise))
 
     def update(self, noise, images, image_gradient, rate):
-        delta = image_gradient * images * (1 - images)
+        # Keep the complement when the forward probability rounds to one.
+        delta = image_gradient * images * sigmoid(-self._logits(noise))
         self.parameters["weight"] -= rate * (noise.T @ delta)
         self.parameters["bias"] -= rate * delta.sum(axis=0)
 
@@ -59,13 +63,15 @@ class Discriminator(ArrayModel):
 
     def update(self, real, fake, rate):
         real_logits, fake_logits = self.logits(real), self.logits(fake)
-        real_delta = (sigmoid(real_logits) - 1) / (2 * len(real))
+        real_delta = -sigmoid(-real_logits) / (2 * len(real))
         fake_delta = sigmoid(fake_logits) / (2 * len(fake))
         self.parameters["weight"] -= rate * (real.T @ real_delta + fake.T @ fake_delta)
         self.parameters["bias"] -= rate * (real_delta.sum() + fake_delta.sum())
-        return float((np.logaddexp(0, -real_logits).mean() + np.logaddexp(0, fake_logits).mean()) / 2)
+        real_loss = np.logaddexp(0, -real_logits).mean(dtype=np.float64)
+        fake_loss = np.logaddexp(0, fake_logits).mean(dtype=np.float64)
+        return float((real_loss + fake_loss) / 2)
 
     def generator_gradient(self, fake):
         logits = self.logits(fake)
-        delta = (sigmoid(logits) - 1) / len(fake)
-        return delta @ self.parameters["weight"].T, float(np.logaddexp(0, -logits).mean())
+        delta = -sigmoid(-logits) / len(fake)
+        return delta @ self.parameters["weight"].T, float(np.logaddexp(0, -logits).mean(dtype=np.float64))

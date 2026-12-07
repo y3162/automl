@@ -1,6 +1,7 @@
 """Exercise the shipped XOR configurations through Store and the frozen child."""
 
 import json
+import math
 import shutil
 import time
 from copy import deepcopy
@@ -99,6 +100,24 @@ def _train_config(config):
     config["plan"] = "train"
     _component(config, "trainer")["settings"].pop("final_evaluators", None)
     return config
+
+
+def test_saturated_xor_label_keeps_its_finite_gradient(store_project):
+    store, project = store_project
+    config = _train_config(_config())
+    coordinate, bias, rate = 1e10, 40.0, 0.4
+    _component(config, "dataset")["settings"]["splits"]["train"] = [[coordinate, coordinate, 1]]
+    _component(config, "model")["settings"] = {"weight": 0.0, "bias": bias}
+    _component(config, "trainer")["settings"].update(rounds=1, save_every=1, rate=rate)
+
+    run = _start(store, project, config)
+    _wait(store, run)
+    point, state = _checkpoint(store, _last_point(store, run)["checkpoint_id"])
+    _assert_extent(point, 1)
+    actual = [state["models"]["model"]["weight"], point["progress"]["loss"]]
+    expected = [rate * coordinate ** 2 / (1 + math.exp(bias)), math.log1p(math.exp(-bias))]
+    assert np.isfinite(actual).all() and np.isfinite(expected).all()
+    np.testing.assert_allclose(actual, expected, atol=0, rtol=1e-12)
 
 
 def test_inline_xor_records_the_recipe_usage_and_saved_evaluation(store_project):
@@ -346,6 +365,83 @@ class PausedValidation(ErrorRate):
     final = _evaluation(reader, continued)
     assert final["input_checkpoint_id"] == actual_point["checkpoint_id"]
     assert final["aggregates"][0]["value"] == _evaluation(reader, normal)["aggregates"][0]["value"]
+
+
+def test_stop_during_xor_round_does_not_publish_a_partial_checkpoint(store_project):
+    store, project = store_project
+    (project / "src/pausing_transform.py").write_text(
+        """
+import time
+from automl import runtime
+from examples.xor.store_components.data import Identity
+
+
+class PauseInSecondBatch(Identity):
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.calls = 0
+
+    def apply(self, data, *, reproduction=None):
+        self.calls += 1
+        if self.calls == 2:
+            runtime.record_log("within-round", b"one batch completed")
+            deadline = time.monotonic() + 30
+            while not runtime.stop_requested():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("test did not request a stop")
+                time.sleep(0.025)
+            raise runtime.Interrupted("transform stopped in second batch")
+        return super().apply(data, reproduction=reproduction)
+""",
+        encoding="utf-8",
+    )
+    config = _train_config(_config())
+    _component(config, "transform")["class_name"] = "pausing_transform.PauseInSecondBatch"
+    _component(config, "trainer")["settings"].update(rounds=2, save_every=2, batch_size=2)
+    run = _start(store, project, config)
+
+    reader = Store(PROJECT / "data/mock/store" / project.parent.name / "original", read_only=True)
+    deadline = time.monotonic() + 30
+    try:
+        while not any(row["name"] == "within-round" for row in reader.read(record="logs", run_id=run).payload["logs"]):
+            assert time.monotonic() < deadline, "XOR did not reach the second batch"
+            time.sleep(0.05)
+    finally:
+        store.stop(request_id=uuid4().hex, run_id=run)
+    _wait(store, run, "interrupted")
+    rows = reader.read(record="usages", run_id=run).payload["usages"]
+    assert [row["conditions"]["round"] for row in rows] == [1, 1]
+    assert reader.read(record="checkpoints", run_id=run).payload["checkpoints"] == []
+
+
+def test_xor_rejects_an_unrestorable_transform_state_before_publication(store_project):
+    store, project = store_project
+    (project / "src/bad_transform.py").write_text(
+        """
+from examples.xor.store_components.data import Identity
+
+
+class BadState(Identity):
+    stateful = True
+
+    def export_state(self):
+        return {"count": -1}
+
+    def import_state(self, state):
+        if type(state["count"]) is not int or state["count"] < 0:
+            raise ValueError("invalid XOR transform count")
+""",
+        encoding="utf-8",
+    )
+    config = _train_config(_config())
+    _component(config, "transform")["class_name"] = "bad_transform.BadState"
+    _component(config, "trainer")["settings"].update(rounds=1, save_every=1)
+    run = _start(store, project, config)
+    _wait(store, run, "failed")
+    assert not _read(store, "checkpoints", run_id=run)["checkpoints"]
+    log = next(row for row in _read(store, "logs", run_id=run)["logs"] if row["name"] == "stderr")
+    result = store.read(record="log", log_id=log["log_id"])
+    assert b"invalid XOR transform count" in result.blobs[log["digest"]]
 
 
 def test_continuation_retains_the_observed_stop_decision_across_runs(store_project):

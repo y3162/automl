@@ -2,7 +2,6 @@
 
 import math
 
-from .lifecycle import reconcile_run
 from .records import read_stages
 from .values import ACTIVE, TERMINAL, Error, integer, invalid, nonempty, object_fields
 
@@ -150,7 +149,7 @@ def _checkpoint_consumers(db, checkpoint_id):
     ).fetchall()
 
 
-def delete_checkpoint_state(database, db, arguments):
+def delete_checkpoint_state(database, db, arguments, *, reconcile, observed_blobs):
     """Drop the state reference and persist the work needed after commit."""
     checkpoint_id = arguments["checkpoint_id"]
     row = db.execute("SELECT state_digest FROM checkpoints WHERE id = ?", (checkpoint_id,)).fetchone()
@@ -163,9 +162,9 @@ def delete_checkpoint_state(database, db, arguments):
 
     for run_id, state in _checkpoint_consumers(db, checkpoint_id):
         _require_known_state(run_id, state)
-        if state in ACTIVE and reconcile_run(database, db, run_id) not in TERMINAL:
+        if state in ACTIVE and reconcile(db, run_id) not in TERMINAL:
             raise invalid(f"Checkpoint {checkpoint_id} is protected by run {run_id}.")
-    database.read_blob(digest, db=db)
+    database.require_blob(db, digest, observed_blobs=observed_blobs)
     db.execute("UPDATE checkpoints SET state_digest = NULL WHERE id = ?", (checkpoint_id,))
     db.execute(
         "INSERT INTO blob_collection_queue (digest) VALUES (?) ON CONFLICT (digest) DO NOTHING",

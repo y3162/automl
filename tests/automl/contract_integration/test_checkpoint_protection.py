@@ -1,10 +1,12 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from threading import Event
 
 import pytest
 
 from automl.experiment import Store
+from automl.experiment import database as storage
 from automl.experiment.database import Database
 
 from .support import rejected, training
@@ -124,6 +126,36 @@ def test_deletion_before_internal_validation_registration_wins(workspace):
     status = workspace.wait(run, state="failed")
     assert "state" in status["stages"][0]["reason"].lower()
     assert workspace.reader.read(record="evaluations", run_id=run).payload["evaluations"] == []
+
+
+def test_unrelated_judgment_can_commit_during_delete_verification(workspace, monkeypatch):
+    checkpoint_id = _point(workspace, workspace.start())
+    record = workspace.reader.read(record="checkpoint", checkpoint_id=checkpoint_id)
+    digest = record.payload["state_digest"]
+    observed, proceed = Event(), Event()
+    open_blob = storage._open_blob
+
+    @contextmanager
+    def pause_state_read(directory, candidate):
+        with open_blob(directory, candidate) as file:
+            if candidate == digest and not observed.is_set():
+                observed.set()
+                assert proceed.wait(20), "The test did not release checkpoint verification."
+            yield file
+
+    monkeypatch.setattr(storage, "_open_blob", pause_state_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        deleted = pool.submit(workspace.store.delete_checkpoint_state, request_id="remove", checkpoint_id=checkpoint_id)
+        try:
+            assert observed.wait(20), "The deletion did not verify its checkpoint state."
+            write = pool.submit(workspace.store.judge, request_id="unrelated", body="Concurrent write")
+            judgment_id = write.result(timeout=10).payload["judgment_id"]
+            judgment = workspace.reader.read(record="judgment", judgment_id=judgment_id)
+            assert judgment.payload["body"] == "Concurrent write"
+        finally:
+            proceed.set()
+        assert deleted.result(timeout=20).payload == {"checkpoint_id": checkpoint_id}
+    assert workspace.reader.read(record="checkpoint", checkpoint_id=checkpoint_id).payload["state_digest"] is None
 
 
 def test_internal_validation_registration_protects_state_during_and_after_training(workspace):

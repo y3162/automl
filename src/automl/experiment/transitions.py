@@ -129,16 +129,16 @@ def _start_evaluation(database, db, run_id, inputs, evaluators):
     return evaluators
 
 
-def _begin(database, db, run_id, plan, accepted_input):
+def _begin(database, db, run_id, plan, accepted_input, observed_blobs):
     if plan == "evaluate":
         inputs = normalize_input(accepted_input)
-        validate_input(database, db, inputs)
+        validate_input(database, db, inputs, observed_blobs=observed_blobs)
         return _start_evaluation(database, db, run_id, inputs, _evaluators(db, run_id))
     _change_stage(db, run_id, "train", "pending", "running")
     return None
 
 
-def _finish_train(database, db, run_id, plan, result):
+def _finish_train(database, db, run_id, plan, result, *, observed_blobs):
     if plan == "train":
         if result is not None:
             raise invalid("A train procedure must return None after successful training.")
@@ -150,7 +150,7 @@ def _finish_train(database, db, run_id, plan, result):
     result = object_fields(result, "Trainer result", optional=("checkpoint_id", "evaluators", "failed", "skipped"))
     if result.keys() == {"checkpoint_id", "evaluators"}:
         inputs = checkpoint_input(result["checkpoint_id"])
-        require_checkpoint(database, db, result["checkpoint_id"], run_id=run_id)
+        require_checkpoint(database, db, result["checkpoint_id"], run_id=run_id, observed_blobs=observed_blobs)
         names = result["evaluators"]
         available = set(_evaluators(db, run_id))
         if not isinstance(names, list) or any(not isinstance(name, str) or name not in available for name in names):
@@ -179,7 +179,7 @@ def _fail_stage(db, run_id, plan, kind, reason):
         _change_stage(db, run_id, "evaluate", "pending", "skipped")
 
 
-def handle_transition(database, db, run_id, operation, kwargs, accepted_input):
+def handle_transition(database, db, run_id, operation, kwargs, accepted_input, *, observed_blobs=None):
     """Handle an internal child verb and return its result for the RPC response."""
     if operation == "evaluation_input":
         stage = running_stage(db, run_id)
@@ -201,9 +201,9 @@ def handle_transition(database, db, run_id, operation, kwargs, accepted_input):
     if operation == "observe_environment":
         return _observe_environment(db, run_id, run, **kwargs)
     if operation == "begin":
-        return _begin(database, db, run_id, plan, accepted_input)
+        return _begin(database, db, run_id, plan, accepted_input, observed_blobs)
     if operation == "finish_train":
-        return _finish_train(database, db, run_id, plan, **kwargs)
+        return _finish_train(database, db, run_id, plan, **kwargs, observed_blobs=observed_blobs)
     if operation == "finish_evaluation":
         _change_stage(db, run_id, "evaluate", "running", "succeeded")
         return None

@@ -1,9 +1,10 @@
 """Public operations on one local experiment store."""
 
 import time
+from contextlib import ExitStack
 
 from . import acceptance, lifecycle, operations, records
-from .database import Database, PreparedBlobChanged, PublicationError, _is_busy
+from .database import Database, PublicationError, _is_busy
 from .values import ACTIVE, TERMINAL, Error, Result, json_text, nonempty, stored_json
 
 
@@ -135,8 +136,29 @@ class Store:
             "durability_error", error.detail, acceptance="accepted", result=previous, **metadata,
         ) from error
 
+    def _reconcile_and_call(self, operation, request_id, action, **options):
+        result = None
+        try:
+            with ExitStack() as stack:
+                result = lifecycle.retry_reconciliation(self._database, stack, action, **options)
+        except OSError as error:
+            if isinstance(result, Result):
+                raise Error(
+                    "preparation_cleanup_error", f"Cannot release the prepared run logs ({error}).",
+                    acceptance="accepted", operation=operation, request_id=request_id, result=result.payload,
+                ) from error
+            raise Error("invalid_store", f"Cannot prepare the captured run logs ({error}).") from error
+        return result
+
     def _execute(self, operation, request_id, fields):
         request_id = self._request(operation, request_id)
+
+        def execute(reconcile, observed_blobs):
+            return self._execute_request(operation, request_id, fields, reconcile, observed_blobs)
+
+        return self._reconcile_and_call(operation, request_id, execute)
+
+    def _execute_request(self, operation, request_id, fields, reconcile, observed_blobs):
         database = self._database
         write = not self.read_only and (operation != "read" or request_id is not None)
         try:
@@ -154,7 +176,7 @@ class Store:
 
                 if operation == "status":
                     if not self.read_only:
-                        lifecycle.reconcile_run(database, conn, arguments["run_id"])
+                        reconcile(conn, arguments["run_id"])
                     payload = operations.status_payload(conn, arguments["run_id"])
                 elif operation == "read":
                     payload = records.read_payload(conn, arguments)
@@ -163,7 +185,9 @@ class Store:
                 elif operation == "stop":
                     payload = operations.stop(conn, request_id, arguments)
                 elif operation == "delete_checkpoint_state":
-                    payload = operations.delete_checkpoint_state(database, conn, arguments)
+                    payload = operations.delete_checkpoint_state(
+                        database, conn, arguments, reconcile=reconcile, observed_blobs=observed_blobs,
+                    )
                 else:
                     raise AssertionError(operation)
 
@@ -175,25 +199,25 @@ class Store:
 
     def _accept_start(self, request_id, arguments, encoded, prepared):
         database = self._database
-        while True:
-            observed_blobs = acceptance.observe_start_inputs(database, arguments, prepared)
-            try:
-                with database.transaction(write=True, create=True) as conn:
-                    previous = _replay(_receipt(conn, request_id), "start", encoded)
-                    if previous is None:
-                        _insert_request(conn, request_id, "start", encoded)
-                        run_id, launch_id = acceptance.accept_start(
-                            database, conn, request_id=request_id, arguments=arguments,
-                            prepared=prepared, observed_blobs=observed_blobs,
-                        )
-                        payload = {"run_id": run_id}
-                        _save_response(conn, request_id, payload)
-                        lifecycle.launch_writer(database, run_id, request_id, prepared.external_links, launch_id)
-                        return Result(payload)
-                self._sync_response("start", request_id, previous)
-                return Result(previous)
-            except PreparedBlobChanged:
-                continue
+
+        def execute(reconcile, observed_blobs):
+            observed_blobs.update(acceptance.observe_start_inputs(database, arguments, prepared))
+            with database.transaction(write=True, create=True) as conn:
+                previous = _replay(_receipt(conn, request_id), "start", encoded)
+                if previous is None:
+                    _insert_request(conn, request_id, "start", encoded)
+                    run_id, launch_id = acceptance.accept_start(
+                        database, conn, request_id=request_id, arguments=arguments,
+                        prepared=prepared, observed_blobs=observed_blobs, reconcile=reconcile,
+                    )
+                    payload = {"run_id": run_id}
+                    _save_response(conn, request_id, payload)
+                    lifecycle.launch_writer(database, run_id, request_id, prepared.external_links, launch_id)
+                    return Result(payload)
+            self._sync_response("start", request_id, previous)
+            return Result(previous)
+
+        return self._reconcile_and_call("start", request_id, execute)
 
     def start(self, *, request_id=None, project_root=None, **fields):
         """Accept a plan and its named components, then return its run_id."""
@@ -250,6 +274,10 @@ class Store:
         def expired():
             return timeout is not None and time.monotonic() - started >= timeout
 
+        def reconcile_before_deadline(reconcile, _):
+            with database.transaction(write=True, lock_timeout=0) as conn:
+                return not expired() and reconcile(conn, run_id) in TERMINAL
+
         payload = {
             "run_id": run_id, "state": None, "finished_at": None, "stop_request_id": None,
             "stages": None, "observed_at": None, "deadline_reached": True,
@@ -283,8 +311,9 @@ class Store:
                 # Reconciliation has its own commit. Only an ensuing snapshot
                 # can observe the resulting state, and only within the budget.
                 try:
-                    with database.transaction(write=True, lock_timeout=0) as conn:
-                        reconciled = not expired() and lifecycle.reconcile_run(database, conn, run_id) in TERMINAL
+                    reconciled = self._reconcile_and_call(
+                        "wait", request_id, reconcile_before_deadline, expired=expired,
+                    )
                 except Error as error:
                     if not _is_busy(error.__cause__):
                         raise

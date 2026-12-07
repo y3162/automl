@@ -193,14 +193,17 @@ class FullBatch(Trainer):
         context.log("dataset_split", component="dataset", version=version, split="train")
         context.start_training(model_state=model.state_dict(), training_state=training_state(),
                                progress={"rounds": completed})
+        updating_round = False
         try:
             if validation_status == "pending":
                 latest = validated_checkpoint()
             while completed < self.rounds and validation_status != "reached":
                 if context.stop_requested():
                     raise Interrupted("XOR training stopped at a round boundary")
+                updating_round = True
                 position, loss = self._train_round(context, model, transform, version, features, labels,
                                                    ids, rng, completed + 1, position)
+                updating_round = False
                 completed += 1
                 score = metric = None
                 if completed % self.save_every == 0 or completed == self.rounds:
@@ -209,8 +212,9 @@ class FullBatch(Trainer):
             if latest is None:  # A completed training run can also be resumed.
                 latest = validated_checkpoint()
         except Interrupted:
-            with optional_stop_checkpoint(context, usage_range=position, rounds=completed):
-                context.save_checkpoint(**snapshot())
+            if not updating_round:
+                with optional_stop_checkpoint(context, usage_range=position, rounds=completed):
+                    context.save_checkpoint(**snapshot())
             raise
 
         selected = latest

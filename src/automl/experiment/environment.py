@@ -10,6 +10,7 @@ import sys
 import zipimport
 from pathlib import Path
 from types import ModuleType
+from zipfile import BadZipFile, ZipFile
 
 import automl
 
@@ -20,6 +21,34 @@ def _signature(info):
 
 def _identity(info):
     return (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+
+
+def _resolve_relative_file(path):
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        # The current directory may have disappeared, or a code object may
+        # bear a synthetic filename that the filesystem cannot represent.
+        return None
+
+
+def _execution_file(path):
+    # A temporary module, such as runpy's __main__, can be gone by the
+    # time the observer sees its code object's ZIP member filename.
+    try:
+        os.stat(path)
+    except NotADirectoryError:
+        member = Path(path)
+        try:
+            archive = next(parent for parent in member.parents if parent.is_file())
+            with ZipFile(archive) as bundle:
+                bundle.getinfo(member.relative_to(archive).as_posix())
+        except (BadZipFile, KeyError, OSError, StopIteration, ValueError):
+            return path
+        return str(archive)
+    except OSError:
+        pass
+    return path
 
 
 def _mapped_files():
@@ -41,6 +70,9 @@ class ExecutionEnvironment:
         self._digests = {}
         self._observed = {}
         self._executed_files = set()
+        self._execution_files = {}
+        self._relative_files = {}
+        self._changed_directory = False
         self._mapped = {}
         self._generation = 0
         self._observed_generation = -1
@@ -49,11 +81,37 @@ class ExecutionEnvironment:
     def _audit(self, event, arguments):
         if event in {"import", "ctypes.dlopen"}:
             self._generation += 1
+        elif event == "os.chdir":
+            self._changed_directory = True
         elif event == "exec":
             path = arguments[0].co_filename
-            if os.path.isabs(path) and path not in self._executed_files:
+            if not path or (path.startswith("<") and path.endswith(">")):
+                return
+            if not os.path.isabs(path):
+                location = _resolve_relative_file(path)
+                if location is None:
+                    return
+                self._relative_files.setdefault(path, set()).add(location)
+                path = location
+            if path not in self._executed_files:
                 self._executed_files.add(path)
                 self._generation += 1
+
+    def _module_locations(self, path):
+        if os.path.isabs(path):
+            return (path,)
+        locations = self._relative_files.get(path)
+        if locations:
+            return tuple(locations)
+        # A bytecode file can contain a co_filename different from __file__.
+        # The current directory identifies a relative module only if it has
+        # stayed fixed since the child started observing imports.
+        if not self._changed_directory:
+            location = _resolve_relative_file(path)
+            if location is not None:
+                self._relative_files[path] = {location}
+                return (location,)
+        return (path,)
 
     def _digest(self, path, *, mapped_as=None):
         # Inspect the opened file, including for a symlinked installation.
@@ -118,13 +176,32 @@ class ExecutionEnvironment:
             fields = vars(module)
             loader = fields.get("__loader__")
             path = fields.get("__file__")
+            if not isinstance(path, str):
+                continue
+            locations = self._module_locations(path)
             if isinstance(loader, zipimport.zipimporter):
-                archives.add(path)
-                path = loader.archive
-            if isinstance(path, str) and os.path.isabs(path):
-                modules.setdefault(path, []).append(name)
+                # The ZIP is the file on disk. Remove its virtual member
+                # path from the independent exec observations.
+                archives.update(locations)
+                if os.path.isabs(loader.archive):
+                    locations = (loader.archive,)
+                elif path.startswith(loader.archive + os.sep):
+                    suffix_length = len(path) - len(loader.archive)
+                    locations = tuple(location[:-suffix_length] for location in locations)
+            for location in locations:
+                names = modules.setdefault(location, [])
+                # A relative filename can have executed in multiple working
+                # directories. Retain each file without guessing the alias.
+                if len(locations) == 1:
+                    names.append(name)
         observations = []
-        paths = modules.keys() | mapped.keys() | (self._executed_files - archives)
+        paths = modules.keys() | mapped.keys()
+        for path in self._executed_files - archives - paths:
+            if path.startswith(self.source):
+                continue
+            if path not in self._execution_files:
+                self._execution_files[path] = _execution_file(path)
+            paths.add(self._execution_files[path])
         for path in sorted(paths):
             if path.startswith(self.source):
                 # Project files in src/ already belong to the retained archive.
@@ -134,7 +211,7 @@ class ExecutionEnvironment:
             if self._observed.get(path) == (imports, mapping):
                 continue
             try:
-                digest = self._digest(path, mapped_as=mapping)
+                digest = self._digest(path, mapped_as=mapping) if os.path.isabs(path) else None
             except OSError:
                 # Keep the observation with explicit absence of content
                 # identity when the file disappeared or cannot be read.

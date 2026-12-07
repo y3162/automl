@@ -27,15 +27,24 @@ def _softmax_loss_gradient(logits, labels):
     if (not count or labels.shape != (count,) or labels.dtype.kind not in "iu"
             or (labels < 0).any() or (labels >= 10).any()):
         raise ValueError("expected one digit label per training image")
-    shifted = logits - logits.max(axis=1, keepdims=True)
+    # Differences of finite float32 logits and their batch sum can exceed float32.
+    scores = logits.astype(np.result_type(logits.dtype, np.float64), copy=False)
+    shifted = scores - scores.max(axis=1, keepdims=True)
     exponentials = np.exp(shifted)
-    totals = exponentials.sum(axis=1, keepdims=True)
     rows = np.arange(count)
-    loss = np.mean(np.log(totals[:, 0]) - shifted[rows, labels])
-    delta = exponentials / totals
-    delta[rows, labels] -= 1
+    target_scores = shifted[rows, labels]
+    target_mass = exponentials[rows, labels]
+    exponentials[rows, labels] = 0
+    other_mass = exponentials.sum(axis=1)
+    totals = target_mass + other_mass
+    losses = np.log(totals) - target_scores
+    target_is_maximum = target_scores == 0
+    losses[target_is_maximum] = np.log1p(other_mass[target_is_maximum])
+    delta = exponentials / totals[:, None]
+    # The target gradient equals the negative sum of the other probabilities.
+    delta[rows, labels] = -other_mass / totals
     delta /= count
-    return float(loss), delta
+    return float(losses.mean()), delta.astype(logits.dtype, copy=False)
 
 
 class SoftmaxClassifier(ArrayModel):

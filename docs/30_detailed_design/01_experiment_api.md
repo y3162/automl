@@ -54,9 +54,9 @@ automl read --record usages --run-id 1 --process 0 --through 1000 --limit 100
 
 読み取る記録と識別子の対応は履歴の参照を参照する。 [記録の指定](10_evaluation_history_api.md)
 
-### ファイル出力の障害
+### CLI の出力障害
 
-`--blob-dir` の出力先は CLI で指定し、Store の要求の同一性には含めない。Store の読み取り後にバイト列の書き出しが失敗した場合、CLI は終了コード 1 とし、標準エラーに `code` が `output_error` の JSON を出す。受領記録がある場合は `acceptance` が `accepted` となり、`request_id` に要求 ID を返す。受領記録のない読み取りは `acceptance` が `unrecorded` となる。どちらも `operation` は `read`、`result` は Store が返した結果の JSON、`detail` は出力障害の詳細である。
+`--blob-dir` の出力先は CLI で指定し、Store の要求の同一性には含めない。Store の読み取り後にバイト列の書き出しが失敗した場合、CLI は終了コード 1 とし、標準エラーに `code` が `output_error` の JSON を出す。受領記録がある場合は `acceptance` が `accepted` となり、`request_id` に要求 ID を返す。受領記録のない読み取りは `acceptance` が `unrecorded` となる。標準出力への JSON の書き込みが失敗した場合も、CLI は終了コード 1 とし、標準エラーに同じ形式で受理状態を返す。どちらの出力障害でも `operation` は実行した操作、`result` は Store が返した結果の JSON、`detail` は出力障害の詳細である。受領済みの操作は、出力先を直して同じ要求 ID と同じ条件で再送できる。
 
 受領済みの読み取りは、出力先を変更して同じ要求 ID と取得条件で再試行できる。再送の JSON には受領時の結果を返す。出力するバイト列は再取得時の保持参照で決まり、最後の保持参照を失ったダイジェストは書き出しの対象から外れる。保持中の実体が壊れている場合、再送は `invalid_store` と受理済みの結果を返す。
 
@@ -67,7 +67,7 @@ automl read --record usages --run-id 1 --process 0 --through 1000 --limit 100
 | `acceptance` | 確認できたこと |
 |---|---|
 | `rejected` | この操作と引数の受領が無い。原因は元のエラー符号で示す。要求 ID が別の操作や引数に使われていれば `request_conflict` となる |
-| `accepted` | 対応する受領が確定している。`result` に保存済みの応答を添える。確定・同期障害の符号は `durability_error`、開始準備の後片付けの障害は `preparation_cleanup_error` となる |
+| `accepted` | 対応する受領が確定している。`result` に保存済みの応答を添える。確定・同期障害の符号は `durability_error`、開始準備や終端ログ準備の後片付けの障害は `preparation_cleanup_error` となる |
 | `unknown` | 受領の有無を照合できない。符号は `acceptance_unknown` となる |
 
 受理済みまたは確認不能の場合は、同じ要求 ID と同じ引数で再送できる。受領が存在すれば保存済みの応答を使い、`start` はその実行を重複して起動しない。受領の再送は正本の SQLite ファイルとディレクトリを同期してから成功を返す。同期が失敗した場合は、受理済みの応答を添えた `durability_error` を返す。

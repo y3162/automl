@@ -44,13 +44,36 @@ class PublicationError(Error):
 
 
 class PreparedBlobChanged(Exception):
-    """A retained blob needs to be rechecked outside the write transaction."""
+    """Inspect the required retained blobs outside the write transaction."""
+
+    def __init__(self, *digests):
+        self.digests = digests
+
+
+class BlobPreparationNeeded(Exception):
+    """Stage bytes before opening another transaction to publish them."""
+
+    def __init__(self, digests):
+        self.digests = tuple(digests)
 
 
 @dataclass(frozen=True)
 class PreparedBlob:
-    path: Path
+    path: Path | None
     digest: str
+
+
+def blob_digest(content, field):
+    if isinstance(content, PreparedBlob):
+        return content.digest
+    return digest_bytes(content, field)
+
+
+def _stored_digest(digest):
+    try:
+        return digest_text(digest, "stored blob digest")
+    except Error as error:
+        raise Error("invalid_store", "A stored blob digest must be a lowercase SHA-256.") from error
 
 
 def _is_busy(error):
@@ -329,10 +352,7 @@ class Database:
             yield db
 
     def read_blob(self, digest, *, db=None) -> bytes:
-        try:
-            digest_text(digest, "stored blob digest")
-        except Error as error:
-            raise Error("invalid_store", "A stored blob digest must be a lowercase SHA-256.") from error
+        digest = _stored_digest(digest)
         directory = self.blobs if db is None else db.blob_directory
         try:
             data = _read_file(directory, digest)
@@ -343,9 +363,10 @@ class Database:
         return data
 
     @contextmanager
-    def prepare_blob(self, data):
+    def prepare_blob(self, data, *, digest=None):
         """Write the checked bytes on the destination filesystem before admission."""
-        digest = digest_bytes(data)
+        if digest is None:
+            digest = digest_bytes(data)
         parent = self.root if self.root.is_dir() else self.root.parent
         parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=STORE_STAGING_PREFIX, dir=parent) as directory:
@@ -358,10 +379,11 @@ class Database:
 
     def observe_blob(self, digest):
         """Check a blob's bytes without holding a database transaction."""
+        digest = _stored_digest(digest)
         try:
-            digest_text(digest, "stored blob digest")
-        except Error as error:
-            raise Error("invalid_store", "A stored blob digest must be a lowercase SHA-256.") from error
+            identity = _file_identity(self.blobs / digest)
+        except OSError as error:
+            raise Error("invalid_store", f"Retained blob {digest} cannot be inspected ({error.strerror}).") from error
         try:
             with _open_blob(self.blobs, digest) as source:
                 before = _stat_identity(os.fstat(source.fileno()))
@@ -369,6 +391,10 @@ class Database:
                 after = _stat_identity(os.fstat(source.fileno()))
         except FileNotFoundError:
             return None, False
+        except (Error, OSError):
+            # Recheck the identity seen before the attempted read. A
+            # replacement during observation must be verified on retry.
+            return identity, False
         return before, before == after and actual == digest
 
     def require_blob(self, db, digest, *, observed_blobs=None):
@@ -376,30 +402,28 @@ class Database:
         if observed_blobs is None:
             self.read_blob(digest, db=db)
             return
+        digest = _stored_digest(digest)
         if digest not in observed_blobs:
-            raise PreparedBlobChanged
+            raise PreparedBlobChanged(digest)
         identity, matches = observed_blobs[digest]
         if db.blob_directory.is_symlink():
             raise Error("invalid_store", "The store blob directory must be a regular directory.")
         if _file_identity(db.blob_directory / digest) != identity:
-            raise PreparedBlobChanged
+            raise PreparedBlobChanged(digest)
         if not matches:
             raise Error("invalid_store", f"Retained blob {digest} is missing or does not match its SHA-256.")
 
-    def publish_prepared_blob(self, db, prepared, observed):
+    def publish_prepared_blob(self, db, prepared, observed_blobs):
         if not db.writable or not db.in_transaction:
             raise RuntimeError("Blob publication requires the store write transaction.")
         directory, digest = db.blob_directory, prepared.digest
         if directory.is_symlink():
             raise Error("invalid_store", "The store blob directory must be a regular directory.")
-        identity, matches = observed
-        current = _file_identity(directory / digest)
         if self.retained(db, digest):
-            if current != identity:
-                raise PreparedBlobChanged
-            if not matches:
-                raise Error("invalid_store", f"Retained blob {digest} is missing or does not match its SHA-256.")
+            self.require_blob(db, digest, observed_blobs=observed_blobs)
             return digest
+        if prepared.path is None:
+            raise BlobPreparationNeeded((digest,))
         directory.mkdir(exist_ok=True)
         # Keep the stage file for a retry if a later input changed and the
         # caller rolls back. Its bytes were synchronized during preparation.
@@ -409,25 +433,28 @@ class Database:
             _place_blob(link, directory, digest)
         finally:
             link.unlink(missing_ok=True)
+        # Further references in this transaction can use the staged file's
+        # identity after its inode was linked into the blob directory.
+        observed_blobs[digest] = (_file_identity(prepared.path), True)
         return digest
 
-    def put_blob(self, db, data) -> str:
+    def put_blob(self, db, data, *, observed_blobs=None) -> str:
         if not db.writable or not db.in_transaction:
             raise RuntimeError("Blob publication requires the store write transaction.")
+        if isinstance(data, PreparedBlob):
+            return self.publish_prepared_blob(db, data, observed_blobs)
+
         digest = digest_bytes(data)
         directory = db.blob_directory
+        if directory.is_symlink():
+            raise Error("invalid_store", "The store blob directory must be a regular directory.")
         directory.mkdir(exist_ok=True)
-        try:
-            prior = _read_file(directory, digest)
-        except FileNotFoundError:
-            prior = None
-        except OSError as error:
-            raise Error("invalid_store", f"Blob {digest} cannot be read ({error.strerror}).") from error
-        if prior == data:
-            return digest
         if self.retained(db, digest):
-            raise Error("invalid_store", f"Retained blob {digest} is missing or does not match its SHA-256.")
+            self.require_blob(db, digest)
+            return digest
 
+        # A previous write may have renamed an orphan and failed before
+        # synchronizing its directory. Establish durability for every new reference.
         temporary_path = None
         try:
             with NamedTemporaryFile(prefix=".writing-", dir=directory, delete=False) as temporary:
@@ -466,8 +493,13 @@ class Database:
     def collect_pending_blobs(self):
         with self.transaction() as db:
             pending = db.execute("SELECT digest FROM blob_collection_queue ORDER BY digest").fetchall()
+        failure = None
         for (digest,) in pending:
             try:
                 self.collect_blob(digest)
             except Error as error:
-                raise Error("blob_collection_failed", f"Could not collect blob {digest}: {error.detail}") from error
+                if failure is None:
+                    failure = digest, error
+        if failure is not None:
+            digest, error = failure
+            raise Error("blob_collection_failed", f"Could not collect blob {digest}: {error.detail}") from error

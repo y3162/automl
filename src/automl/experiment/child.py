@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import os
 import platform
 import signal
 import sys
 from contextlib import contextmanager
+from functools import partial
 from importlib.metadata import distributions
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -15,6 +17,8 @@ from pathlib import Path
 from automl import runtime
 
 from .environment import ExecutionEnvironment
+from .source import load_component, pin_project_imports
+from .values import Error, parse_json
 
 
 def _guard_writer(writer_pid):
@@ -38,6 +42,33 @@ def _visible_packages():
     return packages
 
 
+def _prepare_component_imports(tree):
+    # Resolving metadata can import modules too. Both processes must resolve
+    # components with the same startup imports and package search path.
+    pin_project_imports(tree)
+    return _visible_packages()
+
+
+def _probe_components(complete: Path):
+    components = parse_json(sys.stdin.buffer.read().decode("utf-8"))
+    tree = Path.cwd()
+    _prepare_component_imports(tree)
+    for component in components:
+        implementation = load_component(component["class_name"], tree)
+        try:
+            signature = inspect.signature(implementation)
+        except (TypeError, ValueError):
+            # Some extension types expose no signature.
+            continue
+        try:
+            signature.bind(component["settings"])
+        except TypeError as exc:
+            raise Error(
+                "invalid_config", f"Settings for component {component['name']!r} could not be bound ({exc}).",
+            ) from exc
+    complete.touch()
+
+
 def _check_stop():
     if runtime.stop_requested():
         raise runtime.Interrupted()
@@ -47,20 +78,29 @@ def _check_stop():
 def _report_stage_failure(kind):
     try:
         yield
-    except Exception as exc:
+    except BaseException as exc:
         if not isinstance(exc, runtime.Interrupted) or not runtime.stop_requested():
-            runtime._request("fail_stage", kind=kind, reason=str(exc))
+            runtime._request("fail_stage", kind=kind, reason=runtime._exception_message(exc))
         raise
 
 
-def execute(tree: Path):
-    from .source import load_component, pin_project_imports
+def _is_deferred(procedure):
+    while isinstance(procedure, partial) and type(procedure).__call__ is partial.__call__:
+        procedure = procedure.func
+    if not inspect.isroutine(procedure):
+        procedure = getattr(type(procedure), "__call__", None)
+    return (
+        inspect.iscoroutinefunction(procedure)
+        or inspect.isgeneratorfunction(procedure)
+        or inspect.isasyncgenfunction(procedure)
+    )
 
-    pin_project_imports(tree)
+
+def execute(tree: Path):
     environment = ExecutionEnvironment(tree)
     config = runtime._request(
         "initialize", python_implementation=platform.python_implementation(),
-        python_version=platform.python_version(), packages=_visible_packages(),
+        python_version=platform.python_version(), packages=_prepare_component_imports(tree),
         execution_environment=environment.bootstrap(),
     )
     runtime._set_environment_observer(environment.observe)
@@ -84,7 +124,10 @@ def execute(tree: Path):
         with _report_stage_failure("evaluate"):
             for name in evaluators:
                 _check_stop()
-                runtime.call_evaluator(name, components[name].evaluate, components)
+                procedure = components[name].evaluate
+                if _is_deferred(procedure):
+                    raise TypeError(f"Evaluator {name!r} must execute synchronously when called.")
+                runtime.call_evaluator(name, procedure, components)
             _check_stop()
             runtime._request("finish_evaluation")
 
@@ -117,4 +160,7 @@ def main(connection_fd, writer_pid, live_fd):
 
 
 if __name__ == "__main__":
-    main(*map(int, sys.argv[1:]))
+    if sys.argv[1] == "--probe":
+        _probe_components(Path(sys.argv[2]))
+    else:
+        main(*map(int, sys.argv[1:]))

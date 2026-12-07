@@ -1,5 +1,6 @@
 """SEMamba++ objectives and recognition-guided reductions."""
 
+import math
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -12,6 +13,9 @@ from .spectral import (
     _difference_matrix, _slaney_log_mel, anti_wrapping, feature_matching,
     least_squares_discriminator, least_squares_generator, summed_slaney_log_mel,
 )
+
+
+_FP32 = torch.finfo(torch.float32)
 
 
 def mean_tdt(per_sample: torch.Tensor) -> torch.Tensor:
@@ -61,7 +65,7 @@ def frame_weight_and_valid(
     alpha: float,
     dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``w = 1 + alpha * m``. A frame center ``j * hop`` is an error only inside the content."""
+    """Frame weights proportional to ``1 + alpha * m``, with errors only inside the content."""
 
     if sample_error.ndim != 2:
         raise ValueError(f"sample_error must be [B, T], got {tuple(sample_error.shape)}")
@@ -86,7 +90,12 @@ def frame_weight_and_valid(
     else:
         index = centers.clamp(max=sample_error.shape[1] - 1)
         belongs = sample_error[:, index] & inside & in_tensor.view(1, -1) & valid
-    weight = belongs.to(dtype=dtype) * float(alpha) + 1.0
+    if alpha > _FP32.max:
+        # Use the same positive scale at every resolution and on every shard,
+        # including shards without marked frames.
+        weight = belongs.to(dtype=torch.float64) * (alpha / _FP32.max) + 1.0 / _FP32.max
+    else:
+        weight = belongs.to(dtype=dtype) * alpha + 1.0
     return weight, valid
 
 
@@ -103,19 +112,32 @@ def weighted_mean(
         raise ValueError(
             f"time axis mismatch values {tuple(values.shape)} dim {time_dim} weight {tuple(weight.shape)}"
         )
-    gate = weight.to(dtype=values.dtype) * valid.to(device=values.device, dtype=values.dtype)
+    gate = weight * valid
+    elements_per_frame = values.numel() // gate.numel()
+    if total_weight is None:
+        denominator = gate.sum(dtype=torch.float64) * elements_per_frame
+        scale = 0.0
+    else:
+        denominator = total_weight * elements_per_frame
+        # An exact power of two keeps the FP32 reduction order while
+        # keeping large products and sums in range.
+        scale = math.ldexp(1.0, -max(0, math.frexp(denominator)[1]))
+    if gate.dtype == values.dtype == torch.float32 and scale >= _FP32.tiny:
+        gate = gate * scale
+        normalizer = values.new_tensor(denominator * scale or 1.0)
+    else:
+        if total_weight is not None:
+            denominator = values.new_tensor(denominator, dtype=torch.float64)
+        safe_denominator = torch.where(denominator > 0, denominator, 1.0)
+        gate = gate.to(dtype=torch.float64) / safe_denominator
+        normalizer = 1.0
+
     view = [1] * values.ndim
     view[0] = gate.shape[0]
     view[time_dim] = gate.shape[1]
-    broadcast = gate.view(*view).expand_as(values)
-    present = broadcast > 0
-    masked = torch.where(present, values, torch.zeros_like(values))
-    numer = (masked * broadcast).sum()
-    # Each frame occurs once per non-time element (frequency, complex axis, etc.).
-    denom = (broadcast.sum() if total_weight is None else
-             values.new_tensor(total_weight * (values.numel() // gate.numel())))
-    zero = numer * 0
-    return torch.where(denom > 0, numer / denom.clamp_min(torch.finfo(values.dtype).tiny), zero)
+    broadcast = gate.view(*view)
+    masked = torch.where(broadcast > 0, values, 0.0)
+    return ((masked * broadcast).sum() / normalizer).to(dtype=values.dtype)
 
 
 def _phase_maps(
@@ -210,7 +232,7 @@ def generator_loss(cqt_outputs, mrd_outputs, clean, parts, *, guidance, sample_e
 
 
 def frame_denominators(labels, window, spectral_hop, alpha):
-    """Sum frame weights across devices and microbatches, separately at each resolution."""
+    """Sum the proportional weights across devices and microbatches at each resolution."""
     hops = {spectral_hop, *(width // 4 for width in _MEL_WINDOWS)}
     totals = dict.fromkeys(hops, 0.)
     for mask, content, _ in labels:

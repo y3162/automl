@@ -11,7 +11,9 @@ import numpy as np
 from automl import runtime
 from automl.experiment.state import json_bytes
 
-from ..store_components import final_evaluators, read_checkpoint, restore_models, save_checkpoint, starting_state
+from ..store_components import (
+    checkpoint_dataset_version, final_evaluators, read_checkpoint, restore_models, save_checkpoint, starting_state,
+)
 from .evaluation import Accuracy, _prediction_map
 from .model import FlattenImages, MLPClassifier, SoftmaxClassifier
 from .trainer import MiniBatchSGD
@@ -90,7 +92,7 @@ class StoreMiniBatchSGD(MiniBatchSGD):
             self.validate_resume(previous["training"], previous["progress"])
             epoch = previous["progress"]["epoch"]
             pending = previous["training"]["pending_validation"]
-            version_id = previous["training"]["dataset_version"]
+            version_id = checkpoint_dataset_version(previous["training"])
 
         with _transform_scope(transform) as fresh_state, components["dataset"].open(version_id) as (version_id, dataset):
             if previous is not None and self.transform_state == "checkpoint":
@@ -167,7 +169,7 @@ class StoreAccuracy(Accuracy):
             state = read_checkpoint(incoming["input_checkpoint_id"])
             restore_models({"model": model}, state)
             training = state["training"]
-            with components["dataset"].open(training["dataset_version"]) as (version_id, dataset):
+            with components["dataset"].open(checkpoint_dataset_version(training)) as (version_id, dataset):
                 self.measure_checkpoint(evaluation, version_id, dataset, model, transform, training)
             return
         if incoming["input_kind"] == "prediction":

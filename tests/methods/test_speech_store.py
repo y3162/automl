@@ -145,6 +145,196 @@ def _read_log(reader, run, name):
     return json.loads(reader.read(record="log", log_id=log["log_id"]).blobs[log["digest"]])
 
 
+def test_speech_continuation_restores_crop_state_and_named_adamw_slots(speech_project, store_directory):
+    project, config, _ = speech_project
+    with (project / "src/speech_fixture.py").open("a") as stream:
+        stream.write("""
+from methods.asr_guided_se.v1.data import WaveCrop
+
+
+class StatefulCrop(WaveCrop):
+    stateful = True
+    count = 0
+
+    def apply(self, data, *, reproduction=None):
+        seed = self.seed
+        self.seed += self.count
+        try:
+            result = super().apply(data, reproduction=reproduction)
+        finally:
+            self.seed = seed
+        if reproduction is None:
+            self.count += 1
+        return result
+
+    def export_state(self):
+        return {"calls": self.count}
+
+    def import_state(self, state):
+        if set(state) != {"calls"} or type(state["calls"]) is not int or state["calls"] < 0:
+            raise ValueError("Invalid crop count")
+        self.count = state["calls"]
+
+
+class ReorderedModel(FixedTextModel):
+    def __init__(self, settings):
+        super().__init__(settings)
+        modules = self.generator.generator.phase_decoder._modules
+        modules["phase_conv_r"] = modules.pop("phase_conv_r")
+""")
+    crop = next(item for item in config["components"] if item["name"] == "wave_crop")
+    crop["class_name"] = "speech_fixture.StatefulCrop"
+    crop["settings"]["window"] = 1536
+    reference, _ = _run(store_directory, project, "with-stateful-crop", _train_only(config))
+    first, _ = _run(store_directory, project, "stateful-crop-partial", _train_only(config, max_steps=1))
+    reader = Store(store_directory, read_only=True)
+    point = _checkpoint(reader, first)
+    before_model, before_training = _states(point)
+    assert before_training["transform_states"] == {"wave_crop": {"calls": 1}}
+    continuation = _continue(_train_only(config), first, point)
+    model = next(item for item in continuation["components"] if item["name"] == "model")
+    model["class_name"] = "speech_fixture.ReorderedModel"
+    continued, _ = _run(store_directory, project, "crop-and-reordered-model", continuation)
+    assert _read_log(reader, continued, "training_conditions")["optimizer_parameter_matching"] == {
+        "optim_g": ["name"], "optim_d": ["name"],
+    }
+
+    def used(run):
+        rows = reader.read(record="usages", run_id=run).payload["usages"]
+        return [(item["sample_id"], item["conditions"]["crop"]) for item in rows]
+
+    assert used(first) + used(continued) == used(reference)
+    next_point = _checkpoint(reader, continued)
+    assert next_point.payload["checkpoint_extents"][0]["end_position"] == 1
+    expected_models, expected = _states(_checkpoint(reader, reference))
+    actual_models, actual = _states(next_point)
+    assert actual["transform_states"] == expected["transform_states"] == {"wave_crop": {"calls": 2}}
+    assert list(before_model["generator"]) != list(actual_models["generator"])
+    assert_finite_close(actual_models, expected_models, atol=0, rtol=0)
+
+    def slots(optimizer):
+        return {
+            name: optimizer["state"][index]
+            for group in optimizer["param_groups"]
+            for name, index in zip(group["param_names"], group["params"], strict=True)
+            if index in optimizer["state"]
+        }
+
+    for key in ("optim_g", "optim_d"):
+        assert_finite_close(slots(actual[key]), slots(expected[key]), atol=0, rtol=0)
+
+
+def test_speech_rejects_negative_second_moment_at_save_and_restore(speech_project, store_directory):
+    project, config, _ = speech_project
+    with (project / "src/speech_fixture.py").open("a") as stream:
+        stream.write("""
+from methods.asr_guided_se.v1.model import load_tensors, save_tensors
+from methods.asr_guided_se.v1.trainer import GuidedSEMambaPPTrainer
+
+
+def invalidate(optimizer_state):
+    next(iter(optimizer_state.values()))["exp_avg_sq"].fill_(-1)
+
+
+class FaultDuringTraining(GuidedSEMambaPPTrainer):
+    def _step(self, cropped, update):
+        metrics = super()._step(cropped, update)
+        invalidate(update.optim_g.state)
+        return metrics
+
+
+class ImportedState(GuidedSEMambaPPTrainer):
+    def _training_state(self, *args, **kwargs):
+        state = load_tensors(super()._training_state(*args, **kwargs))
+        invalidate(state["optim_g"]["state"])
+        return save_tensors(state)
+""")
+    reader = Store(store_directory, read_only=True)
+    run, status = _run(store_directory, project, "bad-second-moment", _train_only(
+        config, trainer_class="speech_fixture.FaultDuringTraining", max_steps=1,
+    ), expected="failed")
+    assert "optim_g exp_avg_sq must be nonnegative" in status["stages"][0]["reason"]
+    assert reader.read(record="checkpoints", run_id=run).payload["checkpoints"] == []
+    assert len(reader.read(record="usages", run_id=run).payload["usages"]) == 1
+
+    imported, _ = _run(store_directory, project, "import-invalid-state", _train_only(
+        config, trainer_class="speech_fixture.ImportedState", max_steps=1,
+    ))
+    point = _checkpoint(reader, imported)
+    assert any((slot["exp_avg_sq"] == -1).all() for slot in _states(point)[1]["optim_g"]["state"].values())
+    resumed, status = _run(store_directory, project, "reject-invalid-continuation", _continue(
+        _train_only(config), imported, point,
+    ), expected="failed")
+    assert "optim_g exp_avg_sq must be nonnegative" in status["stages"][0]["reason"]
+    assert reader.read(record="usages", run_id=resumed).payload["usages"] == []
+
+
+def test_speech_epoch_validation_does_not_claim_post_evaluation_ordinal(speech_project, store_directory):
+    project, config, _ = speech_project
+    trainer = next(item for item in config["components"] if item["name"] == "trainer")
+    validation = next(item for item in config["components"] if item["name"] == "validation")
+    post = deepcopy(validation)
+    post["name"] = "post"
+    post["settings"].update(ordinal=3, test_material=False)
+    trainer["settings"]["evaluators"] = ["post"]
+    config["components"].append(post)
+
+    run, _ = _run(store_directory, project, "validation-and-post-ordinal", config)
+    reader = Store(store_directory, read_only=True)
+    point = _checkpoint(reader, run)
+    calls = reader.read(record="evaluation_calls", run_id=run).payload["evaluation_calls"]
+    assert [(call["stage"], call["outcome"]) for call in calls] == [("train", "returned"), ("evaluate", "returned")]
+    evaluations = reader.read(record="evaluations", run_id=run).payload["evaluations"]
+    assert len(evaluations) == 2
+    assert evaluations[0]["ordinal"] != 3
+    assert evaluations[1]["ordinal"] == 3
+    for row, call, material in zip(evaluations, calls, (True, False), strict=True):
+        assert row["input_checkpoint_id"] == point.payload["checkpoint_id"]
+        evaluation = reader.read(record="evaluation", evaluation_id=row["evaluation_id"]).payload
+        aggregate, = evaluation["aggregates"]
+        measurement, = evaluation["measurements"]
+        assert aggregate["evaluation_call_id"] == measurement["evaluation_call_id"] == call["evaluation_call_id"]
+        assert aggregate["value"]["test_material"] is material
+        assert aggregate["value"]["wer"] == .5
+
+
+def test_speech_empty_wer_has_no_completed_aggregate(speech_project, store_directory):
+    project, config, _ = speech_project
+    with (project / "src/speech_fixture.py").open("a") as stream:
+        stream.write("""
+from methods.asr_guided_se.v1.data import VoiceBankPairs
+
+
+class EmptyEvaluationPairs(VoiceBankPairs):
+    def open_for_run(self, component_name):
+        version, pairs = super().open_for_run(component_name)
+        sample_ids = pairs.sample_ids
+        pairs.sample_ids = lambda split: [] if split == "empty" else sample_ids(split)
+        return version, pairs
+""")
+    dataset = next(item for item in config["components"] if item["name"] == "dataset")
+    dataset["class_name"] = "speech_fixture.EmptyEvaluationPairs"
+    trainer = next(item for item in config["components"] if item["name"] == "trainer")
+    trainer["settings"]["selection_metric"] = None
+    validation = next(item for item in config["components"] if item["name"] == "validation")
+    validation["settings"]["split"] = "empty"
+
+    run, status = _run(store_directory, project, "empty-wer", config, expected="failed")
+    assert status["stages"][0] == {"kind": "train", "state": "succeeded"}
+    assert status["stages"][1]["reason"] == "WER requires at least one utterance in split 'empty'"
+    reader = Store(store_directory, read_only=True)
+    calls = reader.read(record="evaluation_calls", run_id=run).payload["evaluation_calls"]
+    assert [(call["stage"], call["outcome"]) for call in calls] == [("train", "raised"), ("evaluate", "raised")]
+    rows = reader.read(record="evaluations", run_id=run).payload["evaluations"]
+    assert len(rows) == 2
+    for row in rows:
+        evaluation = reader.read(record="evaluation", evaluation_id=row["evaluation_id"]).payload
+        assert evaluation["measurements"] == evaluation["aggregates"] == []
+        evaluation_id = row["evaluation_id"]
+        assert _read_log(reader, run, f"evaluation_targets-{evaluation_id}")["target_count"] == 0
+        assert _read_log(reader, run, f"wer_processed-{evaluation_id}") == {"utterances": 0}
+
+
 def test_speech_continuation_finishes_original_order_after_stop_and_seed_change(speech_project, store_directory):
     project, config, _ = speech_project
     recipe = project / "recipes/fixture.jsonl"
@@ -214,8 +404,24 @@ class PauseAfterUpdate(GuidedSEMambaPPTrainer):
 
 def test_speech_continuation_learning_rate_override_keeps_adamw_history(speech_project, store_directory):
     project, config, _ = speech_project
+    with (project / "src/speech_fixture.py").open("a") as stream:
+        stream.write("""
+from methods.asr_guided_se.v1.model import load_tensors, save_tensors
+from methods.asr_guided_se.v1.trainer import GuidedSEMambaPPTrainer
+
+
+class LegacyOptimizerState(GuidedSEMambaPPTrainer):
+    def _training_state(self, *args, **kwargs):
+        state = load_tensors(super()._training_state(*args, **kwargs))
+        for key in ("optim_g", "optim_d"):
+            for group in state[key]["param_groups"]:
+                del group["param_names"]
+        return save_tensors(state)
+""")
     reader = Store(store_directory, read_only=True)
-    first, _ = _run(store_directory, project, "lr-origin", _train_only(config, max_steps=1, gamma=.8))
+    first, _ = _run(store_directory, project, "lr-origin", _train_only(
+        config, max_steps=1, gamma=.8, trainer_class="speech_fixture.LegacyOptimizerState",
+    ))
     point = _checkpoint(reader, first)
     restored, _ = _run(store_directory, project, "lr-restore", _continue(
         _train_only(config, learning_rate=.02, gamma=.5), first, point,
@@ -228,7 +434,10 @@ def test_speech_continuation_learning_rate_override_keeps_adamw_history(speech_p
     changed_model, effective = _states(_checkpoint(reader, changed))
     for run, policy, rate, gamma in ((restored, "restore", .0002, .8), (changed, "override", .02, .5)):
         expected = {name: {"learning_rates": [rate], "gamma": gamma} for name in ("generator", "discriminators")}
-        assert _read_log(reader, run, "training_conditions") == {"resume_lr": policy, "optimizer_settings": expected}
+        assert _read_log(reader, run, "training_conditions") == {
+            "resume_lr": policy, "optimizer_settings": expected,
+            "optimizer_parameter_matching": {"optim_g": ["position"], "optim_d": ["position"]},
+        }
         assert _read_log(reader, run, "training_progress-2")["optimizer_settings"] == expected
     for optimizer_key, scheduler_key in (("optim_g", "scheduler_g"), ("optim_d", "scheduler_d")):
         for state, rate, gamma in ((saved, .0002, .8), (effective, .02, .5)):

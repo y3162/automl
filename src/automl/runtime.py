@@ -149,6 +149,13 @@ def record_evaluation(ordinal, *, checkpoint_id=None) -> int:
     return _request("record_evaluation", ordinal=ordinal, checkpoint_id=checkpoint_id)
 
 
+def _exception_message(error: BaseException) -> str:
+    try:
+        return str(error).encode("utf-8", "backslashreplace").decode("utf-8")
+    except BaseException:
+        return "<exception message unavailable>"
+
+
 def call_evaluator(component_name, procedure, /, *args, **kwargs):
     """Call an evaluation procedure with durable start and outcome records."""
     call_id = _request("start_evaluation_call", component_name=component_name)
@@ -157,13 +164,9 @@ def call_evaluator(component_name, procedure, /, *args, **kwargs):
         result = procedure(*args, **kwargs)
     except BaseException as error:
         kind = type(error)
-        try:
-            message = str(error)
-        except Exception:
-            message = "<exception message unavailable>"
         _request("finish_evaluation_call", evaluation_call_id=call_id,
                  exception_type=f"{kind.__module__}.{kind.__qualname__}",
-                 exception_message=message.encode("utf-8", "backslashreplace").decode("utf-8"))
+                 exception_message=_exception_message(error))
         raise
     else:
         _request("finish_evaluation_call", evaluation_call_id=call_id)

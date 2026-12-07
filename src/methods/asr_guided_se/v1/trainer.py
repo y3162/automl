@@ -4,7 +4,6 @@ import json
 import math
 import random
 from contextlib import nullcontext
-from itertools import chain
 
 import numpy as np
 import torch
@@ -40,8 +39,17 @@ class GANUpdate:
                     self.recognizers[next(replica.generator.parameters()).device] = asr
         self._broadcast(("generator", "mrd", "cqt"))
         adamw = dict(lr=learning_rate, betas=(0.8, 0.99), weight_decay=0.01)
-        self.optim_g = torch.optim.AdamW(model.generator.parameters(), **adamw)
-        self.optim_d = torch.optim.AdamW(chain(model.mrd.parameters(), model.cqt.parameters()), **adamw)
+
+        def optimizer(named_parameters):
+            names, parameters = zip(*named_parameters, strict=True)
+            return torch.optim.AdamW([{"params": list(parameters), "param_names": list(names)}], **adamw)
+
+        self.optim_g = optimizer(model.generator.named_parameters())
+        self.optim_d = optimizer(
+            (f"{module_name}.{name}", parameter)
+            for module_name in ("mrd", "cqt")
+            for name, parameter in getattr(model, module_name).named_parameters()
+        )
         self.scheduler_g = torch.optim.lr_scheduler.ExponentialLR(self.optim_g, gamma)
         self.scheduler_d = torch.optim.lr_scheduler.ExponentialLR(self.optim_d, gamma)
 
@@ -225,6 +233,7 @@ class GANUpdate:
     @staticmethod
     def _validate_optimizer(optimizer, name):
         parameters = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+        negative_moments = {}
         for parameter, moments in optimizer.state.items():
             if id(parameter) not in parameters:
                 raise ValueError(f"{name} has state for an unknown parameter")
@@ -232,10 +241,17 @@ class GANUpdate:
                 moment = moments.get(field)
                 if not isinstance(moment, torch.Tensor) or moment.shape != parameter.shape:
                     raise ValueError(f"{name} {field} shape does not match its parameter")
+            variance = moments["exp_avg_sq"]
+            if variance.is_complex():
+                variance = torch.view_as_real(variance)
+            negative_moments.setdefault(variance.device, []).append((variance < 0).any())
             step = moments.get("step")
-            if not isinstance(step, torch.Tensor) or step.numel() != 1 or step.item() < 0:
-                raise ValueError(f"{name} step must be a nonnegative scalar")
+            count = step.item() if isinstance(step, torch.Tensor) and step.numel() == 1 else None
+            if type(count) not in (int, float) or not math.isfinite(count) or count < 0 or int(count) != count:
+                raise ValueError(f"{name} step must be a finite nonnegative integer")
         require_finite_state(optimizer.state_dict(), f"training.{name}")
+        if any(torch.stack(flags).any().item() for flags in negative_moments.values()):
+            raise ValueError(f"{name} exp_avg_sq must be nonnegative")
 
     def training_state(self, device):
         for name in ("optim_g", "optim_d"):
@@ -253,7 +269,20 @@ class GANUpdate:
     def restore_training(self, state, device):
         for key in ("optim_g", "optim_d"):
             optimizer = getattr(self, key)
-            optimizer.load_state_dict(state[key])
+            saved = state[key]
+            groups = []
+            for source, target in zip(saved["param_groups"], optimizer.param_groups, strict=True):
+                names = target["param_names"]
+                group = {**source, "param_names": names}
+                if "param_names" in source:
+                    ids = dict(zip(source["param_names"], source["params"], strict=True))
+                    if (ids.keys() != set(names) or len(ids) != len(source["params"])
+                            or len(set(ids.values())) != len(ids)):
+                        raise ValueError(f"{key} parameters do not match the saved parameter names")
+                    group["params"] = [ids[name] for name in names]
+                # Older snapshots rely on the model's original parameter order.
+                groups.append(group)
+            optimizer.load_state_dict({**saved, "param_groups": groups})
             self._validate_optimizer(optimizer, key)
         for key in ("scheduler_g", "scheduler_d"):
             scheduler = getattr(self, key)
@@ -363,7 +392,7 @@ class GuidedSEMambaPPTrainer(Trainer):
             raise ValueError("Invalid step, epoch or sample offset in speech checkpoint")
         state = load_tensors(training_state)
         keys = {"optim_g", "optim_d", "scheduler_g", "scheduler_d", "python", "numpy", "torch", "cuda", "epoch_order"}
-        if not isinstance(state, dict) or set(state) != keys:
+        if not isinstance(state, dict) or state.keys() - {"transform_states"} != keys:
             raise ValueError("Incomplete training state in speech checkpoint")
         order = state.pop("epoch_order")
         offset = progress["offset"]
@@ -388,8 +417,15 @@ class GuidedSEMambaPPTrainer(Trainer):
         if self.resume_lr == "override":
             update.override_learning_rates(self.learning_rate, self.gamma)
 
-    def _training_state(self, update, order, offset):
-        return save_tensors({**update.training_state(self.device), "epoch_order": order if offset else None})
+    def _training_state(self, update, order, offset, *, wave_crop=None):
+        state = {**update.training_state(self.device), "epoch_order": order if offset else None}
+        state = self.checkpoint_transform_states(state, wave_crop=wave_crop)
+        if "transform_states" in state:
+            transform_states = state["transform_states"]
+            require_finite_state(transform_states, "training.transform_states")
+            # Check the format accepted by the restricted checkpoint reader.
+            load_tensors(save_tensors(transform_states))
+        return save_tensors(state)
 
     @staticmethod
     def _permute(ids, seed):
@@ -412,8 +448,8 @@ class GuidedSEMambaPPTrainer(Trainer):
                                      cropped.references[cut], cropped.spans[cut]))
         return update.step(batches, accumulation=len(batches))
 
-    def _measure_saved_model(self, components, model, checkpoint_id, step):
-        evaluation_id = runtime.record_evaluation(step + 1, checkpoint_id=checkpoint_id)
+    def _measure_saved_model(self, components, model, checkpoint_id, ordinal):
+        evaluation_id = runtime.record_evaluation(ordinal, checkpoint_id=checkpoint_id)
         numpy_rng, python_rng = np.random.get_state(), random.getstate()
         validation = components["validation"]
         device = torch.device(validation.device)
@@ -456,6 +492,9 @@ class GuidedSEMambaPPTrainer(Trainer):
         if not ids:
             raise ValueError("The training split is empty")
         crop = components["wave_crop"]
+        stateful_crop = crop if getattr(crop, "stateful", False) else None
+        if stateful_crop is not None:
+            stateful_crop.require_continuation()
         step = epoch = offset = position = 0
         relation = runtime.link()
         order = restored_update = None
@@ -465,6 +504,7 @@ class GuidedSEMambaPPTrainer(Trainer):
                 if state["version_id"] != version or state["train_split"] != self.train_split:
                     raise ValueError("Speech continuation requires the saved data version and training split")
                 restored_update, order = self._resume_state(state["training"], progress, ids)
+                self.restore_transform_states(restored_update, wave_crop=stateful_crop)
                 step, epoch, offset = (progress[key] for key in ("step", "epoch", "offset"))
             else:
                 inputs = relation["initialization_inputs"]
@@ -476,20 +516,31 @@ class GuidedSEMambaPPTrainer(Trainer):
         replicas = [model.replica().to(device) for device in self.devices[1:]]
         update = self._build_update(model, replicas)
         seed_training_stream(self.seed, cuda=cuda)
+        restored_conditions = {}
         if restored_update is not None:
             self._restore_update(update, restored_update)
+            restored_conditions["optimizer_parameter_matching"] = {
+                key: ["name" if "param_names" in group else "position" for group in restored_update[key]["param_groups"]]
+                for key in ("optim_g", "optim_d")
+            }
         self._log("training_conditions", resume_lr=self.resume_lr if restored_update is not None else None,
-                  optimizer_settings=update.learning_conditions())
+                  optimizer_settings=update.learning_conditions(), **restored_conditions)
 
         ordinal = 0
         latest = None
         scored = []
+        validation_ordinal = 0
+        reserved_ordinals = {
+            value for name in self.evaluators or ()
+            if type(value := getattr(components.get(name), "ordinal", None)) is int
+        }
 
         def save():
             nonlocal ordinal, latest
             progress = {"step": step, "epoch": epoch, "offset": offset}
             snapshot = save_tensors({
-                "model": model.state_dict(), "training": self._training_state(update, order, offset),
+                "model": model.state_dict(),
+                "training": self._training_state(update, order, offset, wave_crop=stateful_crop),
                 "version_id": version, "train_split": self.train_split,
             })
             extents = [{"process": 0, "end_position": position}] if position else []
@@ -548,8 +599,13 @@ class GuidedSEMambaPPTrainer(Trainer):
             order = None
             checkpoint_id = save()
             if "validation" in components:
+                validation_ordinal = max(validation_ordinal + 1, step + 1)
+                while validation_ordinal in reserved_ordinals:
+                    validation_ordinal += 1
                 try:
-                    evaluation_id, report = self._measure_saved_model(components, model, checkpoint_id, step)
+                    evaluation_id, report = self._measure_saved_model(
+                        components, model, checkpoint_id, validation_ordinal,
+                    )
                 except runtime.Interrupted:
                     raise
                 except Exception as error:

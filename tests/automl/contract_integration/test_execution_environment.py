@@ -7,8 +7,11 @@ import subprocess
 import sys
 import zlib
 from pathlib import Path
+from zipfile import ZipFile
 
-from .support import training
+import pytest
+
+from .support import rejected, training
 
 
 _TRAINER = """import os
@@ -46,12 +49,85 @@ print(json.dumps(outcome))
 """
 
 
+_RELATIVE_TRAINER = """import os
+from pathlib import Path
+import runpy
+import sys
+
+from automl import runtime
+
+class Trainer:
+    def __init__(self, settings):
+        self.settings = settings
+
+    def run(self, components):
+        path = Path(self.settings["path"])
+        relative_path = os.path.relpath(path)
+        if self.settings["zip_import"]:
+            sys.path.insert(0, relative_path)
+            from relative_fixture import VALUE
+        else:
+            VALUE = runpy.run_path(relative_path)["VALUE"]
+        os.chdir(path.parent)
+        runtime.record_log("calculation", VALUE.encode("ascii"))
+"""
+
+
 def _files(record):
     return {
         row["path"]: row
         for observation in record["environment_observations"]
         for row in observation["files"]
     }
+
+
+def test_start_checks_component_names_in_runtime_import_context(workspace):
+    (workspace.project / "src/platform.py").write_text(
+        "class Trainer:\n"
+        "    def __init__(self, settings):\n"
+        "        self.settings = settings\n"
+        "    def run(self, components):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    components = training()
+    components[0]["class_name"] = "platform.Trainer"
+
+    with rejected("invalid_config"):
+        workspace.start(request_id="component", components=components)
+    assert not (workspace.directory / "store.sqlite").exists()
+
+    # The rejected request ID remains available to the corrected request.
+    run_id = workspace.start(request_id="component")
+    workspace.wait(run_id)
+
+
+@pytest.mark.parametrize("kind", ["script", "zip-import", "zip-run-path"])
+def test_run_records_relative_dependency_at_execution_directory(workspace, tmp_path, kind):
+    path = tmp_path / ("dependency.py" if kind == "script" else "dependency.zip")
+    value = "from relative dependency"
+    source = f"VALUE = {value!r}\n"
+    entry = "relative_fixture.py" if kind == "zip-import" else "__main__.py"
+    if kind == "script":
+        path.write_text(source, encoding="utf-8")
+    else:
+        with ZipFile(path, "w") as bundle:
+            bundle.writestr(entry, source)
+    (workspace.project / "src/relative_trainer.py").write_text(_RELATIVE_TRAINER, encoding="utf-8")
+    components = training({"path": str(path), "zip_import": kind == "zip-import"})
+    components[0]["class_name"] = "relative_trainer.Trainer"
+
+    run_id = workspace.start(components=components)
+    workspace.wait(run_id)
+    assert workspace.log(run_id, "calculation") == value.encode("ascii")
+
+    record = workspace.reader.read(record="run", run_id=run_id).payload
+    files = _files(record)
+    assert files[str(path)] == {
+        "path": str(path), "modules": ["relative_fixture"] if kind == "zip-import" else [],
+        "mapped": False, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    assert f"{path}/{entry}" not in files
 
 
 def test_run_distinguishes_active_common_code_and_same_version_dependency_builds(workspace, tmp_path):

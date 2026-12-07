@@ -22,7 +22,7 @@ from zlib import crc32
 
 from automl.paths import STORE_STAGING_PREFIX, store_work_directory
 
-from .values import Error, json_text, parse_json
+from .values import Error, json_text
 
 
 _SOURCE_DIRECTORIES = ("src", "recipes")
@@ -276,24 +276,6 @@ def load_component(class_name: str, tree: Path) -> type:
         raise Error("invalid_config", f"Component class {class_name!r} could not be loaded ({exc}).") from exc
 
 
-def _probe_components(complete: Path) -> None:
-    components = parse_json(sys.stdin.buffer.read().decode("utf-8"))
-    tree = Path.cwd()
-    pin_project_imports(tree)
-    for component in components:
-        implementation = load_component(component["class_name"], tree)
-        try:
-            signature = inspect.signature(implementation)
-        except (TypeError, ValueError):
-            # Some extension types expose no signature.
-            continue
-        try:
-            signature.bind(component["settings"])
-        except TypeError as exc:
-            raise Error("invalid_config", f"Settings for component {component['name']!r} could not be bound ({exc}).") from exc
-    complete.touch()
-
-
 def verify_components(
     archive: bytes, components: list[dict], external_links: dict[str, str], *, work_dir: Path
 ) -> None:
@@ -305,10 +287,7 @@ def verify_components(
             complete = Path(directory) / "complete"
             extract_source(archive, tree)
             install_external_corpora(tree, external_links)
-            command = [sys.executable, "-u", "-S", "-P", "-c",
-                       "import sys; from pathlib import Path; "
-                       "from automl.experiment.source import _probe_components; "
-                       "_probe_components(Path(sys.argv[1]))", str(complete)]
+            command = process_command("automl.experiment.child", "--probe", complete)
             result = subprocess.run(command, cwd=tree, env=process_environment(tree),
                                     input=json_text(components).encode("utf-8"),
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)

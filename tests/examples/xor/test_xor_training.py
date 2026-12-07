@@ -126,6 +126,30 @@ class RoundBoundaryContext:
         return self.stop_at_round is not None and self.latest and self.latest["order"] == self.stop_at_round
 
 
+def test_legacy_xor_interruption_inside_round_does_not_publish_partial_state():
+    class StopAfterOneUpdate(TinyMLP):
+        def __init__(self):
+            super().__init__()
+            self.updated = False
+
+        def update(self, features, labels, rate):
+            if self.updated:
+                raise Interrupted("stopped in second batch")
+            self.updated = True
+            return super().update(features, labels, rate)
+
+    class MidRoundContext(RoundBoundaryContext):
+        def prepare_model(self, components):
+            return StopAfterOneUpdate()
+
+    context = MidRoundContext()
+    trainer = MiniBatch(rounds=2, save_every=2, batch_size=2)
+    with pytest.raises(Interrupted, match="second batch"):
+        trainer.train({}, context, start_method="new")
+    assert len(context.batches) == 1
+    assert context.latest is None
+
+
 def test_resumed_minibatches_match_uninterrupted_order_rng_and_weights():
     trainer = MiniBatch(rounds=6, save_every=2, seed=7, batch_size=2)
     uninterrupted = RoundBoundaryContext()

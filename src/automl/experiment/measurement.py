@@ -1,8 +1,9 @@
 """Commit evaluations and their facts within the writer's transaction."""
 
+from .database import blob_digest
 from .facts import require_sample
 from .lifecycle import now
-from .values import Error, digest_bytes, integer, invalid, json_text, nonempty, object_fields
+from .values import Error, integer, invalid, json_text, nonempty, object_fields
 
 
 _INPUT_REFERENCES = {
@@ -154,7 +155,7 @@ def finish_evaluation_call(connection, run_id, evaluation_call_id, *, exception_
     )
 
 
-def record_evaluation(database, connection, run_id, ordinal, *, checkpoint_id=None):
+def record_evaluation(database, connection, run_id, ordinal, *, checkpoint_id=None, observed_blobs=None):
     integer(ordinal, "ordinal")
     stage = running_stage(connection, run_id)
     if stage["kind"] == "train":
@@ -173,7 +174,7 @@ def record_evaluation(database, connection, run_id, ordinal, *, checkpoint_id=No
         return row["id"]
 
     if stage["kind"] == "train":
-        require_checkpoint(database, connection, checkpoint_id, run_id=run_id)
+        require_checkpoint(database, connection, checkpoint_id, run_id=run_id, observed_blobs=observed_blobs)
     fields = ", ".join(INPUT_FIELDS)
     placeholders = ", ".join("?" for _ in INPUT_FIELDS)
     return connection.execute(
@@ -265,10 +266,12 @@ def record_aggregate(connection, run_id, evaluation_id, ordinal, value, inputs, 
     )
 
 
-def record_evaluation_blob(database, connection, run_id, evaluation_id, name, content, *, evaluation_call_id):
+def record_evaluation_blob(
+    database, connection, run_id, evaluation_id, name, content, *, evaluation_call_id, observed_blobs=None,
+):
     _require_own_evaluation(connection, run_id, evaluation_id, evaluation_call_id)
     nonempty(name, "name")
-    digest = digest_bytes(content)
+    digest = blob_digest(content, "Blob content")
     key = (evaluation_id, name)
     previous = connection.execute(
         "SELECT digest FROM evaluation_blobs WHERE evaluation_id = ? AND name = ?", key,
@@ -276,8 +279,9 @@ def record_evaluation_blob(database, connection, run_id, evaluation_id, name, co
     if previous is not None:
         if previous["digest"] != digest:
             raise invalid(f"Evaluation blob {name!r} already has different content.")
+        database.require_blob(connection, digest, observed_blobs=observed_blobs)
         return digest
-    database.put_blob(connection, content)
+    database.put_blob(connection, content, observed_blobs=observed_blobs)
     connection.execute(
         "INSERT INTO evaluation_blobs (evaluation_id, name, digest, evaluation_call_id) VALUES (?, ?, ?, ?)",
         (*key, digest, evaluation_call_id),

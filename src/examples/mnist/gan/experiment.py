@@ -7,6 +7,7 @@ import numpy as np
 from automl.dataset import Dataset
 from automl.evaluator import Evaluator
 from automl.experiment.runtime import Interrupted
+from automl.experiment.state import json_bytes
 from automl.trainer import Trainer, optional_stop_checkpoint
 
 from .model import Discriminator, Generator
@@ -18,8 +19,16 @@ def _require_models(implementations):
             raise ValueError(f"GAN requires {name} to implement {contract.__name__}")
 
 
+def _require_normalized_pixels(images, kind):
+    if (not np.isrealobj(images) or not np.isfinite(images).all()
+            or np.any(images < 0) or np.any(images > 1)):
+        raise ValueError(f"GAN {kind} pixels must be finite and within [0, 1]")
+
+
 def adversarial_update(generator, discriminator, real, noise, rate):
+    _require_normalized_pixels(real, "real")
     fake = generator.generate(noise)
+    _require_normalized_pixels(fake, "generated")
     discriminator_loss = discriminator.update(real, fake, rate)
     gradient, generator_loss = discriminator.generator_gradient(fake)
     generator.update(noise, fake, gradient, rate)
@@ -66,8 +75,13 @@ class AdversarialTrainer(Trainer):
                 or type(progress.get("step")) is not int or progress != {"step": step}):
             raise ValueError("invalid step in GAN checkpoint")
         try:
-            np.random.default_rng(self.seed).bit_generator.state = training_state["rng"]
-        except (KeyError, ValueError, TypeError) as exc:
+            bit_generator = np.random.default_rng(self.seed).bit_generator
+            saved = training_state["rng"]
+            bit_generator.state = saved
+            # NumPy's setter can coerce numeric fields to integers.
+            if json_bytes(bit_generator.state) != json_bytes(saved):
+                raise ValueError("random generator state changed on restore")
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
             raise ValueError("invalid random generator state in GAN checkpoint") from exc
 
     def train(self, components, context, *, start_method):
@@ -152,6 +166,16 @@ def mean_image_mae(real_mean, pgm, count):
     return float(np.abs(np.asarray(real_mean).reshape(28, 28) - generated_mean).mean())
 
 
+def _measure_pair(generator, discriminator, real, noise):
+    _require_normalized_pixels(real, "real")
+    fake = generator.generate(noise)
+    _require_normalized_pixels(fake, "generated")
+    real_logit = discriminator.logits(real).item()
+    fake_logit = discriminator.logits(fake).item()
+    loss = float((np.logaddexp(0, -real_logit) + np.logaddexp(0, fake_logit)) / 2)
+    return fake, real_logit, fake_logit, loss
+
+
 class AdversarialEvaluation(Evaluator):
     """Measure balanced discriminator loss on real and seeded generated images."""
 
@@ -187,10 +211,9 @@ class AdversarialEvaluation(Evaluator):
             if context.stop_requested():
                 raise Interrupted("GAN evaluation stopped between samples")
             noise = rng.standard_normal((1, generator.latent_dim), dtype=np.float32)
-            fake = generator.generate(noise)
-            real_logit = discriminator.logits(sample.data.reshape(1, 784)).item()
-            fake_logit = discriminator.logits(fake).item()
-            loss = float((np.logaddexp(0, -real_logit) + np.logaddexp(0, fake_logit)) / 2)
+            fake, real_logit, fake_logit, loss = _measure_pair(
+                generator, discriminator, sample.data.reshape(1, 784), noise,
+            )
             context.record_result(sample.sample_id,
                                   {"sample_id": sample.sample_id, "dataset_version": version, "split": self.split,
                                    "generation_seed": self.seed, "generation_index": i},

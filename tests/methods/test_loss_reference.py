@@ -1,6 +1,8 @@
 """Scalar CPU references for the speech method's valid-frame reductions."""
 
 import math
+import sys
+from decimal import Decimal
 
 import pytest
 import torch
@@ -57,3 +59,50 @@ def test_weighted_frame_reduction_matches_scalar_reference(lengths):
             dtype=tensor.dtype,
         )
         assert_finite_close(tensor.grad, expected_gradient, rtol=0, atol=1e-15)
+
+
+@pytest.mark.parametrize(("alpha", "mark_errors", "unit"), [
+    (1e35, True, 4096.0),  # The numerator can overflow even if the denominator fits.
+    (1e38, True, .03125),
+    (1e300, True, .03125),
+    (1e300, False, .03125),
+    (sys.float_info.max, True, .03125),
+    (sys.float_info.max, False, .03125),
+])
+def test_large_error_weights_preserve_float32_loss_and_gradient(alpha, mark_errors, unit):
+    lengths = (5, 4)
+    masks = [[False] * 6, [mark_errors] * 4 + [False] * 2]
+    mask = torch.tensor(masks)
+    content = torch.tensor(lengths)
+    shards = (slice(0, 1), slice(1, 2))
+    values = [
+        [[unit * (row + band + frame + 1) for frame in range(6)] for band in range(2)]
+        for row in range(2)
+    ]
+    weights = [
+        [Decimal(1) + Decimal(alpha) if center < length and errors[center] else Decimal(center <= length)
+         for center in range(6)]
+        for length, errors in zip(lengths, masks, strict=True)
+    ]
+    denominator = sum(map(sum, weights)) * 2
+    expected = float(sum(
+        Decimal(value) * weight for row, bands in enumerate(values)
+        for band in bands for value, weight in zip(band, weights[row], strict=True)
+    ) / denominator)
+    expected_gradient = torch.tensor(
+        [[[float(weight / denominator) for weight in row]] * 2 for row in weights],
+        dtype=torch.float32,
+    )
+
+    labels = [(mask[shard], content[shard], []) for shard in shards]
+    total_weight = frame_denominators(labels, window=5, spectral_hop=1, alpha=alpha)[1]
+    for parts, total in ((shards, total_weight), ((slice(None),), None)):
+        tensor = torch.tensor(values, dtype=torch.float32, requires_grad=True)
+        actual = tensor.new_zeros(())
+        for shard in parts:
+            weight, valid = frame_weight_and_valid(mask[shard], content[shard], 6, 1, alpha, tensor.dtype)
+            actual += weighted_mean(tensor[shard], weight, valid, 2, total_weight=total)
+        assert_finite((actual, expected))
+        assert actual.item() == pytest.approx(expected, abs=2e-6, rel=2e-5)
+        actual.backward()
+        assert_finite_close(tensor.grad, expected_gradient, atol=2e-6, rtol=2e-5)

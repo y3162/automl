@@ -1,5 +1,6 @@
 """Record child requests and supervise one detached execution."""
 
+from contextlib import ExitStack
 import fcntl
 import io
 from multiprocessing.connection import Connection
@@ -18,30 +19,36 @@ import traceback
 
 from . import facts, measurement, records
 from .acceptance import accepted_evaluation_input
-from .database import Database
+from .database import BlobPreparationNeeded, Database, PreparedBlob, PreparedBlobChanged
 from .lifecycle import (
     _WRITER_READY,
     captured_logs,
     finalize,
+    identify_logs,
     launch_workspace,
     liveness_identity,
     open_workspace,
 )
 from .source import extract_source, install_external_corpora, process_command, process_environment
 from .transitions import handle_transition, require_active_stage
-from .values import Error, Result, invalid, json_text, stored_json
+from .values import Error, Result, digest_bytes, invalid, json_text, stored_json
 
 _POLL = 0.05
 _STOP_GRACE = 2.0
 _PIPE_CHUNK = 65536
 _APPEND = {
-    "register_version": facts.register_version,
     "record_usage": facts.record_usage,
     "record_checkpoint": facts.record_checkpoint,
     "record_log": facts.record_log,
     "record_evaluation": measurement.record_evaluation,
     "record_evaluation_blob": measurement.record_evaluation_blob,
 }
+_BLOB_ARGUMENTS = {
+    "record_checkpoint": ("state", "Checkpoint state"),
+    "record_log": ("content", "Log content"),
+    "record_evaluation_blob": ("content", "Blob content"),
+}
+_EVALUATION_INPUT_OPERATIONS = frozenset({"begin", "finish_train", "record_evaluation"})
 _MEASUREMENT = {
     "start_evaluation_call": measurement.start_evaluation_call,
     "finish_evaluation_call": measurement.finish_evaluation_call,
@@ -55,25 +62,116 @@ _TRANSITIONS = frozenset({
 
 
 def _dispatch(database, run_id, accepted_input, operation, kwargs):
+    if "observed_blobs" in kwargs:
+        raise invalid("Blob observations are made by the writer.")
+    if operation == "register_version":
+        return _register_version(database, run_id, **kwargs)
+
+    if operation in _BLOB_ARGUMENTS:
+        field, label = _BLOB_ARGUMENTS[operation]
+        if field not in kwargs:
+            raise invalid(f"{label} is required.")
+        content = kwargs[field]
+        digest = digest_bytes(content, label)
+
+        def append(db, prepared, observed):
+            arguments = {**kwargs, field: prepared[digest], "observed_blobs": observed}
+            return _dispatch_transaction(database, db, run_id, accepted_input, operation, arguments)
+
+        return _write_blob_records(database, {digest: content}, append)
+
+    if operation in _EVALUATION_INPUT_OPERATIONS:
+        def check_input(db, _prepared, observed):
+            return _dispatch_transaction(
+                database, db, run_id, accepted_input, operation, kwargs, observed_blobs=observed,
+            )
+
+        return _write_blob_records(database, {}, check_input)
+
     with database.transaction(write=operation not in {"read", "link", "evaluation_input", "external_corpus"}) as db:
-        if operation == "read":
-            arguments = records.normalize_read(**kwargs)
-            payload = records.read_payload(db, arguments)
-            return Result(payload, records.result_blobs(database, db, arguments, payload))
-        if operation == "external_corpus":
-            return records.external_corpus_path(db, run_id, **kwargs)
-        if operation in _TRANSITIONS:
-            return handle_transition(database, db, run_id, operation, kwargs, accepted_input)
-        if operation in _MEASUREMENT:
-            return _MEASUREMENT[operation](db, run_id, **kwargs)
-        if operation in _APPEND:
-            stage = require_active_stage(db, run_id)
-            if operation == "record_checkpoint" and stage != "train":
-                raise invalid("Checkpoints can only be recorded during training.")
-            if operation == "record_log" and "reserved" in kwargs:
-                raise invalid("Reserved log names are written only by the writer.")
-            return _APPEND[operation](database, db, run_id, **kwargs)
-        raise invalid("The writer received an unknown child operation.")
+        return _dispatch_transaction(database, db, run_id, accepted_input, operation, kwargs)
+
+
+def _dispatch_transaction(database, db, run_id, accepted_input, operation, kwargs, *, observed_blobs=None):
+    if operation == "read":
+        arguments = records.normalize_read(**kwargs)
+        payload = records.read_payload(db, arguments)
+        return Result(payload, records.result_blobs(database, db, arguments, payload))
+    if operation == "external_corpus":
+        return records.external_corpus_path(db, run_id, **kwargs)
+    if operation in _TRANSITIONS:
+        return handle_transition(
+            database, db, run_id, operation, kwargs, accepted_input, observed_blobs=observed_blobs,
+        )
+    if operation in _MEASUREMENT:
+        return _MEASUREMENT[operation](db, run_id, **kwargs)
+    if operation in _APPEND:
+        stage = require_active_stage(db, run_id)
+        if operation == "record_checkpoint" and stage != "train":
+            raise invalid("Checkpoints can only be recorded during training.")
+        if operation == "record_log" and "reserved" in kwargs:
+            raise invalid("Reserved log names are written only by the writer.")
+        if operation == "record_evaluation":
+            kwargs = {**kwargs, "observed_blobs": observed_blobs}
+        return _APPEND[operation](database, db, run_id, **kwargs)
+    raise invalid("The writer received an unknown child operation.")
+
+
+def _write_blob_records(database, contents, write):
+    """Keep data preparation and content checks outside the write transaction."""
+    prepared = {digest: PreparedBlob(None, digest) for digest in contents}
+    observed = {}
+    with ExitStack() as staging:
+        while True:
+            try:
+                with database.transaction(write=True) as db:
+                    result = write(db, prepared, observed)
+                    # If cleanup fails, the records must still be rolled back.
+                    staging.close()
+                    return result
+            except BlobPreparationNeeded as error:
+                for digest in error.digests:
+                    prepared[digest] = staging.enter_context(database.prepare_blob(contents[digest], digest=digest))
+            except PreparedBlobChanged as error:
+                for digest in error.digests:
+                    observed[digest] = database.observe_blob(digest)
+
+
+def _register_version(database, run_id, component_name, version):
+    payload, contents = facts._version(version)
+
+    def register(db, prepared, observed):
+        require_active_stage(db, run_id)
+
+        def publish():
+            # A byte version can need many new files. Stage them together.
+            unstaged, unobserved = [], []
+            for digest, blob in prepared.items():
+                if blob.path is not None or digest in observed:
+                    continue
+                if database.retained(db, digest):
+                    unobserved.append(digest)
+                else:
+                    unstaged.append(digest)
+            if unstaged:
+                raise BlobPreparationNeeded(unstaged)
+            if unobserved:
+                raise PreparedBlobChanged(*unobserved)
+            for blob in prepared.values():
+                database.put_blob(db, blob, observed_blobs=observed)
+
+        def verify_reused():
+            missing = [digest for digest in contents if digest not in observed]
+            if missing:
+                raise PreparedBlobChanged(*missing)
+            for digest in contents:
+                database.require_blob(db, digest, observed_blobs=observed)
+
+        return facts.register_prepared_version(
+            db, run_id, component_name, payload, publish, verify_reused=verify_reused,
+        )
+
+    return _write_blob_records(database, contents, register)
 
 
 class _RequestDecoder(pickle.Unpickler):
@@ -262,17 +360,22 @@ def _execute(database, run_id, launch, workspace, directory_fd, live):
             returncode = _run_child(database, run_id, workspace, directory_fd, live, accepted_input)
         except Exception:
             traceback.print_exc()
-    with database.transaction(write=True) as db:
+    digests, contents = identify_logs(captured_logs(directory_fd))
+
+    def finish(db, prepared, observed_blobs):
         finalize(
-            database, db, run_id, workspace.name,
-            returncode=returncode, logs=captured_logs(directory_fd),
+            database, db, run_id, workspace.name, returncode=returncode,
+            logs={name: prepared[digest] for name, digest in digests.items()},
+            observed_blobs=observed_blobs,
         )
-        # The terminal work directory is removable as soon as the transaction
-        # commits, even on filesystems that keep placeholders for open files.
+        # Allow removal of the terminal work directory as soon as the
+        # transaction commits, even with open-file placeholders.
         sys.stderr.flush()
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), sys.stderr.fileno())
         live.close()
+
+    _write_blob_records(database, contents, finish)
 
 
 def main(store_dir, run_id, launch_id, ready_fd):

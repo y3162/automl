@@ -4,6 +4,7 @@ import os
 import signal
 import zipfile
 from hashlib import sha256
+from textwrap import dedent
 
 import pytest
 
@@ -156,6 +157,137 @@ def test_evaluate_runs_in_name_order_and_preserves_partial_work(workspace):
                                            name="echo/b_fails")
     assert list(failure_output.blobs.values()) == [b"checkpoint state"]
     assert failure_output.payload["evaluation_call_id"] == raised["evaluation_call_id"]
+
+
+@pytest.mark.parametrize(("mode", "exception_type", "reason"), [
+    ("surrogate", "builtins.ValueError", r"path with undecodable byte: \udcff"),
+    ("broken_str", "fixture_components.BrokenMessage", "<exception message unavailable>"),
+    ("exit", "builtins.SystemExit", "0"),
+])
+def test_evaluation_failure_reason_matches_call_message(workspace, mode, exception_type, reason):
+    source = workspace.project / "src/fixture_components.py"
+    with source.open("a", encoding="utf-8") as file:
+        file.write(dedent("""
+
+            class BrokenMessage(ValueError):
+                def __str__(self):
+                    raise RuntimeError("Cannot render the exception")
+
+
+            class FailingEvaluator(Evaluator):
+                def evaluate(self, components):
+                    super().evaluate(components)
+                    mode = self.settings["mode"]
+                    if mode == "surrogate":
+                        raise ValueError("path with undecodable byte: " + chr(0xDCFF))
+                    if mode == "broken_str":
+                        raise BrokenMessage()
+                    raise SystemExit(0)
+            """))
+    run_id = workspace.start(
+        plan="train_then_evaluate",
+        components=training(
+            {"select": ["a_fails", "z_skipped"]},
+            component("a_fails", "evaluator", "FailingEvaluator", measure=True, mode=mode),
+            evaluator("z_skipped"),
+        ),
+    )
+    status = workspace.wait(run_id, state="failed")
+    assert status["stages"] == [
+        {"kind": "train", "state": "succeeded"},
+        {"kind": "evaluate", "state": "failed", "reason": reason},
+    ]
+    call, = workspace.reader.read(record="evaluation_calls", run_id=run_id).payload["evaluation_calls"]
+    assert call["component_name"] == "a_fails"
+    assert call["outcome"] == "raised"
+    assert call["exception_type"] == exception_type
+    assert call["exception_message"] == reason
+    evaluation, = workspace.reader.read(record="evaluations", run_id=run_id).payload["evaluations"]
+    results = workspace.reader.read(record="evaluation", evaluation_id=evaluation["evaluation_id"]).payload
+    for kind in ("measurements", "aggregates", "evaluation_blobs"):
+        result, = results[kind]
+        assert result["evaluation_call_id"] == call["evaluation_call_id"]
+
+
+@pytest.mark.parametrize(("component_class", "synchronous"), [
+    ("CoroutineEvaluator", False),
+    ("GeneratorEvaluator", False),
+    ("AsyncGeneratorEvaluator", False),
+    ("CoroutineCallableEvaluator", False),
+    ("EvaluatorReturningGenerator", True),
+])
+def test_selected_evaluator_must_execute_synchronously(workspace, component_class, synchronous):
+    source = workspace.project / "src/fixture_components.py"
+    with source.open("a", encoding="utf-8") as file:
+        file.write(dedent("""
+
+            from functools import partial
+
+
+            class CoroutineEvaluator(Evaluator):
+                async def evaluate(self, components):
+                    super().evaluate(components)
+
+
+            class GeneratorEvaluator(Evaluator):
+                def evaluate(self, components):
+                    super().evaluate(components)
+                    yield None
+
+
+            class AsyncGeneratorEvaluator(Evaluator):
+                async def evaluate(self, components):
+                    super().evaluate(components)
+                    yield None
+
+
+            class CoroutineCallable:
+                async def __call__(self, components):
+                    raise AssertionError("Deferred body should never be entered")
+
+
+            class CoroutineCallableEvaluator(Component):
+                def __init__(self, settings):
+                    super().__init__(settings)
+                    self.evaluate = partial(CoroutineCallable())
+
+
+            class EvaluatorReturningGenerator(Evaluator):
+                def evaluate(self, components):
+                    super().evaluate(components)
+                    return (item for item in ())
+            """))
+    names = ["a_records", "b_checked", "z_later"]
+    trace = {"trace": "evaluation-trace"}
+    run_id = workspace.start(
+        plan="train_then_evaluate",
+        components=training(
+            {"select": names},
+            evaluator("a_records", measure=True, **trace),
+            component("b_checked", "evaluator", component_class, **trace),
+            evaluator("z_later", **trace),
+        ),
+    )
+    result = workspace.wait(run_id, state="succeeded" if synchronous else "failed")
+    assert result["stages"][0] == {"kind": "train", "state": "succeeded"}
+    if synchronous:
+        assert result["stages"][1] == {"kind": "evaluate", "state": "succeeded"}
+    else:
+        assert result["stages"][1] == {
+            "kind": "evaluate", "state": "failed",
+            "reason": "Evaluator 'b_checked' must execute synchronously when called.",
+        }
+    assert json.loads(workspace.log(run_id, "evaluators")) == names
+    invoked = names if synchronous else ["a_records"]
+    assert (workspace.control / "evaluation-trace").read_text().splitlines() == invoked
+    calls = workspace.reader.read(record="evaluation_calls", run_id=run_id).payload["evaluation_calls"]
+    assert [(call["component_name"], call["outcome"]) for call in calls] == [
+        (name, "returned") for name in invoked
+    ]
+    evaluation, = workspace.reader.read(record="evaluations", run_id=run_id).payload["evaluations"]
+    results = workspace.reader.read(record="evaluation", evaluation_id=evaluation["evaluation_id"]).payload
+    measurement, = results["measurements"]
+    assert measurement["evaluation_call_id"] == calls[0]["evaluation_call_id"]
 
 
 @pytest.mark.parametrize("gate", ["before_call_gate", "after_measurement_gate"])

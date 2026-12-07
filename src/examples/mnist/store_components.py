@@ -27,6 +27,19 @@ def _version_id(recipe, criteria):
     return sha256(json_bytes({"recipe": recipe, "criteria": criteria})).hexdigest()
 
 
+def _sample_splits(dataset):
+    for split, (partition, begin, end) in dataset.partitions.items():
+        for index in range(begin, end):
+            yield f"{partition}/{index}", split
+
+
+def _corpus_input(dataset):
+    return {
+        "ordinal": 0, "kind": "corpus", "corpus_id": "mnist",
+        "corpus_digest": sha256(json_bytes(dataset.files)).hexdigest(),
+    }
+
+
 class StoreMnistDataset:
     def __init__(self, settings):
         if settings.keys() - {"validation_size"}:
@@ -45,7 +58,8 @@ class StoreMnistDataset:
             if not isinstance(recipe, dict) or not isinstance(criteria, dict):
                 raise ValueError(f"Expected an IDX recipe for MNIST version {version_id}")
             size = recipe.get("validation_size")
-            if recipe != _recipe(size) or _version_id(recipe, criteria) != version_id:
+            if (recipe != _recipe(size) or criteria.get("comparison") != "sha256"
+                    or _version_id(recipe, criteria) != version_id):
                 raise ValueError(f"Unrecognized MNIST IDX recipe for version {version_id}")
             files = criteria.get("idx_files")
             _check_identities(files)
@@ -53,35 +67,46 @@ class StoreMnistDataset:
         try:
             if version_id is None:
                 version_id = self._register(opened, size)
+            else:
+                self._verify_registered_inputs(opened, version)
             yield version_id, opened
         finally:
             opened.close()
+
+    @staticmethod
+    def _verify_registered_inputs(dataset, version):
+        version_id = version["version_id"]
+        corpus_input = {"version_id": version_id, "input_version_id": None, **_corpus_input(dataset)}
+        if version["version_inputs"] != [corpus_input]:
+            raise ValueError(f"MNIST corpus input disagrees with version {version_id}")
+        splits = dict(_sample_splits(dataset))
+        if len(version["samples"]) != len(splits):
+            raise ValueError(f"MNIST sample count disagrees with version {version_id}")
+        for sample in version["samples"]:
+            sample_id = sample["sample_id"]
+            sample_input = {
+                "version_id": version_id, "sample_id": sample_id,
+                "input_ordinal": 0, "external_sample_id": sample_id,
+            }
+            if sample["split"] != splits.get(sample_id) or sample["sample_inputs"] != [sample_input]:
+                raise ValueError(f"MNIST registered sample {sample_id!r} disagrees with IDX version {version_id}")
 
     @staticmethod
     def _register(dataset, validation_size):
         recipe = _recipe(validation_size)
         criteria = {"idx_files": dataset.files, "comparison": "sha256"}
         version_id = _version_id(recipe, criteria)
-        samples = []
-        for split, (partition, begin, end) in dataset.partitions.items():
-            for index in range(begin, end):
-                sample_id = f"{partition}/{index}"
-                samples.append({
-                    "sample_id": sample_id,
-                    "split": split,
-                    "sample_inputs": [{"input_ordinal": 0, "external_sample_id": sample_id}],
-                })
+        samples = [{
+            "sample_id": sample_id,
+            "split": split,
+            "sample_inputs": [{"input_ordinal": 0, "external_sample_id": sample_id}],
+        } for sample_id, split in _sample_splits(dataset)]
         runtime.register_version("dataset", {
             "version_id": version_id,
             "kind": "recipe",
             "recipe": recipe,
             "criteria": criteria,
-            "version_inputs": [{
-                "ordinal": 0,
-                "kind": "corpus",
-                "corpus_id": "mnist",
-                "corpus_digest": sha256(json_bytes(dataset.files)).hexdigest(),
-            }],
+            "version_inputs": [_corpus_input(dataset)],
             "samples": samples,
         })
         return version_id
@@ -104,6 +129,13 @@ def read_checkpoint(checkpoint_id):
     if digest is None:
         raise ValueError(f"MNIST checkpoint {checkpoint_id} has no retained state")
     return decode_states(result.blobs[digest])
+
+
+def checkpoint_dataset_version(training):
+    version_id = training.get("dataset_version") if isinstance(training, dict) else None
+    if not isinstance(version_id, str) or not version_id:
+        raise ValueError("MNIST checkpoint requires a data version")
+    return version_id
 
 
 def restore_models(models, state, names=None):

@@ -1,6 +1,8 @@
 """Exercise deadline selection and receipt replay with independent processes."""
 
 import json
+import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -11,9 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from automl.experiment import operations, public
+from automl.experiment import lifecycle, operations, public
 
-from .support import training
+from .support import process_is_live, training
 
 
 _WAITER = """
@@ -178,3 +180,34 @@ def test_wait_discards_a_snapshot_completed_after_the_deadline(workspace, monkey
     assert timed["state"] is None
     assert timed["observed_at"] is None
     assert timed["deadline_reached"] is True
+
+
+def test_wait_keeps_observation_when_exit_log_preparation_crosses_deadline(workspace, monkeypatch):
+    run_id = workspace.start(components=training({"gate": "train"}))
+    child = workspace.entered("train", run_id=run_id)
+    os.kill(child["ppid"], signal.SIGKILL)
+    deadline = time.monotonic() + 10
+    while any(process_is_live(child[key]) for key in ("pid", "ppid")):
+        assert time.monotonic() < deadline, "The writer or its child survived"
+        time.sleep(.02)
+
+    elapsed = 0
+    capture = lifecycle.captured_logs
+
+    def capture_after_deadline(directory_fd):
+        nonlocal elapsed
+        elapsed = 2
+        return capture(directory_fd)
+
+    with monkeypatch.context() as simulated_clock:
+        simulated_clock.setattr(public, "time", SimpleNamespace(monotonic=lambda: elapsed))
+        simulated_clock.setattr(lifecycle, "captured_logs", capture_after_deadline)
+        timed = workspace.store.wait(request_id="timed-recovery", run_id=run_id, timeout=1).payload
+
+    assert elapsed == 2
+    assert timed["state"] == "running"
+    assert timed["observed_at"] is not None
+    assert timed["deadline_reached"] is True
+    assert workspace.reader.status(run_id=run_id).payload["state"] == "running"
+    assert workspace.wait(run_id, state="interrupted")["deadline_reached"] is False
+    assert workspace.store.wait(request_id="timed-recovery", run_id=run_id, timeout=1).payload == timed

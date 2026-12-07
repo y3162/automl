@@ -203,9 +203,12 @@ class UnusedModel:
 
 class ReadPairs:
     def __init__(self, settings):
-        pass
+        self.definition = settings.get("definition")
 
     def run(self, components):
+        if self.definition is not None:
+            runtime.register_version("dataset", self.definition)
+            return
         version_id, pairs = components["dataset"].open_for_run("dataset")
         for position, sample in enumerate(pairs.iter_samples(split="train"), 1):
             runtime.record_usage(0, position, version_id, sample.sample_id, {
@@ -228,17 +231,21 @@ class ReadPairs:
     (manifest.parent / ".automl-preparing-partial").write_bytes(b"a concurrent preparation candidate")
     store = Store(store_directory)
 
-    def run(request_id, settings, input_path=None, input_bytes=None, *, corpus_path="data/corpora/voicebank_demand"):
-        run_id = store.start(
+    def submit(writer, request_id, settings, corpus_path, *, definition=None):
+        return writer.start(
             request_id=request_id, project_root=project, plan="train",
             external_corpora=[{"corpus_id": "voicebank_demand", "path": corpus_path}],
             components=[
-                {"name": "trainer", "role": "trainer", "class_name": "read_pairs.ReadPairs"},
+                {"name": "trainer", "role": "trainer", "class_name": "read_pairs.ReadPairs",
+                 "settings": {"definition": definition} if definition is not None else {}},
                 {"name": "model", "role": "model", "class_name": "read_pairs.UnusedModel"},
                 {"name": "dataset", "role": "data", "class_name": "methods.asr_guided_se.v1.data.VoiceBankPairs",
                  "settings": settings},
             ],
         ).payload["run_id"]
+
+    def run(request_id, settings, input_path=None, input_bytes=None, *, corpus_path="data/corpora/voicebank_demand"):
+        run_id = submit(store, request_id, settings, corpus_path)
         state = store.wait(request_id=request_id + "-wait", run_id=run_id, timeout=90).payload
         reader = Store(store_directory, read_only=True)
         logs = reader.read(record="logs", run_id=run_id).payload["logs"]
@@ -290,6 +297,24 @@ class ReadPairs:
     reused = run("retained-version", {"version_id": default["version_id"]}, corpus_path="data/recordings")
     assert reused["version_id"] == default["version_id"]
     assert reused["conditions"] == default["conditions"]
+
+    # The recipe and its ID agree. A separate importer gave the sample a different split.
+    inconsistent = {k: v for k, v in version.items() if k not in ("commit_order", "run_id", "component_name")}
+    sample, = inconsistent["samples"]
+    inconsistent["samples"] = [sample | {"split": "test"}]
+    imported = Store(tmp_path / "imported-store")
+    imported_id = submit(imported, "import-version", {}, "data/recordings", definition=inconsistent)
+    assert imported.wait(request_id="import-wait", run_id=imported_id, timeout=90).payload["state"] == "succeeded"
+    requested = submit(imported, "open-inconsistent-version", {"version_id": version["version_id"]}, "data/recordings")
+    status = imported.wait(request_id="open-wait", run_id=requested, timeout=90).payload
+    assert status["state"] == "failed"
+    reason = status["stages"][0]["reason"]
+    assert f"VoiceBank version {version['version_id']} has an inconsistent registered definition" in reason
+    reader = Store(tmp_path / "imported-store", read_only=True)
+    assert reader.read(record="usages", run_id=requested).payload["usages"] == []
+    saved = reader.read(record="version", version_id=version["version_id"]).payload
+    assert saved["samples"][0]["split"] == "test"
+    assert saved["recipe"]["pairs"][0]["split"] == "train"
 
 
 @pytest.mark.parametrize("setting", ["manifest", "corpus"])

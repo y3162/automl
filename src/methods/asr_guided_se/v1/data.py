@@ -23,12 +23,13 @@ from automl.dataset.catalog import (
     registered_version, retain_blob, store_path,
 )
 from automl.dataset.lookup import VerifiedFile
-from automl.experiment.values import json_text
+from automl.experiment.values import Error, json_text
 from automl.transform import Transform, TransformResult
 from corpora.index import open_corpus
 
 from .catalog import (
-    CORPUS_IDS, checked_manifest_rows, decode_manifest_row, manifest_rows, relative_asset_path, validate_manifest,
+    CORPUS_IDS, check_manifest_row, checked_manifest_rows, decode_manifest_row, manifest_rows,
+    relative_asset_path, validate_manifest,
 )
 from .pair_index import index_path, open_pair_index
 from .random import mix_seed
@@ -288,6 +289,43 @@ def _version_recipe(rows, corpus_id):
     return {"version_id": hashlib.sha256(json_text(version).encode("utf-8")).hexdigest(), **version}
 
 
+def _version_read_fields(definition):
+    """Add the keys and ordering used by the Store's public version record."""
+    version_id = definition["version_id"]
+    version_inputs = [
+        dict(item, version_id=version_id, input_version_id=None) for item in definition["version_inputs"]
+    ]
+    samples = []
+    for sample in sorted(definition["samples"], key=lambda item: item["sample_id"]):
+        sample_inputs = [
+            dict(item, version_id=version_id, sample_id=sample["sample_id"]) for item in sample["sample_inputs"]
+        ]
+        samples.append(dict(sample, version_id=version_id, digest=None, sample_inputs=sample_inputs))
+    return dict(definition, version_inputs=version_inputs, samples=samples)
+
+
+def _recorded_recipe(version_id):
+    saved = runtime.read("version", version_id=version_id).payload
+    recipe = saved.get("recipe")
+    if saved["kind"] != "recipe" or not isinstance(recipe, dict) or recipe.get("generator") != _PAIR_GENERATOR:
+        raise ValueError(f"Version {version_id} is not a VoiceBank pairs recipe")
+    try:
+        rows = recipe["pairs"]
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("VoiceBank pairs must be a nonempty list")
+        seen = set()
+        for row in rows:
+            check_manifest_row(row, seen)
+        definition = _version_recipe(rows, recipe.get("paired_corpus_id"))
+        expected = _version_read_fields(definition)
+    except (Error, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid VoiceBank recipe for version {version_id}: {exc}") from exc
+    if (any(saved.get(key) != value for key, value in expected.items())
+            or json_text(saved["criteria"]) != json_text(expected["criteria"])):
+        raise ValueError(f"VoiceBank version {version_id} has an inconsistent registered definition")
+    return recipe
+
+
 class VoiceBankPairs(CatalogDataset):
     catalog_reader = "methods.asr_guided_se.v1.catalog.audit_catalog"
     _check_recipe = staticmethod(check_json_registration)
@@ -363,11 +401,7 @@ class VoiceBankPairs(CatalogDataset):
         if self._run_version is None:
             if self.recorded_version is not None:
                 version_id = self.recorded_version
-                saved = runtime.read("version", version_id=version_id).payload
-                recipe = saved.get("recipe")
-                if (saved["kind"] != "recipe" or not isinstance(recipe, dict)
-                        or recipe.get("generator") != _PAIR_GENERATOR):
-                    raise ValueError(f"Version {version_id} is not a VoiceBank pairs recipe")
+                recipe = _recorded_recipe(version_id)
                 rows = recipe["pairs"]
             else:
                 rows, provenance = self._read_run_manifest()

@@ -168,7 +168,19 @@ def test_reference_gan_update_with_accumulation():
         np.testing.assert_array_equal(observed_numpy[1], numpy_rng[1])
         torch.testing.assert_close(torch.get_rng_state(), torch_rng, rtol=0, atol=0)
 
+        group = training_state["optim_g"]["param_groups"][0]
+        index = group["params"][1]
+        group["params"][1] = group["params"][0]
+        with pytest.raises(ValueError, match="optim_g parameters do not match"):
+            trainer.validate_restored_checkpoint(models, save_tensors(training_state), progress)
+        group["params"][1] = index
+
         moments = next(iter(training_state["optim_g"]["state"].values()))
+        optimizer_step = moments["step"]
+        moments["step"] = optimizer_step.new_tensor(1.5)
+        with pytest.raises(ValueError, match="optim_g step must be a finite nonnegative integer"):
+            trainer.validate_restored_checkpoint(models, save_tensors(training_state), progress)
+        moments["step"] = optimizer_step
         moments["exp_avg"] = torch.zeros(moments["exp_avg"].numel() + 1)
         with pytest.raises(ValueError, match="optim_g exp_avg shape"):
             trainer.validate_restored_checkpoint(models, save_tensors(training_state), progress)

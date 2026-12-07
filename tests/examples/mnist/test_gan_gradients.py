@@ -1,5 +1,7 @@
 """Independent checks of one CPU adversarial SGD step."""
 
+import math
+
 import numpy as np
 import pytest
 
@@ -114,3 +116,56 @@ def test_duplicating_the_gan_batch_preserves_mean_gradients_and_updates():
     for name in ("weight", "bias"):
         _assert_close(repeated_discriminator[name], discriminator[name])
         _assert_close(repeated_generator[name], generator[name])
+
+
+def test_discriminator_update_preserves_the_saturated_real_gradient():
+    discriminator = Discriminator()
+    discriminator.parameters["weight"].fill(0)
+    discriminator.parameters["weight"][0, 0] = 100
+    discriminator.parameters["bias"].fill(-80)
+    real = np.zeros((1, 784), dtype=np.float32)
+    real[0, 0] = 1
+    fake = np.zeros_like(real)
+    rate = 1e8
+
+    # The real logit is 20 and fake contains no contribution to this weight.
+    expected = 100 + rate * math.exp(-20) / (2 * (1 + math.exp(-20)))
+    discriminator.update(real, fake, rate)
+    observed = discriminator.parameters["weight"][0, 0]
+    assert math.isfinite(observed) and math.isfinite(expected)
+    assert observed == pytest.approx(expected, abs=5e-6, rel=0)
+
+
+def test_generator_gradients_survive_saturated_logits_in_both_models():
+    fake = np.zeros((1, 784), dtype=np.float32)
+    discriminator = Discriminator()
+    discriminator.parameters["weight"].fill(0)
+    discriminator.parameters["weight"][0, 0] = 1e7
+    discriminator.parameters["bias"].fill(20)
+    probability_complement = math.exp(-20) / (1 + math.exp(-20))
+    image_gradient, _ = discriminator.generator_gradient(fake)
+    _assert_close(image_gradient[0, 0], -1e7 * probability_complement)
+
+    generator = Generator(latent_dim=1)
+    generator.parameters["weight"].fill(0)
+    generator.parameters["bias"].fill(20)
+    noise = np.ones((1, 1), dtype=np.float32)
+    upstream = np.zeros_like(fake)
+    upstream[0, 0] = 1e9
+    generator.update(noise, generator.generate(noise), upstream, rate=1)
+    expected_weight = -1e9 * probability_complement / (1 + math.exp(-20))
+    _assert_close(generator.parameters["weight"][0, 0], expected_weight)
+
+
+def test_gan_loss_reductions_preserve_finite_means():
+    discriminator = Discriminator()
+    discriminator.parameters["weight"].fill(0)
+    discriminator.parameters["bias"].fill(-2e38)
+    real = np.zeros((2, 784), dtype=np.float32)
+    fake = np.full_like(real, 0.5)
+    logit = float(discriminator.parameters["bias"][0])
+    complement = math.log1p(math.exp(logit))
+    discriminator_loss = discriminator.update(real, fake, rate=0.05)
+    _, generator_loss = discriminator.generator_gradient(fake)
+    _assert_close(discriminator_loss, (-logit + 2 * complement) / 2)
+    _assert_close(generator_loss, -logit + complement)

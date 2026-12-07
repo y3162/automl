@@ -56,6 +56,20 @@ def decode_manifest_row(line):
     return json.loads(line, object_pairs_hook=_unique_keys)
 
 
+def check_manifest_row(row, seen):
+    """Check one pair and its identity within the manifest."""
+    uid, split = row["id"], row["split"]
+    if any(not isinstance(value, str) or not value.strip() for value in (uid, split)):
+        raise ValueError("VoiceBank id and split must be nonempty strings")
+    if uid in seen:
+        raise ValueError(f"Duplicate VoiceBank sample ID {uid!r}")
+    if not isinstance(row["transcript"], str):
+        raise ValueError("VoiceBank transcript must be a string")
+    _check_pair(row)
+    seen.add(uid)
+    return uid, split
+
+
 def checked_manifest_rows(lines, label, checksum):
     """Yield and hash structurally valid JSONL rows in input order."""
     seen = set()
@@ -63,17 +77,9 @@ def checked_manifest_rows(lines, label, checksum):
     for ordinal, line in enumerate(lines):
         try:
             row = decode_manifest_row(line.decode("utf-8"))
-            uid, split = row["id"], row["split"]
-            if any(not isinstance(value, str) or not value.strip() for value in (uid, split)):
-                raise ValueError("VoiceBank id and split must be nonempty strings")
-            if uid in seen:
-                raise ValueError(f"Duplicate VoiceBank sample ID {uid!r}")
-            if not isinstance(row["transcript"], str):
-                raise ValueError("VoiceBank transcript must be a string")
-            _check_pair(row)
+            uid, split = check_manifest_row(row, seen)
         except (TypeError, ValueError, KeyError, OverflowError) as exc:
             raise ValueError(f"Invalid VoiceBank manifest {label} line {ordinal + 1}: {exc}") from exc
-        seen.add(uid)
         checksum.update(line)
         yield (ordinal, uid, split, offset, len(line)), row
         offset += len(line)

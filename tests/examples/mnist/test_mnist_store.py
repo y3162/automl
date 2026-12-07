@@ -1,6 +1,7 @@
 """Exercise the public Store contract with small external IDX files."""
 
 import json
+import math
 import shutil
 import time
 from collections import Counter
@@ -108,6 +109,128 @@ def _input(kind, **values):
         "input_measurement_evaluation_id": None, "input_measurement_version_id": None,
         "input_measurement_sample_id": None, **values,
     }
+
+
+def test_classifier_checkpoint_matches_cross_entropy_for_saturated_target(mnist_store, mnist_project):
+    (mnist_project / "src/saturated.py").write_text(
+        """
+from examples.mnist.classifier.store_components import StoreSoftmaxClassifier
+
+
+class SaturatedClassifier(StoreSoftmaxClassifier):
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.parameters["weight"].fill(0)
+        self.parameters["bias"][0] = 20
+""",
+        encoding="utf-8",
+    )
+    rate = 1e7
+    args = _configuration(mnist_project, "classifier/train.yaml",
+                          trainer={"epochs": 1, "limit": 1, "batch_size": 1, "learning_rate": rate})
+    model = next(part for part in args["components"] if part["name"] == "model")
+    model["class_name"] = "saturated.SaturatedClassifier"
+    run = _start(mnist_store, mnist_project, args)
+    _wait(mnist_store, run)
+    _, checkpoint = _read(mnist_store, "checkpoints", run_id=run)["checkpoints"]
+    saved = _model_parameters(_checkpoint_state(mnist_store, checkpoint), "model")
+    log = next(row for row in _read(mnist_store, "logs", run_id=run)["logs"] if row["name"] == "training/epoch/1")
+    payload = _resource(mnist_store, "log", log_id=log["log_id"])
+    loss = json.loads(payload.blobs[log["digest"]])["loss"]
+    other_mass = 9 * math.exp(-20)
+    actual = [saved["bias"][0], *saved["bias"][1:], loss]
+    expected = [20 + rate * other_mass / (1 + other_mass),
+                *([-rate * math.exp(-20) / (1 + other_mass)] * 9), math.log1p(other_mass)]
+    assert np.isfinite(actual).all() and np.isfinite(expected).all()
+    np.testing.assert_allclose(actual, expected, atol=0, rtol=1e-6)
+
+
+def test_classifier_checks_registered_sample_splits_when_replaying_idx(mnist_store, mnist_project):
+    (mnist_project / "src/wrong_split.py").write_text(
+        """
+from types import SimpleNamespace
+from examples.mnist.store_components import StoreMnistDataset
+
+
+class WrongSplitDataset(StoreMnistDataset):
+    @staticmethod
+    def _register(dataset, validation_size):
+        partitions = dataset.partitions.copy()
+        partitions["train"], partitions["validation"] = partitions["validation"], partitions["train"]
+        fixtures = SimpleNamespace(files=dataset.files, partitions=partitions)
+        return StoreMnistDataset._register(fixtures, validation_size)
+""",
+        encoding="utf-8",
+    )
+    args = _configuration(mnist_project, "classifier/train.yaml", trainer={"epochs": 1, "limit": 1})
+    args["plan"] = "train"
+    dataset = next(part for part in args["components"] if part["name"] == "dataset")
+    dataset["class_name"] = "wrong_split.WrongSplitDataset"
+    next(part for part in args["components"] if part["name"] == "trainer")["settings"].pop("final_evaluators")
+    origin = _start(mnist_store, mnist_project, args)
+    _wait(mnist_store, origin)
+    _, checkpoint = _read(mnist_store, "checkpoints", run_id=origin)["checkpoints"]
+    version_id = _checkpoint_state(mnist_store, checkpoint)["training"]["dataset_version"]
+    sample = _read(mnist_store, "sample", version_id=version_id, sample_id="train/20")
+    assert sample["split"] == "train"
+
+    scoring = _configuration(mnist_project, "classifier/evaluate.yaml", evaluator={"split": "validation", "limit": 1})
+    run = _start(mnist_store, mnist_project, scoring,
+                 evaluation_input=_input("checkpoint", input_checkpoint_id=checkpoint["checkpoint_id"]))
+    _wait(mnist_store, run, "failed")
+    evaluation, = _evaluations(mnist_store, run)
+    assert evaluation["input_checkpoint_id"] == checkpoint["checkpoint_id"]
+    assert evaluation["measurements"] == evaluation["aggregates"] == []
+    log = next(row for row in _read(mnist_store, "logs", run_id=run)["logs"] if row["name"] == "stderr")
+    result = _resource(mnist_store, "log", log_id=log["log_id"])
+    assert b"disagrees with IDX version" in result.blobs[log["digest"]]
+
+
+def test_classifier_rejects_checkpoints_without_a_dataset_version(mnist_store, mnist_project):
+    (mnist_project / "src/unpinned_mnist.py").write_text(
+        """
+from automl import runtime
+from automl.experiment.state import encode_states
+
+
+class UnpinnedTrainer:
+    def __init__(self, settings):
+        pass
+
+    def run(self, components):
+        progress = {"epoch": 0}
+        models = {"model": components["model"].state_dict()}
+        training = {"pending_validation": False, "dataset_version": None}
+        runtime.record_checkpoint(0, progress, encode_states(models, training, progress), [])
+""",
+        encoding="utf-8",
+    )
+    origin_args = _configuration(mnist_project, "classifier/train.yaml")
+    origin_args["plan"] = "train"
+    trainer = next(part for part in origin_args["components"] if part["name"] == "trainer")
+    trainer.update(class_name="unpinned_mnist.UnpinnedTrainer", settings={})
+    origin = _start(mnist_store, mnist_project, origin_args)
+    _wait(mnist_store, origin)
+    checkpoint, = _read(mnist_store, "checkpoints", run_id=origin)["checkpoints"]
+    point = checkpoint["checkpoint_id"]
+
+    scoring = _configuration(mnist_project, "classifier/evaluate.yaml")
+    evaluated = _start(mnist_store, mnist_project, scoring,
+                       evaluation_input=_input("checkpoint", input_checkpoint_id=point))
+    _wait(mnist_store, evaluated, "failed")
+    evaluation, = _evaluations(mnist_store, evaluated)
+    assert evaluation["input_checkpoint_id"] == point
+    assert evaluation["measurements"] == []
+
+    training = _configuration(mnist_project, "classifier/train.yaml", trainer={"epochs": 1})
+    continued = _start(mnist_store, mnist_project, training, origin_run_id=origin, link_kind="continuation",
+                       link_checkpoint_id=point)
+    _wait(mnist_store, continued, "failed")
+    assert _usage(mnist_store, continued) == []
+    for run in (evaluated, continued):
+        log = next(row for row in _read(mnist_store, "logs", run_id=run)["logs"] if row["name"] == "stderr")
+        result = _resource(mnist_store, "log", log_id=log["log_id"])
+        assert b"MNIST checkpoint requires a data version" in result.blobs[log["digest"]]
 
 
 @pytest.mark.parametrize("config", ["train", "mlp"])
@@ -618,6 +741,122 @@ def _assert_gan_update(before, after, draws, rate):
         for observed, expected in ((parameters["weight"], expected_weight), (parameters["bias"], expected_bias)):
             assert np.isfinite(observed).all() and np.isfinite(expected).all()
             np.testing.assert_allclose(observed, expected, rtol=0, atol=2e-7)
+
+
+def test_gan_rejects_out_of_range_generated_pixels_before_measuring(mnist_store, mnist_project):
+    args = _gan(mnist_project, trainer={"steps": 1, "final_evaluators": None})
+    args["plan"] = "train"
+    trained = _start(mnist_store, mnist_project, args)
+    _wait(mnist_store, trained)
+    reader = Store(mnist_project / "data/mock/store", read_only=True)
+    checkpoint = _read(reader, "checkpoints", run_id=trained)["checkpoints"][-1]
+    (mnist_project / "src/bad_gan_images.py").write_text(
+        """
+from examples.mnist.gan.store_components import StoreGenerator
+
+
+class BadSecondImage(StoreGenerator):
+    seen = 0
+
+    def generate(self, noise):
+        image = super().generate(noise)
+        self.seen += 1
+        if self.seen == 2:
+            image.fill(2)
+        return image
+""",
+        encoding="utf-8",
+    )
+    args = _configuration(mnist_project, "gan/evaluate.yaml", evaluator={"count": 2})
+    generator = next(part for part in args["components"] if part["name"] == "generator")
+    generator["class_name"] = "bad_gan_images.BadSecondImage"
+    run = _start(mnist_store, mnist_project, args, evaluation_input=_input(
+        "checkpoint", input_checkpoint_id=checkpoint["checkpoint_id"],
+    ))
+    status = _wait(mnist_store, run, "failed")
+    reason = "GAN generated pixels must be finite and within [0, 1]"
+    assert status["stages"] == [{"kind": "evaluate", "state": "failed", "reason": reason}]
+    evaluation, = _evaluations(reader, run)
+    assert evaluation["input_checkpoint_id"] == checkpoint["checkpoint_id"]
+    measurement, = evaluation["measurements"]
+    assert measurement["sample_id"] == "test/0"
+    assert np.isfinite(measurement["value"]["loss"])
+    assert evaluation["evaluation_blobs"] == []
+    assert evaluation["aggregates"] == []
+    call, = _read(reader, "evaluation_calls", run_id=run)["evaluation_calls"]
+    assert call["evaluation_call_id"] == measurement["evaluation_call_id"]
+    assert call["outcome"] == "raised"
+    assert call["exception_message"] == reason
+
+
+@pytest.mark.parametrize(("problem", "reason"), [
+    ("version", "MNIST checkpoint requires a data version"),
+    ("rng", "invalid random generator state in GAN checkpoint"),
+])
+def test_gan_checks_state_used_on_continuation(mnist_store, mnist_project, problem, reason):
+    (mnist_project / "src/bad_gan_state.py").write_text(
+        """
+import numpy as np
+
+from automl import runtime
+from automl.experiment.state import encode_states
+
+
+class BadStateTrainer:
+    def __init__(self, settings):
+        self.problem = settings["problem"]
+
+    def run(self, components):
+        progress = {"step": 0}
+        with components["dataset"].open() as (version_id, _):
+            rng = np.random.default_rng(3).bit_generator.state
+            if self.problem == "version":
+                version_id = None
+            else:
+                rng["state"]["state"] = 3.75
+            models = {name: components[name].state_dict() for name in ("generator", "discriminator")}
+            training = {"step": 0, "rng": rng, "dataset_version": version_id}
+            runtime.record_checkpoint(0, progress, encode_states(models, training, progress), [])
+""",
+        encoding="utf-8",
+    )
+    prepared = _gan(mnist_project, trainer={"steps": 1, "final_evaluators": None})
+    prepared["plan"] = "train"
+    source_trainer = next(part for part in prepared["components"] if part["name"] == "trainer")
+    source_trainer.update(class_name="bad_gan_state.BadStateTrainer", settings={"problem": problem})
+    source = _start(mnist_store, mnist_project, prepared)
+    _wait(mnist_store, source)
+    reader = Store(mnist_project / "data/mock/store", read_only=True)
+    point, = _read(reader, "checkpoints", run_id=source)["checkpoints"]
+    initial_versions = _read(reader, "versions")
+    args = _gan(mnist_project, trainer={"steps": 1, "final_evaluators": None}, dataset={"validation_size": 3})
+    args["plan"] = "train"
+    resumed = _start(mnist_store, mnist_project, args, origin_run_id=source, link_kind="continuation",
+                     link_checkpoint_id=point["checkpoint_id"])
+    status = _wait(mnist_store, resumed, "failed")
+    assert status["stages"] == [{"kind": "train", "state": "failed", "reason": reason}]
+    assert _read(reader, "checkpoints", run_id=resumed)["checkpoints"] == []
+    assert _usage(reader, resumed) == []
+    assert _read(reader, "versions") == initial_versions
+
+    args = _configuration(mnist_project, "gan/evaluate.yaml", dataset={"validation_size": 3},
+                          evaluator={"count": 2})
+    evaluated = _start(mnist_store, mnist_project, args, evaluation_input=_input(
+        "checkpoint", input_checkpoint_id=point["checkpoint_id"],
+    ))
+    status = _wait(mnist_store, evaluated, "failed" if problem == "version" else "succeeded")
+    evaluation, = _evaluations(reader, evaluated)
+    assert evaluation["input_checkpoint_id"] == point["checkpoint_id"]
+    if problem == "version":
+        assert status["stages"][0]["reason"] == reason
+        assert evaluation["measurements"] == []
+        assert evaluation["aggregates"] == []
+        assert evaluation["evaluation_blobs"] == []
+    else:
+        version, = initial_versions["versions"]
+        assert len(evaluation["measurements"]) == 2
+        assert {row["version_id"] for row in evaluation["measurements"]} == {version["version_id"]}
+    assert _read(reader, "versions") == initial_versions
 
 
 @pytest.mark.parametrize(("component", "split", "count"), [("validation", "validation", 4), ("evaluator", "test", 8)])

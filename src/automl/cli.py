@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from automl.experiment import Error, Result, Store, load_start_config
+from automl.experiment import Error, Store, load_start_config
 from automl.experiment.records import PAGE_KEYS, RECORD_KEYS
 from automl.experiment.values import json_text, parse_json
 
@@ -124,7 +124,7 @@ def _export_blobs(directory: Path, blobs: Mapping[str, bytes | None]) -> None:
             path.replace(directory / digest)
 
 
-def _run(arguments: argparse.Namespace) -> Result:
+def _run(arguments: argparse.Namespace) -> None:
     fields = vars(arguments).copy()
     operation = fields.pop("operation").replace("-", "_")
     store_dir = fields.pop("store", "data/store")
@@ -150,34 +150,43 @@ def _run(arguments: argparse.Namespace) -> Result:
 
     store = Store(store_dir, read_only=read_only)
     result = getattr(store, operation)(**request, **fields)
-    if blob_dir is not None:
-        try:
+    try:
+        if blob_dir is not None:
+            destination = f"blobs to {str(blob_dir)!r}"
             _export_blobs(blob_dir, result.blobs)
-        except OSError as error:
-            recorded_request = request.get("request_id") if not read_only else None
-            raise Error(
-                "output_error", f"Cannot write blobs to {str(blob_dir)!r} ({error}).",
-                acceptance="accepted" if recorded_request is not None else "unrecorded",
-                operation=operation, request_id=recorded_request, result=result.payload,
-            ) from error
-    return result
+        destination = "JSON to standard output"
+        _print_json(result.payload, sys.stdout)
+    except OSError as error:
+        recorded_request = request.get("request_id") if not read_only else None
+        raise Error(
+            "output_error", f"Cannot write {destination} ({error}).",
+            acceptance="accepted" if recorded_request is not None else "unrecorded",
+            operation=operation, request_id=recorded_request, result=result.payload,
+        ) from error
 
 
 def _print_json(value, stream):
     text = json_text(value) + "\n"
-    if hasattr(stream, "buffer"):
+    if stream is sys.__stdout__:
+        # Finish the write here. A failed flush of Python's global buffer
+        # would otherwise be retried on exit, replacing the CLI exit code.
+        stream.flush()
+        with open(stream.fileno(), "wb", closefd=False) as output:
+            output.write(text.encode("utf-8"))
+    elif hasattr(stream, "buffer"):
         stream.buffer.write(text.encode("utf-8"))
+        stream.buffer.flush()
     else:
         stream.write(text)
+        stream.flush()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
-        result = _run(_parser().parse_args(argv))
+        _run(_parser().parse_args(argv))
     except Error as error:
         _print_json(error.as_dict(), sys.stderr)
         return 1
-    _print_json(result.payload, sys.stdout)
     return 0
 
 

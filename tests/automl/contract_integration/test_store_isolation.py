@@ -1,5 +1,6 @@
 """Exercise separate Store locations and lost liveness evidence with real workers."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -134,6 +135,16 @@ def test_missing_or_copied_liveness_retains_state_occupancy_and_input(workspace)
         check_protected("both-exited")
     finally:
         original.replace(marker)
+
+    valid = marker.read_bytes()
+    wrong_type = {**json.loads(valid), "run_id": float(run)}
+    try:
+        marker.write_text(json.dumps(wrong_type), encoding="ascii")
+        check_protected("float-run-id")
+        marker.write_bytes(valid.ljust(1024, b" ") + b"trailing data")
+        check_protected("invalid-trailing-content")
+    finally:
+        marker.write_bytes(valid)
 
     assert workspace.reader.status(run_id=run).payload == before
     reconciled = workspace.store.status(request_id="confirmed-exit", run_id=run).payload

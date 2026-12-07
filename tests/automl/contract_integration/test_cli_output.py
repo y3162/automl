@@ -3,6 +3,33 @@ import subprocess
 import sys
 
 
+def test_stdout_failure_reports_receipt_and_replays_judgment(tmp_path):
+    command = [sys.executable, "-m", "automl", "--store", str(tmp_path / "store")]
+    judge = ["judge", "--request-id", "decision", "--body", "keep this checkpoint"]
+
+    def failed_output(args):
+        with open("/dev/full", "wb") as sink:
+            process = subprocess.run(command + args, stdout=sink, stderr=subprocess.PIPE, timeout=15)
+        assert process.returncode == 1
+        error = json.loads(process.stderr)
+        assert error["code"] == "output_error"
+        assert "standard output" in error["detail"]
+        return error
+
+    error = failed_output(judge)
+    assert (error["acceptance"], error["operation"], error["request_id"]) == ("accepted", "judge", "decision")
+    replay = subprocess.check_output(command + judge, timeout=15)
+    assert json.loads(replay) == error["result"] == {"judgment_id": 1}
+
+    read = ["read", "--record", "judgments", "--read-only", "--request-id", "view"]
+    error = failed_output(read)
+    assert error["acceptance"] == "unrecorded"
+    assert error["operation"] == "read"
+    assert "request_id" not in error
+    assert json.loads(subprocess.check_output(command + read, timeout=15)) == error["result"]
+    assert [row["judgment_id"] for row in error["result"]["judgments"]] == [1]
+
+
 def test_checkpoint_export_failure_replays_accepted_read(workspace):
     run_id = workspace.start()
     workspace.wait(run_id)

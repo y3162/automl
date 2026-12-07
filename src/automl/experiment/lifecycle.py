@@ -12,8 +12,9 @@ from threading import Thread
 
 from automl.paths import store_path_digest, store_work_directory, sync_path
 
+from .database import BlobPreparationNeeded, PreparedBlob, PreparedBlobChanged
 from .facts import record_log
-from .values import ACTIVE, TERMINAL, Error, json_text, parse_json
+from .values import ACTIVE, TERMINAL, Error, digest_bytes, json_text, parse_json
 
 _STAGES = {
     "train": {"train"},
@@ -24,6 +25,7 @@ _STAGE_STATES = {*TERMINAL, "pending", "running", "skipped"}
 _START_TIMEOUT = 30
 _WRITER_READY = b"1"
 _LOG_NAMES = ("stdout", "stderr")
+_LIVENESS_RECORD_LIMIT = 1024
 
 
 def now():
@@ -128,7 +130,14 @@ def captured_logs(directory_fd):
     return logs
 
 
-def finalize(database, db, run_id, launch_id, *, returncode, logs, lost=False):
+def identify_logs(captures):
+    """Keep both log names and share storage preparation for identical bytes."""
+    digests = {name: digest_bytes(content, "Log content") for name, content in captures.items()}
+    contents = {digest: captures[name] for name, digest in digests.items()}
+    return digests, contents
+
+
+def finalize(database, db, run_id, launch_id, *, returncode, logs, observed_blobs, lost=False):
     """Commit the result once the generated child has exited or was never launched."""
     run = db.execute(
         "SELECT plan, state, stop_request_id FROM runs WHERE id=? AND launch_id=?", (run_id, launch_id),
@@ -166,7 +175,7 @@ def finalize(database, db, run_id, launch_id, *, returncode, logs, lost=False):
         )
 
     for name in _LOG_NAMES:
-        record_log(database, db, run_id, name, logs.get(name, b""), reserved=True)
+        record_log(database, db, run_id, name, logs[name], reserved=True, observed_blobs=observed_blobs)
     if interrupted:
         state = "interrupted"
     elif returncode == 0 and complete:
@@ -194,13 +203,14 @@ def _released_workspace(store, run_id, launch_id):
 
         try:
             fcntl.flock(live, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            mark = parse_json(live.read(1024).decode("ascii"))
+            encoded = live.read(_LIVENESS_RECORD_LIMIT + 1)
+            mark = parse_json(encoded.decode("ascii")) if len(encoded) <= _LIVENESS_RECORD_LIMIT else None
             identity = liveness_identity(store, run_id, launch_id, directory_fd, live)
         except (Error, OSError, ValueError):
             yield None
             return
         pid = mark.get("pid") if isinstance(mark, dict) else None
-        if type(pid) is not int or pid <= 0 or mark != {**identity, "pid": pid}:
+        if type(pid) is not int or pid <= 0 or json_text(mark) != json_text({**identity, "pid": pid}):
             yield None
             return
         # Read captured logs relative to the same directory even if its name changes.
@@ -213,14 +223,62 @@ def writer_exited(store, run_id, launch_id):
         return directory_fd is not None
 
 
-def reconcile_run(database, db, run_id):
-    """Leave a run active until an exclusive lock confirms both processes ended."""
+class _PrepareReconciliation(Exception):
+    """Leave the current SQLite transaction to prepare evidence of an exit."""
+
+
+def _reconcile_run(database, db, run_id, captures, prepared, observed_blobs):
+    """Check the current run before using any prepared exit evidence."""
     row = db.execute("SELECT state, launch_id FROM runs WHERE id=?", (run_id,)).fetchone()
     if row is None or row["state"] not in ACTIVE:
         return row["state"] if row is not None else None
     launch_id = row["launch_id"]
-    with _released_workspace(database.root, run_id, launch_id) as directory_fd:
-        if directory_fd is None:
-            return row["state"]
-        finalize(database, db, run_id, launch_id, returncode=None, logs=captured_logs(directory_fd), lost=True)
+    key = (run_id, launch_id)
+    if key not in captures and writer_exited(database.root, run_id, launch_id):
+        raise _PrepareReconciliation(*key)
+    digests = captures.get(key)
+    if digests is None:
+        return row["state"]
+    logs = {name: prepared[digest] for name, digest in digests.items()}
+    finalize(database, db, run_id, launch_id, returncode=None, logs=logs, observed_blobs=observed_blobs, lost=True)
     return "interrupted"
+
+
+def retry_reconciliation(database, stack, operation, *, expired=lambda: False):
+    """Retry an operation after capturing and staging evidence outside its transaction."""
+    captures = {}
+    contents = {}
+    prepared = {}
+    extra_digests = set()
+    while not expired():
+        observed_blobs = {digest: database.observe_blob(digest) for digest in sorted(extra_digests.union(contents))}
+        if expired():
+            break
+
+        def reconcile(db, run_id):
+            return _reconcile_run(database, db, run_id, captures, prepared, observed_blobs)
+
+        try:
+            return operation(reconcile, observed_blobs)
+        except _PrepareReconciliation as request:
+            if expired():
+                break
+            run_id, launch_id = request.args
+            # Reacquire the evidence after rolling back the operation. Keep
+            # the matching lock until the operation completes or is rejected.
+            directory_fd = stack.enter_context(_released_workspace(database.root, run_id, launch_id))
+            digests = None
+            if directory_fd is not None:
+                digests, captured = identify_logs(captured_logs(directory_fd))
+                contents.update(captured)
+                for digest in captured:
+                    prepared.setdefault(digest, PreparedBlob(None, digest))
+            captures[run_id, launch_id] = digests
+        except BlobPreparationNeeded as request:
+            if expired():
+                break
+            for digest in request.digests:
+                prepared[digest] = stack.enter_context(database.prepare_blob(contents[digest], digest=digest))
+        except PreparedBlobChanged as error:
+            extra_digests.update(error.digests)
+    return None

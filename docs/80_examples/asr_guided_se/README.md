@@ -48,6 +48,8 @@ python -m methods.asr_guided_se.v1.data
 
 コーパスのダイジェストは、参照するファイルの相対パスから個別 SHA-256 への対応を、キー順に整列した UTF-8 JSON オブジェクトとして空白を入れずに直列化した内容の SHA-256 である。各サンプル取得時に音源のバイト列を照合してから復号する。SNR レシピでは 48 kHz、フレーム範囲とチャンネルを検査し、配布ペアでは空でないモノラル音源と変換後の長さの一致を確認する。登録済みの版を使うときは `dataset` の設定に `version_id` を渡し、必要な外部コーパスを今回の `external_corpora` に指定する。[音声強調の Store 結合試験](../../../tests/methods/test_speech_store.py)
 
+登録済みの版を開くときは、保存したペアを検査して版の定義を再計算する。発話の ID、分割、外部入力への参照とダイジェスト、照合基準、版 ID を保存記録と照合し、不一致があれば発話を使う前に実行を失敗とする。[版の再利用と不一致の試験](../../../tests/methods/test_voicebank_recipe.py)
+
 SNR シフト・区間・チャンネル・ゲインは版と発話 ID に固定され、`VoiceBankPairs` がペアを復元する。学習では `wave_crop` 部品に `WaveCrop` と窓長、シードを指定する。シード、epoch、発話 ID から開始位置を選び、窓の不足分をゼロで埋める。発話ごとに版と ID を参照し、`usage.conditions` に変換部品名、開始位置、内容長、窓長、元の長さを記録する。再適用では記録した条件を使う。[窓とパディングの CPU 試験](../../../tests/methods/test_wave_crop.py)
 
 ### WER の対象と集計
@@ -58,7 +60,7 @@ SNR シフト・区間・チャンネル・ゲインは版と発話 ID に固定
 
 WER は、全対象で得た置換・削除・挿入の合計を、正規化後の参照語数の合計で割る。全対象を処理すれば認識誤りがあっても測定は完了する。正規化後に参照語が0になる発話は ID を示して失敗する。欠損・処理失敗・中断時は完了した発話の測定が残る。
 
-復号した波形、SNR 混合、リサンプリング、ピーク正規化、強調の結果には有限値を要求する。WER は認識器に渡す直前に強調波形の有限性、モノラル形状、元と同じサンプル数を検査する。異常を検出した発話の ID と理由を付けて評価を失敗にし、先に完了した測定を保持する。WER 集計は全対象を処理できた場合に登録する。無音は有効な入力で、認識器が返した文字列を他の発話と同じ式で採点する。 [公開 Store の境界試験](../../../tests/methods/test_speech_store.py)
+復号した波形、SNR 混合、リサンプリング、ピーク正規化、強調の結果には有限値を要求する。WER は認識器に渡す直前に強調波形の有限性、モノラル形状、元と同じサンプル数を検査する。異常を検出した発話の ID と理由を付けて評価を失敗にし、先に完了した測定を保持する。WER 集計は対象が1件以上あり、全件を処理できた場合に登録する。対象が空のときは対象と処理数のログを残して、その評価の呼び出しを失敗として記録する。無音は有効な入力で、認識器が返した文字列を他の発話と同じ式で採点する。 [公開 Store の境界試験](../../../tests/methods/test_speech_store.py)
 
 ## 学習
 
@@ -90,21 +92,23 @@ automl wait --request-id speech-a7-smoke-wait --run-id 1
 
 有効フレームは、内容長が正の発話で中心が内容長以下のものとする。誤りマスクが重みを変えるのは中心が内容内にある場合で、中心と内容長が等しいフレームは重み1で数える。CPU の回帰試験では、長短と空の領域を含む固定入力から解像度ごとの分子と分母を独立に計算して完全一致を確認する。倍精度の縮約と勾配にそれぞれ絶対許容差 `1e-12`、`1e-15` を適用する。固定波形の最初の GAN 更新で観測する magnitude loss の許容差は `max(2e-6, 2e-5 * abs(reference))` とする。[有効フレームの試験](../../../tests/methods/test_loss_reference.py)・[論理バッチの試験](../../../tests/methods/test_logical_batch.py)
 
+分子と分母は、同じ倍率で重みを調整してから計算する。誤り重みや調整に使う倍率が FP32 の正規数の範囲を外れる場合は、倍精度で論理バッチ全体に対する重みの比を求めてから損失を掛ける。一部または全部の発話に誤りが無い場合も、各解像度で有効なフレームの基礎重みを含める。CPU 回帰試験では極端な有限値の重みを使い、一括と分割の損失・勾配を独立した十進演算と、絶対許容差 `2e-6`、相対許容差 `2e-5` で照合する。 [有効フレームの試験](../../../tests/methods/test_loss_reference.py)
+
 複数 GPU を使う場合、Trainer の `settings.device` に同一ホスト内の異なるデバイスを `[cuda:0, cuda:1]` のように指定する。一つのプロセスが論理バッチを順に割り当てる。分割前に発話順・crop を決め、スペクトル損失は各解像度の有効フレームと誤り重みの和、TDT は発話数、GAN は各出力の要素数に従って正規化する。マイクロバッチ単位で転送・割当を行い、各発話を同じ形状で演算する。InstanceNorm 前の bias などで AdamW が丸め誤差を増幅するため、勾配は発話順で主 GPU に加算する。各チャンネルの定数を引いて中心化する InstanceNorm の直前では、一定オフセットの bias に対する損失勾配を数学上のゼロとして扱う。CUDA の決定的実行ではネイティブの causal convolution と selective scan を使い、共有する B・C の勾配をチャンネル別に計算してから順に集約する。softplus とゲートは scan 内で適用する。既存のパラメータと AdamW の状態はそのままロードできる。その後で clip を適用し、論理バッチごとに判別器と生成器をこの順に1回ずつ更新する。ログにはこの論理バッチ全体の各損失を記録する。
 
 ## 保存点と音声強調
 
-保存点のバイト列は `torch.save` 形式で、`model` に `generator`、`mrd`、`cqt` の PyTorch `state_dict` を、`training` に両 optimizer、両 scheduler、乱数状態を格納する。データ版と学習分割は状態に、エポック、次の発話位置、更新数は `progress` に記録する。エポック途中では使用中の発話 ID の順列を `training.epoch_order` に保持する。エポック境界の `epoch_order` は `null` とする。Parakeet は固定リビジョンの外部重みとして読み込む。
+保存点のバイト列は `torch.save` 形式で、`model` に `generator`、`mrd`、`cqt` の PyTorch `state_dict` を、`training` に両 optimizer、両 scheduler、乱数状態を格納する。データ版と学習分割は状態に、エポック、次の発話位置、更新数は `progress` に記録する。エポック途中では使用中の発話 ID の順列を `training.epoch_order` に保持する。エポック境界の `epoch_order` は `null` とする。状態付き `wave_crop` を使う場合は、部品が `export_state` で返した値を `training.transform_states` に保存し、続行時に `import_state` で復元する。部品は保存形式に収まる状態を出力し、対応する状態を読み込める必要がある。Parakeet は固定リビジョンの外部重みとして読み込む。
 
-optimizer 更新後にモデルと AdamW の状態を確認し、エポック末尾の scheduler 適用後に学習率を確認する。保存と復元の両方でモデルと学習状態の有限性、AdamW moment の形状、optimizer と scheduler の学習率の整合を調べる。異常が生じた学習は失敗とし、確定済みの有効な保存点は保持する。
+optimizer 更新後にモデルと AdamW の状態を確認し、エポック末尾の scheduler 適用後に学習率を確認する。保存と復元の両方でモデルと学習状態の有限性、AdamW moment の形状、二次モーメントの非負性、更新回数が非負整数であること、optimizer と scheduler の学習率の整合を調べる。新しい保存点は AdamW の状態番号に対応するパラメータ名を持ち、復元はその名前を使う。パラメータ名の記録を持たない従来の保存点で続行する場合は、作成時と同じパラメータの登録順を持つ実装を使う。異常が生じた学習は失敗とし、確定済みの有効な保存点は保持する。
 
 各エポックの終わりに保存点を作り、`validation` があればその保存点を入力にして WER を測定する。`selection_metric: wer` のときはその実行の保持中の採点済み候補から最小値を選び、`checkpoint_selection` ログに保存点と評価の ID を記録する。途中のエポックで終わるなど該当候補が0件なら、学習は最終状態を保存し、そのログに理由を記録する。後段の評価を予定していた場合はスキップとなる。得点のない保存点も継続に使える。`selection_metric: null` では最終保存点を後段の評価に渡す。
 
-学習後に評価を行う場合は設定の `plan` を `train_then_evaluate` にし、`trainer` の設定に `evaluators: [validation]` など呼ぶ評価部品名を順番に指定する。`plan: train` では `evaluators` を省略する。評価だけを実行するときは `plan: evaluate` と `evaluation_input: {input_kind: checkpoint, input_checkpoint_id: 1}` を指定し、実際の保存点 ID に差し替える。後段と単独の WER 評価は既定で順序整数 0 を使う。一つの実行で複数の WER 評価部品を呼ぶときは、部品ごとに異なる 0 以下の `ordinal` を指定できる。
+学習後に評価を行う場合は設定の `plan` を `train_then_evaluate` にし、`trainer` の設定に `evaluators: [validation]` など呼ぶ評価部品名を順番に指定する。`plan: train` では `evaluators` を省略する。評価だけを実行するときは `plan: evaluate` と `evaluation_input: {input_kind: checkpoint, input_checkpoint_id: 1}` を指定し、実際の保存点 ID に差し替える。後段と単独の WER 評価は既定で順序整数 0 を使う。一つの実行で複数の WER 評価部品を呼ぶときは、独立した評価ごとに異なる `ordinal` を指定する。内部検証の順序整数は、後段の評価部品が持つ順序整数を避けて割り当てる。エポック末尾の保存点は検証開始前に確定する。検証の完了は呼び出しと集計の履歴で確認できる。中断した検証をやり直す場合は、その保存点を評価だけの実行に指定できる。
 
 継続するときは保存点を作った実行の ID を `origin_run_id`、保存点 ID を `link_checkpoint_id` に渡し、`link_kind: continuation` を指定する。同じデータ版と分割でモデル、optimizer、scheduler、乱数、進捗を復元する。エポック途中から続けるときは、保存した順列の次の発話位置から消費する。Trainer の `seed` を変更したときは、次に開始するエポックの順序から反映する。crop は `wave_crop` の設定、発話 ID、エポックに従う。使用位置は続行した実行の1から記録する。
 
-Trainer の `settings.resume_lr` で続行時の学習率を選ぶ。`restore`（既定）では保存した AdamW の現在学習率と scheduler の減衰係数 `gamma` を復元する。`override` では AdamW の moment と更新回数、scheduler のエポック進捗を復元し、続行の最初の更新から設定の `learning_rate` と `gamma` を両 optimizer に適用する。エポックの終了時に、その時点の学習率へ選んだ `gamma` を乗じる。復元直後の値と選択を `training_conditions` に、各更新に使う値を `training_progress-<step>` の `optimizer_settings` に記録する。
+Trainer の `settings.resume_lr` で続行時の学習率を選ぶ。`restore`（既定）では保存した AdamW の現在学習率と scheduler の減衰係数 `gamma` を復元する。`override` では AdamW の moment と更新回数、scheduler のエポック進捗を復元し、続行の最初の更新から設定の `learning_rate` と `gamma` を両 optimizer に適用する。エポックの終了時に、その時点の学習率へ選んだ `gamma` を乗じる。復元直後の値と選択を `training_conditions` に、各更新に使う値を `training_progress-<step>` の `optimizer_settings` に記録する。続行時の `training_conditions.optimizer_parameter_matching` は、各 optimizer のパラメータグループを名前で対応付けた場合に `name`、登録順を使った場合に `position` を記録する。
 
 重みから学習を初期化するときは `link_kind: initialization` と、保存点 ID と `component_name: model` を持つ `initialization_inputs` 一件を指定する。例えば保存点 12 は `initialization_inputs: [{checkpoint_id: 12, component_name: model}]` で指定できる。optimizer、scheduler、乱数、進捗は初期値から始める。 [継続・初期化の結合試験](../../../tests/methods/test_speech_store.py)
 

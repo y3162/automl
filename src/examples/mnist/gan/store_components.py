@@ -8,8 +8,12 @@ import numpy as np
 from automl import runtime
 from automl.experiment.state import json_bytes
 
-from ..store_components import final_evaluators, read_checkpoint, restore_models, save_checkpoint, starting_state
-from .experiment import AdversarialEvaluation, AdversarialTrainer, _sample_grid, adversarial_update, mean_image_mae
+from ..store_components import (
+    checkpoint_dataset_version, final_evaluators, read_checkpoint, restore_models, save_checkpoint, starting_state,
+)
+from .experiment import (
+    AdversarialEvaluation, AdversarialTrainer, _measure_pair, _sample_grid, adversarial_update, mean_image_mae,
+)
 from .model import Discriminator, Generator
 
 
@@ -28,6 +32,10 @@ class StoreAdversarialTrainer(AdversarialTrainer):
         self.final_evaluators = final_evaluators(settings)
         values = {name: value for name, value in settings.items() if name != "final_evaluators"}
         super().__init__(**AdversarialTrainer.resolve_settings(values, Path.cwd()))
+
+    def validate_resume(self, training_state, progress):
+        super().validate_resume(training_state, progress)
+        checkpoint_dataset_version(training_state)
 
     def run(self, components):
         generator, discriminator = components["generator"], components["discriminator"]
@@ -113,7 +121,8 @@ class StoreAdversarialEvaluation(AdversarialEvaluation):
         state = read_checkpoint(incoming["input_checkpoint_id"])
         restore_models({"generator": generator, "discriminator": discriminator}, state)
         evaluation_id = runtime.record_evaluation(self.ordinal)
-        with components["dataset"].open(state["training"]["dataset_version"]) as (version_id, dataset):
+        source_version = checkpoint_dataset_version(state["training"])
+        with components["dataset"].open(source_version) as (version_id, dataset):
             self.measure(evaluation_id, version_id, dataset, generator, discriminator)
 
     def measure(self, evaluation_id, version_id, dataset, generator, discriminator):
@@ -124,10 +133,9 @@ class StoreAdversarialEvaluation(AdversarialEvaluation):
             if runtime.stop_requested():
                 raise runtime.Interrupted("GAN evaluation stopped between samples")
             noise = rng.standard_normal((1, generator.latent_dim), dtype=np.float32)
-            fake = generator.generate(noise)
-            real_logit = discriminator.logits(sample.data.reshape(1, 784)).item()
-            fake_logit = discriminator.logits(fake).item()
-            loss = float((np.logaddexp(0, -real_logit) + np.logaddexp(0, fake_logit)) / 2)
+            fake, real_logit, fake_logit, loss = _measure_pair(
+                generator, discriminator, sample.data.reshape(1, 784), noise,
+            )
             runtime.record_measurement(evaluation_id, version_id, sample.sample_id, {
                 "generation_seed": self.seed, "generation_index": index,
                 "real_logit": real_logit, "generated_logit": fake_logit, "loss": loss,

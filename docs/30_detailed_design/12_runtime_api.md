@@ -2,7 +2,9 @@
 
 ## 子プロセス
 
-子プロセスは、設定 JSON を単一の引数として `Class(settings)` で全部品を名前の昇順に生成する。子からの記録、`read`、`link`、`evaluation_input`、`stop_requested` は `automl.runtime` に置き、要求行を作らない。`read` は呼び出し元の `read` と同じ対象と結果を、`request_id` 無しで書き手に尋ねる。`evaluation_input()` は評価段階のあいだだけ、段階に確定した評価入力の参照フィールドを返す。学習段階で呼べば `invalid_request` である。`stop_requested()` は、子が書き手から停止通知を受けたあとは `True`、受け取るまでは `False` を返す。停止を確認した手順は、必要な記録を確定してから `automl.runtime.Interrupted` で中断を知らせる。同じキーと内容の再送は同じ結果、違う内容は `invalid_request` である。
+子プロセスは、設定 JSON を単一の引数として `Class(settings)` で全部品を名前の昇順に生成する。子からの記録、`read`、`link`、`evaluation_input`、`stop_requested` は `automl.runtime` に置き、要求行を作らない。`read` は呼び出し元の `read` と同じ対象と結果を、`request_id` 無しで書き手に尋ねる。`evaluation_input()` は評価段階のあいだだけ、段階に確定した評価入力の参照フィールドを返す。学習段階で呼べば `invalid_request` である。`stop_requested()` は、子が書き手から停止通知を受けたあとは `True`、受け取るまでは `False` を返す。停止を確認した手順は、必要な記録を確定してから `automl.runtime.Interrupted` で中断を知らせる。
+
+同じキーと内容の再送では、保持中のバイト列がある場合に照合した上で同じ結果を返す。保持中の実体が欠損または破損していれば `invalid_store` を返す。状態を正規に削除した保存点は保存時のダイジェストで照合し、状態を再作成せず同じ ID を返す。違う内容は `invalid_request` である。
 
 `link()` は続きの場合は `link_kind` と `link_checkpoint_id`、初期化の場合は `link_kind` と `initialization_inputs` を返す。初期化入力の要素は、受け側の `component_name` と `checkpoint_id` を持つ。続きや初期化を指定しなかった実行では `None` を返す。
 
@@ -33,6 +35,10 @@
 子は `runtime.call_evaluator(component_name, procedure, /, *args, **kwargs)` で、評価段階の各手順を呼ぶ。Trainer は内部検証を実施するときも同じ関数を使う。`component_name` は構成された評価手順の名前であり、学習中に Trainer 自身が検証手順を実装する場合はその Trainer の名前を使える。
 
 書き手は、同期呼び出し `procedure(*args, **kwargs)` の直前に開始を確定する。戻り値が得られた場合は正常復帰を記録した上でその値を返し、例外で戻った場合は例外を記録した上で再送出する。開始は関数本体に入る前に記録するため、開始だけが確定した呼び出しの完了は `unconfirmed` となる。実行や段階の終端は、その呼び出しの結果を補完する根拠にしない。
+
+評価段階では、選択した `evaluate` を同期の手順として呼ぶ。実際に呼ぶ関数がコルーチン関数、ジェネレーター関数、非同期ジェネレーター関数の場合は、呼び出しの開始前に評価段階を `failed` にし、手順名を理由に記録して評価段階を終了する。呼び出し可能なオブジェクトでは `__call__` を同じ規則で扱う。同期の手順は、評価に必要な計算と結果の登録を呼び出しの中で完了させる。
+
+呼び出しの例外メッセージと段階の例外理由は UTF-8 の文字列で記録する。UTF-8 で表せないコードポイントはエスケープ表記を用い、例外の文字列化が失敗した場合は `<exception message unavailable>` を記録する。
 
 書き手は、呼び出し内で確定した測定、集計、名前付き出力に `evaluation_call_id` を記録する。登録には、現在の実行と段階の開始済みで結果の未確定な呼び出しを使う。別のスレッドで登録する場合は `contextvars.copy_context()` で呼び出しのコンテキストを明示的に引き継ぎ、手順から戻る前に登録の完了を待つ。同じ評価を複数の呼び出しで共有できる。同じキーと内容の再送では最初の登録元が残る。 [呼び出しの公開履歴](10_evaluation_history_api.md#評価結果をたどる)
 

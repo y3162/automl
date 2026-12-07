@@ -1,5 +1,6 @@
 """Write data versions, usage, checkpoints, and logs under the writer's transaction."""
 
+from .database import blob_digest
 from .records import read_payload, start_arguments
 from .values import (
     Error,
@@ -187,10 +188,14 @@ def register_version(database, db, run_id, component_name, version):
         for content in blobs.values():
             database.put_blob(db, content)
 
-    return register_prepared_version(db, run_id, component_name, payload, publish)
+    def verify_reused():
+        for digest in blobs:
+            database.require_blob(db, digest)
+
+    return register_prepared_version(db, run_id, component_name, payload, publish, verify_reused=verify_reused)
 
 
-def register_prepared_version(db, run_id, component_name, payload, publish, *, verify_reused=False):
+def register_prepared_version(db, run_id, component_name, payload, publish, *, verify_reused):
     """Compare or insert a normalized version and publish prepared bytes as needed."""
     nonempty(component_name, "Data component name")
     component = db.execute(
@@ -210,8 +215,7 @@ def register_prepared_version(db, run_id, component_name, payload, publish, *, v
             del previous[field]
         if json_text(previous) != json_text(payload):
             raise invalid(f"Version {version_id!r} already has different content.")
-        if verify_reused:
-            publish()
+        verify_reused()
         return version_id
 
     _check_version_references(db, payload)
@@ -269,11 +273,11 @@ def record_usage(_database, db, run_id, process, position, version_id, sample_id
     )
 
 
-def record_checkpoint(database, db, run_id, ordinal, progress, state, extents):
+def record_checkpoint(database, db, run_id, ordinal, progress, state, extents, *, observed_blobs=None):
     """Record state and the trainer's corresponding inclusive usage boundaries."""
     ordinal = integer(ordinal, "Checkpoint ordinal")
     progress = json_text(progress)
-    digest = digest_bytes(state, "Checkpoint state")
+    digest = blob_digest(state, "Checkpoint state")
     ends = {}
     for extent in _array(extents, "Checkpoint extents"):
         object_fields(extent, "Checkpoint extent", required=("process", "end_position"))
@@ -285,7 +289,7 @@ def record_checkpoint(database, db, run_id, ordinal, progress, state, extents):
     ordered_ends = sorted(ends.items())
 
     existing = db.execute(
-        "SELECT id, progress, original_state_digest FROM checkpoints WHERE run_id = ? AND ordinal = ?",
+        "SELECT id, progress, original_state_digest, state_digest FROM checkpoints WHERE run_id = ? AND ordinal = ?",
         (run_id, ordinal)
     ).fetchone()
     if existing is not None:
@@ -297,6 +301,10 @@ def record_checkpoint(database, db, run_id, ordinal, progress, state, extents):
             progress, digest, ordered_ends
         ):
             raise invalid(f"Checkpoint ordinal {ordinal} already has different content.")
+        if existing["state_digest"] is not None:
+            if existing["state_digest"] != digest:
+                raise Error("invalid_store", "The retained checkpoint digest disagrees with its original digest.")
+            database.require_blob(db, digest, observed_blobs=observed_blobs)
         return existing["id"]
 
     for process, end in ordered_ends:
@@ -306,7 +314,7 @@ def record_checkpoint(database, db, run_id, ordinal, progress, state, extents):
         ).fetchone()[0]
         if count != end:
             raise invalid(f"Checkpoint extent for process {process} requires usage through position {end}.")
-    database.put_blob(db, state)
+    database.put_blob(db, state, observed_blobs=observed_blobs)
     checkpoint_id = db.execute(
         "INSERT INTO checkpoints (run_id, ordinal, original_state_digest, state_digest, progress) "
         "VALUES (?, ?, ?, ?, ?)", (run_id, ordinal, digest, digest, progress)
@@ -318,17 +326,18 @@ def record_checkpoint(database, db, run_id, ordinal, progress, state, extents):
     return checkpoint_id
 
 
-def record_log(database, db, run_id, name, content, *, reserved=False):
+def record_log(database, db, run_id, name, content, *, reserved=False, observed_blobs=None):
     nonempty(name, "Log name")
     if name in RESERVED_LOGS and not reserved:
         raise invalid(f"Log name {name!r} is reserved for the writer.")
-    digest = digest_bytes(content, "Log content")
+    digest = blob_digest(content, "Log content")
     existing = db.execute("SELECT id, digest FROM logs WHERE run_id = ? AND name = ?", (run_id, name)).fetchone()
     if existing is not None:
         if existing["digest"] != digest:
             raise invalid(f"Log {name!r} already has different content.")
+        database.require_blob(db, digest, observed_blobs=observed_blobs)
         return existing["id"]
-    database.put_blob(db, content)
+    database.put_blob(db, content, observed_blobs=observed_blobs)
     return db.execute(
         "INSERT INTO logs (run_id, name, digest) VALUES (?, ?, ?)", (run_id, name, digest)
     ).lastrowid

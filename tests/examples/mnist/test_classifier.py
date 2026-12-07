@@ -45,6 +45,18 @@ def test_softmax_learns_digit_labels_and_restores_parameters(tmp_path):
         restored.update(features.data, labels + 1, 1.0)
 
 
+@pytest.mark.parametrize("target_logit", [0, -2e38])
+def test_softmax_keeps_finite_large_logit_loss(target_logit):
+    model = SoftmaxClassifier()
+    model.parameters["bias"][:2] = [target_logit, 2e38]
+    bias = model.parameters["bias"]
+    expected = float(bias[1]) - float(bias[0])
+    loss = model.update(np.zeros((2, 784), dtype=np.float32), [0, 0], 0.25)
+    assert np.isfinite([expected, loss]).all()
+    assert loss == pytest.approx(expected, abs=0, rel=1e-12)
+    assert all(weights.dtype == np.float32 for weights in model.parameters.values())
+
+
 def test_mlp_minibatch_gradients_match_cross_entropy(tmp_path):
     features = np.zeros((3, 784), dtype=np.float32)
     features[:, 0] = [1.0, -0.5, 0.75]

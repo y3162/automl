@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from shutil import rmtree
@@ -12,6 +13,7 @@ from automl.experiment.database import Database
 from automl.experiment.facts import record_checkpoint, record_log, record_usage, register_version
 from automl.experiment.records import read_payload, result_blobs
 from automl.experiment.values import Error, digest_bytes, json_text
+from automl.experiment.writer import _dispatch
 from automl.paths import store_work_directory
 
 
@@ -480,3 +482,92 @@ def test_log_retry_matches_content_and_same_name_can_exist_in_another_run(store_
     assert error.value.code == "invalid_request"
     log, blobs = _read(database, "log", log_id=first)
     assert (log["name"], log["digest"], blobs) == ("手順", digest_bytes(b"trace"), {digest_bytes(b"trace"): b"trace"})
+
+
+@pytest.mark.parametrize("operation", ["log", "version"])
+@pytest.mark.parametrize("replacement", [None, b"corrupt"])
+def test_retry_checks_retained_bytes(store_run, operation, replacement):
+    database, run = store_run
+    content = b"keep this content"
+
+    def record(db):
+        if operation == "log":
+            return record_log(database, db, run, "trace", content)
+        version = _bytes(samples=[_sample(content=content)])
+        return register_version(database, db, run, "data", version)
+
+    with database.transaction(write=True) as db:
+        record(db)
+    target = database.blobs / digest_bytes(content)
+    if replacement is None:
+        target.unlink()
+    else:
+        target.write_bytes(replacement)
+
+    with pytest.raises(Error) as raised, database.transaction(write=True) as db:
+        record(db)
+    assert raised.value.code == "invalid_store"
+    if replacement is None:
+        assert not target.exists()
+    else:
+        assert target.read_bytes() == replacement
+
+
+def _running_train_stage(database, run):
+    with database.transaction(write=True) as db:
+        db.execute("INSERT INTO stages (run_id, kind, state) VALUES (?, 'train', 'running')", (run,))
+
+
+def test_byte_version_replay_observes_all_retained_digests_in_one_pass(store_run, monkeypatch):
+    database, run = store_run
+    _running_train_stage(database, run)
+    contents = [b"first", b"second", b"third", b"fourth", b"fifth", b"first"]
+    version = _bytes(samples=[_sample(str(i), content=content) for i, content in enumerate(contents)])
+    with database.transaction(write=True) as db:
+        version_id = register_version(database, db, run, "data", version)
+
+    observations, attempts = [], []
+    observe = database.observe_blob
+    transaction = database.transaction
+
+    def count_observation(digest):
+        observations.append(digest)
+        return observe(digest)
+
+    def count_transaction(write=False, **kwargs):
+        if write:
+            attempts.append(write)
+        return transaction(write=write, **kwargs)
+
+    def unexpected_preparation(*args, **kwargs):
+        pytest.fail("Identical retained bytes should not need temporary files.")
+
+    monkeypatch.setattr(database, "observe_blob", count_observation)
+    monkeypatch.setattr(database, "transaction", count_transaction)
+    monkeypatch.setattr(database, "prepare_blob", unexpected_preparation)
+    actual = _dispatch(database, run, None, "register_version", {"component_name": "data", "version": version})
+    assert actual == version_id
+    assert sorted(observations) == sorted({digest_bytes(content) for content in contents})
+    assert 1 <= len(attempts) <= 2
+
+
+def test_preparation_cleanup_failure_rolls_back_checkpoint_record(store_run, monkeypatch):
+    database, run = store_run
+    _running_train_stage(database, run)
+    prepare = database.prepare_blob
+
+    @contextmanager
+    def fail_cleanup(*args, **kwargs):
+        with prepare(*args, **kwargs) as staged:
+            yield staged
+        raise OSError("test preparation cleanup failure")
+
+    request = {"ordinal": 1, "progress": {}, "state": b"new state", "extents": []}
+    with monkeypatch.context() as fault:
+        fault.setattr(database, "prepare_blob", fail_cleanup)
+        with pytest.raises(Error, match="preparation cleanup failure") as raised:
+            _dispatch(database, run, None, "record_checkpoint", request)
+        assert raised.value.code == "invalid_store"
+        assert _read(database, "checkpoints", run_id=run) == ({"checkpoints": []}, {})
+    checkpoint_id = _dispatch(database, run, None, "record_checkpoint", request)
+    assert _read(database, "checkpoint", checkpoint_id=checkpoint_id)[1] == {digest_bytes(b"new state"): b"new state"}

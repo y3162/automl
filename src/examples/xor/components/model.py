@@ -41,9 +41,11 @@ class _BinaryClassifier(Model):
         with np.errstate(over="ignore", invalid="ignore", under="ignore"):
             logits, hidden = self._forward(inputs)
             _finite(logits, "logits")
-            loss = _finite(np.logaddexp(0.0, np.where(targets, -logits, logits)).mean(), "loss")
-            probabilities = np.exp(-np.logaddexp(0.0, -logits))
-            delta = (probabilities - targets) / len(inputs)
+            signed_logits = np.where(targets, -logits, logits)
+            loss = _finite(np.logaddexp(0.0, signed_logits).mean(), "loss")
+            # Differentiate the same signed softplus without subtracting from a rounded probability.
+            residual = np.exp(-np.logaddexp(0.0, -signed_logits))
+            delta = np.where(targets, -residual, residual) / len(inputs)
             updates = {
                 name: _finite(self.parameters[name] - rate * gradient, f"updated parameter {name}")
                 for name, gradient in self._gradients(inputs, hidden, delta).items()

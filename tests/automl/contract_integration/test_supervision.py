@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -9,9 +10,188 @@ from threading import Barrier
 
 import pytest
 
-from automl.experiment import Error
+from automl.experiment import Error, source
+from automl.experiment.database import Database
 
 from .support import component, evaluator, inputs, process_is_live, rejected, training
+
+
+_CAPTURE_GATE = """
+import sys
+import time
+from pathlib import Path
+from automl.experiment import lifecycle, writer
+
+control = Path(sys.argv[1])
+capture = lifecycle.captured_logs
+
+def gated_capture(directory_fd):
+    (control / "capture.entered").touch()
+    deadline = time.monotonic() + 20
+    while not (control / "capture.release").exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Capture gate did not open")
+        time.sleep(.02)
+    return capture(directory_fd)
+
+lifecycle.captured_logs = writer.captured_logs = gated_capture
+"""
+
+
+def _capture_entered(workspace):
+    deadline = time.monotonic() + 15
+    while not (workspace.control / "capture.entered").exists():
+        assert time.monotonic() < deadline, "The process did not reach capture preparation"
+        time.sleep(.02)
+
+
+def _cli(workspace, *args):
+    return [sys.executable, "-m", "automl", "--store", str(workspace.directory), *map(str, args)]
+
+
+def _wait_for_captured_logs(child, logs):
+    directory = Path(child["cwd"]).parent
+    deadline = time.monotonic() + 10
+    while any(not (directory / name).exists() or (directory / name).read_bytes() != content
+              for name, content in logs.items()):
+        assert time.monotonic() < deadline, "The writer did not capture the logs"
+        time.sleep(.02)
+
+
+def _instrument_writer(monkeypatch, script, *arguments):
+    process_command = source.process_command
+
+    def instrumented(module, *args):
+        command = process_command(module, *args)
+        if module == "automl.experiment.writer":
+            invoke = """
+from automl.experiment import writer
+store, run_id, launch_id, ready_fd = sys.argv[-4:]
+writer.main(store, int(run_id), launch_id, int(ready_fd))
+"""
+            return [*command[:4], "-c", script + invoke, *map(str, arguments), *map(str, args)]
+        return command
+
+    monkeypatch.setattr(source, "process_command", instrumented)
+
+
+def test_stop_commits_while_writer_prepares_terminal_logs(workspace, monkeypatch):
+    _instrument_writer(monkeypatch, _CAPTURE_GATE, workspace.control)
+    run = workspace.start(request_id="launch")
+    try:
+        _capture_entered(workspace)
+        before = workspace.reader.status(run_id=run).payload
+        assert before["state"] == "running"
+        assert before["stages"] == [{"kind": "train", "state": "succeeded"}]
+        assert workspace.reader.read(record="logs", run_id=run).payload == {"logs": []}
+
+        stopped = subprocess.run(
+            _cli(workspace, "stop", "--request-id", "stop-before-terminal", "--run-id", run),
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        assert json.loads(stopped.stdout) == {"run_id": run}
+    finally:
+        workspace.release("capture")
+
+    final = workspace.wait(run, state="interrupted")
+    assert final["stop_request_id"] == "stop-before-terminal"
+    assert final["stages"] == before["stages"]
+    assert workspace.log(run, "stdout") == b"training checkpoint recorded\n"
+    assert workspace.log(run, "stderr") == b"trainer diagnostic\n"
+
+
+def test_recovery_rechecks_receipt_and_preserves_protection_during_log_preparation(workspace):
+    origin = workspace.start()
+    workspace.wait(origin)
+    checkpoint = workspace.checkpoint(origin)
+    run = workspace.start(
+        components=training({"gate": "train"}), link_kind="continuation",
+        origin_run_id=origin, link_checkpoint_id=checkpoint,
+    )
+    child = workspace.entered("train", run_id=run)
+    _wait_for_captured_logs(child, {"stdout": b"training checkpoint recorded\n", "stderr": b"trainer diagnostic\n"})
+    os.kill(child["ppid"], signal.SIGKILL)
+    deadline = time.monotonic() + 10
+    while any(process_is_live(child[key]) for key in ("pid", "ppid")):
+        assert time.monotonic() < deadline, "The writer or its child survived"
+        time.sleep(.02)
+
+    arguments = ["--store", str(workspace.directory), "status", "--request-id", "competing", "--run-id", str(run)]
+    invoke = """
+from automl.cli import main
+sys.exit(main(sys.argv[2:]))
+"""
+    command = [sys.executable, "-c", _CAPTURE_GATE + invoke, str(workspace.control), *arguments]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            _capture_entered(workspace)
+            winner = subprocess.run(
+                _cli(workspace, "status", "--request-id", "competing", "--run-id", origin),
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+            assert json.loads(winner.stdout)["state"] == "succeeded"
+            blocked = subprocess.run(
+                _cli(workspace, "delete-checkpoint-state", "--request-id", "remove", "--checkpoint-id", checkpoint),
+                capture_output=True, text=True, timeout=10,
+            )
+            assert blocked.returncode == 1
+            assert json.loads(blocked.stderr)["code"] == "invalid_request"
+            assert workspace.reader.read(record="checkpoint", checkpoint_id=checkpoint).payload["state_digest"]
+            assert workspace.reader.status(run_id=run).payload["state"] == "running"
+        finally:
+            workspace.release("capture")
+        output, error = process.communicate(timeout=15)
+    assert process.returncode == 1, (output, error)
+    assert json.loads(error)["code"] == "request_conflict"
+    assert workspace.reader.status(run_id=run).payload["state"] == "running"
+
+    assert workspace.store.status(run_id=run, request_id="reconcile").payload["state"] == "interrupted"
+    assert workspace.log(run, "stdout") == b"training checkpoint recorded\n"
+    assert workspace.log(run, "stderr") == b"trainer diagnostic\n"
+    assert workspace.store.delete_checkpoint_state(
+        checkpoint_id=checkpoint, request_id="remove",
+    ).payload == {"checkpoint_id": checkpoint}
+
+
+def test_finalization_reuses_retained_logs_when_staging_is_unavailable(workspace, monkeypatch):
+    origin = workspace.start()
+    workspace.wait(origin)
+    logs = {name: workspace.log(origin, name) for name in ("stdout", "stderr")}
+    script = """
+import errno
+import sys
+from automl.experiment.database import Database
+
+prepare = Database.prepare_blob
+retained = {bytes.fromhex(data) for data in sys.argv[1:-4]}
+
+def fail_preparation(database, content, **kwargs):
+    if content in retained:
+        raise OSError(errno.ENOSPC, "injected staging failure for a retained log")
+    return prepare(database, content, **kwargs)
+
+Database.prepare_blob = fail_preparation
+"""
+    _instrument_writer(monkeypatch, script, *(content.hex() for content in logs.values()))
+    normal = workspace.start()
+    workspace.wait(normal)
+    assert {name: workspace.log(normal, name) for name in logs} == logs
+
+    lost = workspace.start(components=training({"gate": "train"}))
+    child = workspace.entered("train", run_id=lost)
+    _wait_for_captured_logs(child, logs)
+    os.kill(child["ppid"], signal.SIGKILL)
+    deadline = time.monotonic() + 10
+    while any(process_is_live(child[key]) for key in ("pid", "ppid")):
+        assert time.monotonic() < deadline, "The writer or its child survived"
+        time.sleep(.02)
+
+    def fail_preparation(database, content, **kwargs):
+        raise OSError("injected staging failure during recovery")
+
+    monkeypatch.setattr(Database, "prepare_blob", fail_preparation)
+    assert workspace.store.status(run_id=lost, request_id="reconcile").payload["state"] == "interrupted"
+    assert {name: workspace.log(lost, name) for name in logs} == logs
 
 
 def test_writer_and_child_outlive_the_accepting_process(workspace):
