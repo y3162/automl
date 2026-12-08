@@ -17,7 +17,26 @@ def affine(inputs, weight, bias):
 class ArrayModel(Model):
     parameters: dict[str, np.ndarray]
 
+    def _apply_gradients(self, gradients, rate):
+        updates = {}
+        for name, gradient in gradients.items():
+            parameter = self.parameters[name]
+            with np.errstate(over="ignore", invalid="ignore"):
+                updated = (parameter - rate * gradient).astype(parameter.dtype, copy=False)
+                if not np.isfinite(updated).all():
+                    # The rate, the product or the subtraction can overflow
+                    # the working dtype even when the updated value fits.
+                    updated = (parameter - np.float64(rate) * gradient).astype(parameter.dtype, copy=False)
+                    if not np.isfinite(updated).all():
+                        raise ValueError(f"non-finite updated parameter {name} in {type(self).__name__}")
+            updates[name] = updated
+        for name, updated in updates.items():
+            self.parameters[name][...] = updated
+
     def state_dict(self) -> bytes:
+        for name, value in self.parameters.items():
+            if not np.isfinite(value).all():
+                raise ValueError(f"non-finite value in {name}")
         stream = BytesIO()
         np.savez(stream, **self.parameters)
         return stream.getvalue()

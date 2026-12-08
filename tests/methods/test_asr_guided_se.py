@@ -192,6 +192,95 @@ def test_reference_gan_update_with_accumulation():
         torch.set_num_threads(threads)
 
 
+@pytest.fixture
+def adamw_checkpoint_validation():
+    model = SimpleNamespace(generator=torch.nn.Linear(2, 2), mrd=torch.nn.Linear(2, 2), cqt=torch.nn.Linear(2, 2))
+    update = GANUpdate(model, prepare_recognizers=False)
+    for optimizer in (update.optim_g, update.optim_d):
+        for group in optimizer.param_groups:
+            for parameter in group["params"]:
+                parameter.grad = torch.ones_like(parameter)
+        optimizer.step()
+    state = {**update.training_state(torch.device("cpu")), "epoch_order": None}
+    trainer = GuidedSEMambaPPTrainer(device="cpu", resume_optimizer_matching="allow_legacy_position")
+
+    def validate():
+        trainer.validate_restored_checkpoint(
+            {"model": model}, save_tensors(state), {"step": 1, "epoch": 0, "offset": 0},
+        )
+
+    return state, validate
+
+
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("param_names", "weight", "saved parameter names"),
+    ("param_names", ["weight", "weight"], "saved parameter names"),
+    ("param_names", ["weight", "different_bias"], "saved parameter names"),
+    ("params", [False, 1], "state IDs must be unique nonnegative integers"),
+    ("eps", -3., "eps must be finite and nonnegative"),
+    ("weight_decay", -.01, "weight_decay must be finite and nonnegative"),
+    ("betas", (.8, 1.), "betas must be finite"),
+    ("maximize", "false", "maximize must be a boolean"),
+    ("foreach", 1, "foreach must be a boolean or null"),
+    ("amsgrad", True, "max_exp_avg_sq shape"),
+])
+def test_optimizer_rejects_invalid_named_group_with_legacy_permission(adamw_checkpoint_validation, field, value, reason):
+    state, validate = adamw_checkpoint_validation
+    state["optim_g"]["param_groups"][0][field] = value
+    with pytest.raises(ValueError, match=reason):
+        validate()
+
+
+def test_optimizer_validates_positional_slots_before_pytorch_casts_them(adamw_checkpoint_validation):
+    state, validate = adamw_checkpoint_validation
+    saved = state["optim_g"]
+    group = saved["param_groups"][0]
+    del group["param_names"]
+    index = group["params"][0]
+    moments = saved["state"].pop(index)
+    saved["state"][float(index)] = moments
+    with pytest.raises(ValueError, match="unknown parameter ID"):
+        validate()
+    saved["state"].pop(float(index))
+    saved["state"][index] = moments
+
+    moments["step"] = True
+    with pytest.raises(ValueError, match="step must be a finite nonnegative integer"):
+        validate()
+    moments["step"] = 1  # Old AdamW saved this counter as a Python integer.
+    validate()
+
+    moments["exp_avg_sq"] = moments["exp_avg_sq"].double().fill_(-1e-300)
+    with pytest.raises(ValueError, match="exp_avg_sq must be nonnegative"):
+        validate()
+
+
+@pytest.mark.parametrize("name", ["optim_g", "optim_d"])
+def test_speech_continuation_requires_optimizer_history_after_an_update(adamw_checkpoint_validation, name):
+    state, validate = adamw_checkpoint_validation
+    slots = state[name]["state"]
+    slots.pop(next(iter(slots)))
+    validate()  # A parameter that never received a gradient need not have a slot.
+    slots.clear()
+    with pytest.raises(ValueError, match=f"{name} has no saved AdamW history"):
+        validate()
+
+
+@pytest.mark.parametrize("damage", ["word", "position", "gaussian_flag"])
+def test_optimizer_validation_rejects_coerced_numpy_rng(adamw_checkpoint_validation, damage):
+    state, validate = adamw_checkpoint_validation
+    algorithm, words, position, has_gauss, cached_gauss = state["numpy"]
+    if damage == "word":
+        words[1] = 48.75
+    elif damage == "position":
+        position = 1.5
+    else:
+        has_gauss = 2
+    state["numpy"] = (algorithm, words, position, has_gauss, cached_gauss)
+    with pytest.raises(ValueError, match="Invalid NumPy MT19937 state"):
+        validate()
+
+
 def test_errors_are_local_to_clean_token_times_and_content():
     clean = [dict(token_id=7, start_offset=0, end_offset=2), dict(token_id=9, start_offset=2, end_offset=4)]
     hypothesis = [dict(token_id=7, start_offset=0, end_offset=1)]

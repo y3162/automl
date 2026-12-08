@@ -5,6 +5,7 @@ import math
 import shutil
 import time
 from copy import deepcopy
+from decimal import Decimal, localcontext
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -18,7 +19,7 @@ import pytest
 from automl.dataset.catalog import json_bytes
 from automl.experiment import Store, load_start_config
 from automl.experiment.state import decode_states
-from examples.xor.components.model import ProductLogistic
+from examples.xor.components.model import ProductLogistic, TinyMLP
 
 
 PROJECT = Path(__file__).resolve().parents[3]
@@ -414,6 +415,152 @@ class PauseInSecondBatch(Identity):
     assert reader.read(record="checkpoints", run_id=run).payload["checkpoints"] == []
 
 
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_xor_finite_loss_survives_batch_and_round_aggregation(store_project, batch_size):
+    store, project = store_project
+    config = _train_config(_config())
+    config["components"] = [item for item in config["components"] if item["role"] != "evaluator"]
+    _component(config, "trainer")["settings"].update(rounds=1, save_every=1, batch_size=batch_size)
+    _component(config, "dataset")["settings"]["splits"]["train"] = [[0, 0, 0], [0, 0, 0]]
+    expected = 1e308
+    _component(config, "model")["settings"]["bias"] = expected
+
+    run = _start(store, project, config)
+    _wait(store, run)
+    point = _last_point(store, run)
+    cp, state = _checkpoint(store, point["checkpoint_id"])
+    assert math.isfinite(cp["progress"]["loss"]) and cp["progress"]["loss"] == expected
+    assert state["models"]["model"]["bias"] == expected
+    _assert_extent(cp, 2)
+
+
+@pytest.mark.parametrize(("hidden_bias", "output_weight", "target", "rate"), [
+    (-20, 1.0, 0, 1e18),
+    (20, 1.0, 0, 1e18),
+    (-400, 1e308, 1, 1.0),
+    (400, 1e308, 0, 1.0),
+])
+def test_saturated_tiny_mlp_retains_nonzero_hidden_gradient(hidden_bias, output_weight, target, rate):
+    model = TinyMLP(width=1)
+    model.load_state_dict({
+        "hidden_weight": [[0.0], [0.0]],
+        "hidden_bias": [hidden_bias],
+        "output_weight": [output_weight],
+        "output_bias": 0.0,
+    })
+    loss = model.update([[1, 0]], [target], rate)
+    with localcontext() as context:
+        context.prec = 90
+        twice_exponential = Decimal(2 * hidden_bias).exp()
+        hidden = (twice_exponential - 1) / (twice_exponential + 1)
+        sign = 1 - 2 * target
+        weight = Decimal(output_weight)
+        signed_logit = sign * weight * hidden
+        signed_residual = sign / (1 + (-signed_logit).exp())
+        slope = 4 * twice_exponential / (twice_exponential + 1)**2
+        expected = float(-Decimal(rate) * signed_residual * weight * slope)
+    actual = model.state_dict()["hidden_weight"][0][0]
+    assert math.isfinite(loss) and math.isfinite(actual) and math.isfinite(expected)
+    assert math.isclose(actual, expected, rel_tol=1e-14, abs_tol=0.0)
+
+
+def test_xor_continuation_rejects_lossy_shuffle_state(store_project):
+    store, project = store_project
+    (project / "src/rng_fixture.py").write_text("""
+import numpy as np
+
+from automl import runtime
+from automl.experiment.state import encode_states
+
+
+class FractionalShuffle:
+    def __init__(self, settings):
+        pass
+
+    def run(self, components):
+        rng = np.random.default_rng(17).bit_generator.state
+        rng["state"]["state"] = 42.25
+        progress = {"rounds": 1, "validation_scheduled": False}
+        state = encode_states({"model": components["model"].state_dict()}, {"rounds": 1, "rng": rng}, progress)
+        runtime.record_checkpoint(1, progress, state, [])
+""", encoding="utf-8")
+    config = _train_config(_config())
+    fixture = deepcopy(config)
+    _component(fixture, "trainer").update(class_name="rng_fixture.FractionalShuffle", settings={})
+    first = _start(store, project, fixture)
+    _wait(store, first)
+    point = _last_point(store, first)
+
+    later = _start(store, project, config, origin_run_id=first, link_kind="continuation",
+                   link_checkpoint_id=point["checkpoint_id"])
+    status = _wait(store, later, "failed")
+    assert "invalid XOR shuffle generator state" in status["stages"][0]["reason"]
+    assert not _read(store, "checkpoints", run_id=later)["checkpoints"]
+    assert not _read(store, "usages", run_id=later)["usages"]
+
+
+def test_xor_scorer_propagates_component_interruption(store_project):
+    store, project = store_project
+    (project / "src/interrupted_predictor.py").write_text("""
+from automl import runtime
+from examples.xor.store_components.model import ProductLogistic
+
+
+class InterruptedPredictor(ProductLogistic):
+    def predict(self, features):
+        if features[0, 0] == 1:
+            raise runtime.Interrupted("Predictor reached an interruption boundary")
+        return super().predict(features)
+""", encoding="utf-8")
+    config = _config()
+    config["components"] = [item for item in config["components"] if item["name"] != "validation"]
+    _component(config, "trainer")["settings"].update(rounds=1)
+    _component(config, "dataset")["settings"]["splits"]["test"] = [[0, 1, 1], [1, 1, 1], [2, 1, 1]]
+    _component(config, "model")["class_name"] = "interrupted_predictor.InterruptedPredictor"
+    _component(config, "evaluator")["settings"].update(on_error="continue", min_count=1)
+
+    run = _start(store, project, config)
+    # A component's exception without an operator's stop request is a stage failure.
+    status = _wait(store, run, "failed")
+    assert [stage["state"] for stage in status["stages"]] == ["succeeded", "failed"]
+    assert status["stages"][1]["reason"] == "Predictor reached an interruption boundary"
+    evaluation = _evaluation(store, run)
+    assert evaluation["input_checkpoint_id"] == _last_point(store, run)["checkpoint_id"]
+    assert [row["sample_id"] for row in evaluation["measurements"]] == ["test/0"]
+    assert not evaluation["aggregates"] and not evaluation["evaluation_blobs"]
+    call, = _read(store, "evaluation_calls", run_id=run)["evaluation_calls"]
+    assert call["outcome"] == "raised" and call["exception_type"] == "automl.runtime.Interrupted"
+    assert evaluation["measurements"][0]["evaluation_call_id"] == call["evaluation_call_id"]
+
+
+def test_xor_invalid_batch_keeps_only_previous_usage(store_project):
+    store, project = store_project
+    (project / "src/invalid_loss.py").write_text("""
+from examples.xor.store_components.model import ProductLogistic
+
+
+class InvalidLossOnSecondBatch(ProductLogistic):
+    calls = 0
+
+    def update(self, features, labels, rate):
+        self.calls += 1
+        if self.calls == 2:
+            return float("nan")
+        return super().update(features, labels, rate)
+""", encoding="utf-8")
+    config = _train_config(_config())
+    config["components"] = [item for item in config["components"] if item["role"] != "evaluator"]
+    _component(config, "trainer")["settings"].update(rounds=1, save_every=1, batch_size=2)
+    _component(config, "model")["class_name"] = "invalid_loss.InvalidLossOnSecondBatch"
+
+    run = _start(store, project, config)
+    status = _wait(store, run, "failed")
+    assert status["stages"][0]["reason"] == "non-finite XOR training loss at round 1"
+    usages = _read(store, "usages", run_id=run)["usages"]
+    assert [(row["position"], row["conditions"]["batch"]) for row in usages] == [(1, 1), (2, 1)]
+    assert not _read(store, "checkpoints", run_id=run)["checkpoints"]
+
+
 def test_xor_rejects_an_unrestorable_transform_state_before_publication(store_project):
     store, project = store_project
     (project / "src/bad_transform.py").write_text(
@@ -453,7 +600,8 @@ def test_continuation_retains_the_observed_stop_decision_across_runs(store_proje
     _wait(store, origin)
     point = _last_point(store, origin)
     result_id = _evaluation(store, origin, 4)["evaluation_id"]
-    for _ in range(2):
+    evaluated_checkpoint_id = point["checkpoint_id"]
+    for attempt in range(2):
         run = _start(store, project, config, origin_run_id=origin, link_kind="continuation",
                      link_checkpoint_id=point["checkpoint_id"])
         _wait(store, run)
@@ -462,6 +610,8 @@ def test_continuation_retains_the_observed_stop_decision_across_runs(store_proje
         point, = _read(store, "checkpoints", run_id=run)["checkpoints"]
         assert point["ordinal"] == 4 and point["progress"]["validation_evaluation_id"] == result_id
         origin = run
+        if attempt == 0:
+            store.delete_checkpoint_state(request_id=uuid4().hex, checkpoint_id=evaluated_checkpoint_id)
 
     trainer["target_score"] = -1.0
     run = _start(store, project, config, origin_run_id=origin, link_kind="continuation",
@@ -470,6 +620,92 @@ def test_continuation_retains_the_observed_stop_decision_across_runs(store_proje
     assert len(_read(store, "usages", run_id=run)["usages"]) == 16
     validation, = _read(store, "evaluations", run_id=run)["evaluations"]
     assert validation["ordinal"] == 8
+
+
+@pytest.mark.parametrize("metric", ["accuracy", "error_rate"])
+def test_continuation_applies_current_binary_metric_to_a_completed_validation(store_project, metric):
+    store, project = store_project
+    config = _train_config(_config())
+    trainer = _component(config, "trainer")["settings"]
+    validator = _component(config, "validation")
+    trainer.update(rounds=1, save_every=1)
+    if metric == "error_rate":
+        trainer.update(selection_metric="accuracy", minimize=False)
+        validator["class_name"] = "examples.xor.store_components.scoring.Accuracy"
+    origin = _start(store, project, config)
+    _wait(store, origin)
+    point = _last_point(store, origin)
+    report = _evaluation(store, origin, 1)
+    result = report["aggregates"][0]["value"]
+    assert (result["correct"], result["count"]) == (4, 4)
+    assert metric not in result
+
+    is_error_rate = metric == "error_rate"
+    trainer.update(rounds=2, selection_metric=metric, minimize=is_error_rate,
+                   target_score=0.0 if is_error_rate else 1.0)
+    validator["class_name"] = (
+        "examples.xor.store_components.scoring.ErrorRate" if is_error_rate
+        else "examples.xor.store_components.scoring.Accuracy"
+    )
+    run = _start(store, project, config, origin_run_id=origin, link_kind="continuation",
+                 link_checkpoint_id=point["checkpoint_id"])
+    _wait(store, run)
+    point, = _read(store, "checkpoints", run_id=run)["checkpoints"]
+    assert point["ordinal"] == 1 and point["progress"]["validation_evaluation_id"] == report["evaluation_id"]
+    assert not _read(store, "usages", run_id=run)["usages"]
+    assert not _read(store, "evaluations", run_id=run)["evaluations"]
+
+
+@pytest.mark.parametrize(
+    "linked, delete_source", [(False, False), (True, False), (True, True)],
+    ids=["unrelated-run", "different-model-on-valid-link", "different-model-after-source-deletion"],
+)
+def test_continuation_rejects_validation_reference_for_a_different_checkpoint(store_project, linked, delete_source):
+    store, project = store_project
+    config = _train_config(_config())
+    trainer = _component(config, "trainer")["settings"]
+    trainer.update(rounds=1, save_every=1, selection_metric="accuracy", minimize=False)
+    _component(config, "validation")["class_name"] = "examples.xor.store_components.scoring.Accuracy"
+    run = _start(store, project, config)
+    _wait(store, run)
+    source = _last_point(store, run)
+    evaluation = _evaluation(store, run, 1)
+    assert evaluation["aggregates"][0]["value"]["correct"] == 4
+
+    (project / "src/injected_state.py").write_text(
+        "import json\n"
+        "from automl import runtime\n"
+        "class Trainer:\n"
+        "    def __init__(self, settings):\n"
+        "        self.settings = settings\n"
+        "    def run(self, components):\n"
+        "        source = runtime.read('checkpoint', checkpoint_id=self.settings['checkpoint_id'])\n"
+        "        state = json.loads(source.blobs[source.payload['state_digest']])\n"
+        "        state['models']['model'] = {'weight': 1.0, 'bias': 0.0}\n"
+        "        state['progress']['validation_evaluation_id'] = self.settings['evaluation_id']\n"
+        "        runtime.record_checkpoint(1, state['progress'], json.dumps(state).encode(), [])\n"
+    )
+    injected = deepcopy(config)
+    _component(injected, "trainer").update(class_name="injected_state.Trainer", settings={
+        "checkpoint_id": source["checkpoint_id"], "evaluation_id": evaluation["evaluation_id"],
+    })
+    link = {"origin_run_id": run, "link_kind": "continuation",
+            "link_checkpoint_id": source["checkpoint_id"]} if linked else {}
+    owner = _start(store, project, injected, **link)
+    _wait(store, owner)
+    point = _last_point(store, owner)
+    if delete_source:
+        store.delete_checkpoint_state(request_id=uuid4().hex, checkpoint_id=source["checkpoint_id"])
+        removed = store.read(record="checkpoint", checkpoint_id=source["checkpoint_id"])
+        assert removed.payload["state_digest"] is None and removed.blobs == {}
+    # The incompatible reference must fail before recording an initial copied point or any update.
+    trainer.update(rounds=2, target_score=1.0)
+    continuation = _start(store, project, config, origin_run_id=owner, link_kind="continuation",
+                          link_checkpoint_id=point["checkpoint_id"])
+    state = _wait(store, continuation, "failed")
+    assert "does not match checkpoint validation history" in state["stages"][0]["reason"]
+    assert not _read(store, "checkpoints", run_id=continuation)["checkpoints"]
+    assert not _read(store, "usages", run_id=continuation)["usages"]
 
 
 @pytest.mark.parametrize("partial", [False, True], ids=["model-default", "selected-weights"])

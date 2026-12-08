@@ -246,6 +246,7 @@ class FaultDuringTraining(GuidedSEMambaPPTrainer):
 class ImportedState(GuidedSEMambaPPTrainer):
     def _training_state(self, *args, **kwargs):
         state = load_tensors(super()._training_state(*args, **kwargs))
+        del state["optim_g"]["param_groups"][0]["param_names"]
         invalidate(state["optim_g"]["state"])
         return save_tensors(state)
 """)
@@ -263,10 +264,11 @@ class ImportedState(GuidedSEMambaPPTrainer):
     point = _checkpoint(reader, imported)
     assert any((slot["exp_avg_sq"] == -1).all() for slot in _states(point)[1]["optim_g"]["state"].values())
     resumed, status = _run(store_directory, project, "reject-invalid-continuation", _continue(
-        _train_only(config), imported, point,
+        _train_only(config, resume_optimizer_matching="allow_legacy_position"), imported, point,
     ), expected="failed")
     assert "optim_g exp_avg_sq must be nonnegative" in status["stages"][0]["reason"]
     assert reader.read(record="usages", run_id=resumed).payload["usages"] == []
+    assert reader.read(record="checkpoints", run_id=resumed).payload["checkpoints"] == []
 
 
 def test_speech_epoch_validation_does_not_claim_post_evaluation_ordinal(speech_project, store_directory):
@@ -423,11 +425,19 @@ class LegacyOptimizerState(GuidedSEMambaPPTrainer):
         config, max_steps=1, gamma=.8, trainer_class="speech_fixture.LegacyOptimizerState",
     ))
     point = _checkpoint(reader, first)
+    refused, status = _run(store_directory, project, "unnamed-without-policy", _continue(
+        _train_only(config), first, point,
+    ), expected="failed")
+    assert "resume_optimizer_matching=allow_legacy_position" in status["stages"][0]["reason"]
+    assert reader.read(record="usages", run_id=refused).payload["usages"] == []
+    assert reader.read(record="checkpoints", run_id=refused).payload["checkpoints"] == []
+
+    compatibility = {"learning_rate": .02, "gamma": .5, "resume_optimizer_matching": "allow_legacy_position"}
     restored, _ = _run(store_directory, project, "lr-restore", _continue(
-        _train_only(config, learning_rate=.02, gamma=.5), first, point,
+        _train_only(config, **compatibility), first, point,
     ))
     changed, _ = _run(store_directory, project, "lr-override", _continue(
-        _train_only(config, learning_rate=.02, gamma=.5, resume_lr="override"), first, point,
+        _train_only(config, resume_lr="override", **compatibility), first, point,
     ))
     original_model, original = _states(point)
     restored_model, saved = _states(_checkpoint(reader, restored))
@@ -436,8 +446,12 @@ class LegacyOptimizerState(GuidedSEMambaPPTrainer):
         expected = {name: {"learning_rates": [rate], "gamma": gamma} for name in ("generator", "discriminators")}
         assert _read_log(reader, run, "training_conditions") == {
             "resume_lr": policy, "optimizer_settings": expected,
+            "resume_optimizer_matching": "allow_legacy_position",
             "optimizer_parameter_matching": {"optim_g": ["position"], "optim_d": ["position"]},
         }
+        trainer, = (component for component in reader.read(record="run", run_id=run).payload["components"]
+                    if component["role"] == "trainer")
+        assert trainer["settings"]["resume_optimizer_matching"] == "allow_legacy_position"
         assert _read_log(reader, run, "training_progress-2")["optimizer_settings"] == expected
     for optimizer_key, scheduler_key in (("optim_g", "scheduler_g"), ("optim_d", "scheduler_d")):
         for state, rate, gamma in ((saved, .0002, .8), (effective, .02, .5)):

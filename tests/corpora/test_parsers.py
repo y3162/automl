@@ -1,3 +1,6 @@
+import struct
+import wave
+
 import pytest
 
 from corpora.catalog import CATALOG
@@ -28,6 +31,25 @@ def test_directory_metadata(name, attributes, tmp_path, write_audio):
     assert records(name, tmp_path) == [{
         "relative_path": filename, "sample_rate": 16000, "frames": 16, "channels": 2, **attributes,
     }]
+
+
+def test_index_uses_the_decodable_frame_length_when_wav_block_alignment_disagrees(tmp_path, write_audio):
+    source = tmp_path / "source"
+    path = write_audio(source / "recording.wav", frames=8)
+    header = bytearray(path.read_bytes())
+    struct.pack_into("<H", header, 32, 1)  # PCM16 mono stores two bytes per frame.
+    path.write_bytes(header)
+    with wave.open(str(path)) as decoded:
+        assert len(decoded.readframes(32)) == 16
+        assert decoded.getnframes() == 8
+
+    project = tmp_path / "project"
+    setup_audio(project, {"babble": source}, 1)
+    with open_corpus(project, "babble") as (db, mounted):
+        assert mounted == source
+        assert db.execute("SELECT relative_path, frames FROM corpora.babble").fetchall() == [
+            ("recording.wav", 8),
+        ]
 
 
 @pytest.mark.parametrize("name", ["librispeech", "libritts"])

@@ -64,8 +64,7 @@ def _mapped_files():
 
 
 class ExecutionEnvironment:
-    def __init__(self, tree: Path):
-        self.source = str(tree.resolve() / "src") + os.sep
+    def __init__(self):
         self.common = Path(automl.__file__).resolve().parent
         self._digests = {}
         self._observed = {}
@@ -197,15 +196,10 @@ class ExecutionEnvironment:
         observations = []
         paths = modules.keys() | mapped.keys()
         for path in self._executed_files - archives - paths:
-            if path.startswith(self.source):
-                continue
             if path not in self._execution_files:
                 self._execution_files[path] = _execution_file(path)
             paths.add(self._execution_files[path])
         for path in sorted(paths):
-            if path.startswith(self.source):
-                # Project files in src/ already belong to the retained archive.
-                continue
             imports = sorted(modules.get(path, ()))
             mapping = mapped.get(path)
             if self._observed.get(path) == (imports, mapping):

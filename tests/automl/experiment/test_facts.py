@@ -13,7 +13,7 @@ from automl.experiment.database import Database
 from automl.experiment.facts import record_checkpoint, record_log, record_usage, register_version
 from automl.experiment.records import read_payload, result_blobs
 from automl.experiment.values import Error, digest_bytes, json_text
-from automl.experiment.writer import _dispatch
+from automl.experiment.writer import _AcceptedLaunch, _dispatch
 from automl.paths import store_work_directory
 
 
@@ -88,6 +88,12 @@ def _bytes(version_id="bytes", *, samples=None, **fields):
 def _register(database, run, version, component="data"):
     with database.transaction(write=True) as db:
         return register_version(database, db, run, component, version)
+
+
+def _accepted_launch(database, run):
+    with database.transaction() as db:
+        launch_id = db.execute("SELECT launch_id FROM runs WHERE id=?", (run,)).fetchone()[0]
+        return _AcceptedLaunch(run, launch_id, db.database_identity, db.project_id)
 
 
 def _read(database, record, **keys):
@@ -545,7 +551,8 @@ def test_byte_version_replay_observes_all_retained_digests_in_one_pass(store_run
     monkeypatch.setattr(database, "observe_blob", count_observation)
     monkeypatch.setattr(database, "transaction", count_transaction)
     monkeypatch.setattr(database, "prepare_blob", unexpected_preparation)
-    actual = _dispatch(database, run, None, "register_version", {"component_name": "data", "version": version})
+    launch = _accepted_launch(database, run)
+    actual = _dispatch(database, launch, None, "register_version", {"component_name": "data", "version": version})
     assert actual == version_id
     assert sorted(observations) == sorted({digest_bytes(content) for content in contents})
     assert 1 <= len(attempts) <= 2
@@ -563,11 +570,12 @@ def test_preparation_cleanup_failure_rolls_back_checkpoint_record(store_run, mon
         raise OSError("test preparation cleanup failure")
 
     request = {"ordinal": 1, "progress": {}, "state": b"new state", "extents": []}
+    launch = _accepted_launch(database, run)
     with monkeypatch.context() as fault:
         fault.setattr(database, "prepare_blob", fail_cleanup)
         with pytest.raises(Error, match="preparation cleanup failure") as raised:
-            _dispatch(database, run, None, "record_checkpoint", request)
+            _dispatch(database, launch, None, "record_checkpoint", request)
         assert raised.value.code == "invalid_store"
         assert _read(database, "checkpoints", run_id=run) == ({"checkpoints": []}, {})
-    checkpoint_id = _dispatch(database, run, None, "record_checkpoint", request)
+    checkpoint_id = _dispatch(database, launch, None, "record_checkpoint", request)
     assert _read(database, "checkpoint", checkpoint_id=checkpoint_id)[1] == {digest_bytes(b"new state"): b"new state"}

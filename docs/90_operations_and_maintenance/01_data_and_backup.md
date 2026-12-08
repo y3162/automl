@@ -9,7 +9,7 @@
 | `data/store/` | `store.sqlite` と、その記録から保持参照される内容アドレス付きの `blobs/`。 |
 | `data/work/` | Store ごとの実行領域 `.stores/` と、索引、キャッシュ、中間ファイル。非終端の実行領域は終了の確認に必要なため保持する。 |
 
-現行の Store は schema version 2 を使用する。version 1 の履歴を調べるときは、その Store を作成したリビジョンの読み取り専用 API で開く。新形式で実験を始めるときは別の空ディレクトリを `--store` または `Store(...)` に指定する。 [SQLite の版と表定義](../30_detailed_design/11_store_schema.md)
+現行の Store は schema version 2 と 3 を使用する。初回の管理操作を受理した Store は version 3 になる。version 1 の履歴を調べるときは、その Store を作成したリビジョンの読み取り専用 API で開く。新形式で実験を始めるときは別の空ディレクトリを `--store` または `Store(...)` に指定する。 [SQLite の版と表定義](../30_detailed_design/11_store_schema.md)
 
 ## 外部データセットの配置
 
@@ -28,6 +28,61 @@
 ## 復元と確認
 
 コピー先を `--store` または `Store(...)` に指定できる。履歴を確認するときは、要求 ID を省略して必要な実行や保存点を `read` する。有効な保持参照のバイト列は読み出し時に照合される。当時の条件で実行する場合は、固定ソースと設定、共通コードと依存ビルドの識別情報を確認し、対応する実行環境と外部データを用意する。 [固定ソースと再実行](../20_basic_design/06_execution_and_replay.md#別のクローンでの履歴の参照と実験の再実行)
+
+## 実行記録を失った後の復旧
+
+生存記録または捕捉ファイルが失われた場合は、対象実行、起動、保護中の保存点を `run_control` で確認する。運用者は実行環境で旧起動の停止や隔離について調べる。確認した事実を `evidence`、それを採用して復旧する判断を `decision` に記す。終端の確定により、その起動の Store への追記を遮断する。子が実行環境や外部データに対して持つ権限についても、必要な停止・隔離を実行環境で行う。
+
+最初の管理操作はその受理と同じトランザクションで Store を schema version 3 にする。管理操作を受理するまでは version 2 の読み取りと通常操作を利用できる。アップグレード前に旧版 CLI と Python の書き込みプロセスの利用を終え、現行版へ切り替える。管理操作以降、version 2 までの実装はこの Store を開くと `unsupported_store` を返す。現行版は同一 Store で稼働中の現行版の書き手を識別する。照合できた旧版のロックを保持中の別起動があれば `incompatible_writer` で拒否する。
+
+別の非終端実行で監視記録を利用できない場合は、その起動を確認して、旧版プロセスが停止・隔離済みかを調べる。確認した範囲を `evidence` に記録し、該当する `run_id` と `launch_id` を `isolated_legacy_launches` に列挙する。対象の復旧では `decision` に対象起動の判断を記す。旧版互換性を照合できず隔離の申告もない別起動があれば、状態を保ったまま `legacy_writer_unconfirmed` を返す。初回操作の結果には版の切り替えと照合結果が記録される。
+
+次の例は実行24と保存点12を扱う。実際の ID と判断理由に置き換える。操作ごとに照合した情報を別ファイルに残しておくと、出力に失敗しても同じ入力を再送できる。
+
+```sh
+inspect_run() {
+  automl --store data/store --read-only read --record run_control --run-id 24
+}
+target_of() {
+  python -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["target"]))' < "$1"
+}
+mkdir -p data/work/run-control
+inspect_run > data/work/run-control/before-recovery.json
+cat data/work/run-control/before-recovery.json
+```
+
+対象の Store・起動・保護とホスト側の証拠を照合し、旧起動を隔離したと判断した例では、既定の保護を残して復旧する。
+
+```sh
+automl --store data/store recover-run --request-id recover-24 \
+  --target "$(target_of data/work/run-control/before-recovery.json)" --actor operations-agent \
+  --reason '計算機再起動後に書き手の記録が欠けた' \
+  --evidence '["対象ホストと起動IDを照合した","対象ホストがこの起動後に再起動した"]' \
+  --decision '再起動前のプロセスは終了したと判断し、占有と保存点の保護を残す'
+automl --store data/store --read-only read --record run_control_history --run-id 24
+```
+
+続きの占有と保存点12の管理用保護が不要と判断した時点で、現在の状態を読み直して解除する。実行中の別利用者の保護は、その利用者の実行に結び付いている。
+
+```sh
+inspect_run > data/work/run-control/before-release.json
+cat data/work/run-control/before-release.json
+automl --store data/store release-protection --request-id release-24-12 \
+  --target "$(target_of data/work/run-control/before-release.json)" --checkpoint-ids '[12]' \
+  --release-continuation true --actor operations-agent --reason '後続操作の入力を確認した'
+inspect_run
+```
+
+別の操作として、保存点15を保管しておく場合は、新たに観測した状態を使って実行24の管理用保護を設定する。解除時は `release-protection` の `--checkpoint-ids` に `[15]` を指定する。
+
+```sh
+inspect_run > data/work/run-control/before-protect.json
+automl --store data/store protect-checkpoints --request-id protect-24-15 \
+  --target "$(target_of data/work/run-control/before-protect.json)" --checkpoint-ids '[15]' \
+  --actor operations-agent --reason '比較対象の評価結果を照合中'
+```
+
+出力障害時は、操作前に保存したファイルを使って同じ要求 ID と引数を再送する。正常なコピーに管理用保護の履歴と効力は引き継がれる。コピー先を操作する場合は、新しい `target` と新規の要求 ID を使う。 [管理操作と公開記録](../30_detailed_design/01_experiment_api.md#復旧保護と解除)
 
 ## 削除後の容量回収
 

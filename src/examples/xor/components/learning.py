@@ -10,6 +10,7 @@ import math
 
 import numpy as np
 
+from automl.experiment.state import json_bytes
 from automl.trainer import Trainer, optional_stop_checkpoint
 from automl.transform import Transform
 
@@ -79,7 +80,11 @@ class FullBatch(Trainer):
                 or (validation_status == "reached" and self.target_score is None)):
             raise ValueError("invalid target score status in XOR training checkpoint")
         try:
-            np.random.default_rng(self.seed).bit_generator.state = training_state["rng"]
+            saved_rng = training_state["rng"]
+            bit_generator = np.random.default_rng(self.seed).bit_generator
+            bit_generator.state = saved_rng
+            if json_bytes(bit_generator.state) != json_bytes(saved_rng):
+                raise ValueError("shuffle generator state changed on restore")
         except (KeyError, ValueError, TypeError, OverflowError) as exc:
             raise ValueError("invalid XOR shuffle generator state in checkpoint") from exc
 
@@ -98,7 +103,7 @@ class FullBatch(Trainer):
     def update_round(self, model, transform, version, features, labels, ids, rng,
                      round_number, record_batch):
         """Update in batch order and pass each batch's actual inputs to the caller."""
-        total_loss = 0.0
+        scale = scaled_total = 0.0
         for batch in self.batches(len(ids), rng):
             inputs = features[batch]
             details = {"round": round_number}
@@ -112,13 +117,19 @@ class FullBatch(Trainer):
                     raise ValueError(f"XOR transform changed the number of samples in batch {sample_ids}")
                 details["transform_stages"] = [stage]
             loss = model.update(inputs, labels[batch], self.rate)
-            record_batch(sample_ids, details)
             if not math.isfinite(loss):
                 raise ValueError(f"non-finite XOR training loss at round {round_number}")
-            total_loss += loss * len(batch)
-        if not math.isfinite(total_loss):
-            raise ValueError(f"non-finite XOR total training loss at round {round_number}")
-        return total_loss / len(ids)
+            record_batch(sample_ids, details)
+            # Keep the weighted sum in units of the largest batch loss seen.
+            if abs(loss) > scale:
+                scaled_total *= scale / abs(loss)
+                scale = abs(loss)
+            if scale:
+                scaled_total += (loss / scale) * len(batch)
+        mean_loss = (scaled_total / len(ids)) * scale
+        if not math.isfinite(mean_loss):
+            raise ValueError(f"non-finite XOR mean training loss at round {round_number}")
+        return mean_loss
 
     def _validate(self, components, context, model, completed):
         if "validation" not in components:

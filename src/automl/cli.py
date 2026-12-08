@@ -86,6 +86,23 @@ def _parser() -> _Parser:
 
     delete = command("delete-checkpoint-state", "Delete the retained state of a checkpoint.")
     delete.add_argument("--checkpoint-id", type=int, required=True)
+
+    recover = command("recover-run", "Recover an unconfirmed launch and choose which protections to retain.")
+    protect = command("protect-checkpoints", "Keep retained checkpoints protected under the specified run.")
+    release = command("release-protection", "Release the specified run's administrative protections.")
+    for sub in (recover, protect, release):
+        sub.add_argument("--target", type=parse_json, required=True)
+        sub.add_argument("--actor", required=True)
+        sub.add_argument("--reason", required=True)
+        sub.add_argument("--evidence", type=parse_json)
+        sub.add_argument("--isolated-legacy-launches", type=parse_json)
+    recover.add_argument("--decision", required=True)
+    recover.add_argument("--retain-input-protections", type=parse_json)
+    recover.add_argument("--retain-continuation", type=parse_json)
+    recover.add_argument("--capture-output", type=parse_json)
+    protect.add_argument("--checkpoint-ids", type=parse_json, required=True)
+    release.add_argument("--checkpoint-ids", type=parse_json)
+    release.add_argument("--release-continuation", type=parse_json)
     return parser
 
 

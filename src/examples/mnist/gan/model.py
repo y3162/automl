@@ -37,8 +37,7 @@ class Generator(ArrayModel):
     def update(self, noise, images, image_gradient, rate):
         # Keep the complement when the forward probability rounds to one.
         delta = image_gradient * images * sigmoid(-self._logits(noise))
-        self.parameters["weight"] -= rate * (noise.T @ delta)
-        self.parameters["bias"] -= rate * delta.sum(axis=0)
+        self._apply_gradients({"weight": noise.T @ delta, "bias": delta.sum(axis=0)}, rate)
 
 
 class Discriminator(ArrayModel):
@@ -65,8 +64,10 @@ class Discriminator(ArrayModel):
         real_logits, fake_logits = self.logits(real), self.logits(fake)
         real_delta = -sigmoid(-real_logits) / (2 * len(real))
         fake_delta = sigmoid(fake_logits) / (2 * len(fake))
-        self.parameters["weight"] -= rate * (real.T @ real_delta + fake.T @ fake_delta)
-        self.parameters["bias"] -= rate * (real_delta.sum() + fake_delta.sum())
+        self._apply_gradients({
+            "weight": real.T @ real_delta + fake.T @ fake_delta,
+            "bias": real_delta.sum() + fake_delta.sum(),
+        }, rate)
         real_loss = np.logaddexp(0, -real_logits).mean(dtype=np.float64)
         fake_loss = np.logaddexp(0, fake_logits).mean(dtype=np.float64)
         return float((real_loss + fake_loss) / 2)

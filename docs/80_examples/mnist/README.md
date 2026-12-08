@@ -44,6 +44,8 @@ automl read --record evaluation_calls --run-id "$RUN"
 
 `wait` の `state` と `stages` に実行と各段階の結果が入る。`evaluation_calls` では検証とテストの呼び出し記録を読める。`read --record usages` では各実行で使った画像を順に参照する。`--limit` を指定した一覧の続きは、応答の `page.next_after` と `page.through` をそれぞれ `--after` と `--through` に渡して取得する。評価 ID を `evaluation` の一件取得に渡すと、入力の保存点 ID、画像ごとの測定結果、測定を参照する集計、名前付きバイト列を確認できる。[公開 API](../../30_detailed_design/01_experiment_api.md)
 
+分類と GAN は、更新後の全パラメータが保持型の `float32` で有限かを確認する。有限の損失を計算できても更新後の値が表現できないと、該当段階は対象パラメータを示して失敗する。失敗した更新の使用記録や学習ログは作らず、確定済みの保存点を保持する。 [分類とGANの回帰試験](../../../tests/examples/mnist/test_mnist_store.py)
+
 ## 別の場所で同じデータ版を使う
 
 実行と書き込みが終わったら `store.sqlite` と `blobs/` を一緒にコピーする。コピー先の `.env` に同じ 4 ファイルを設定し、`make setup-data CORPUS=mnist` でリンクを生成する。パスが変わっても同じ役割のファイルが同じバイト列なら元の版を使える。Store の記録は外部データの準備前でも読める。新規実行の受付には解決できるリンクが必要で、保存点を使う評価では IDX の照合も行う。[正本の移行手順](../../90_operations_and_maintenance/01_data_and_backup.md)

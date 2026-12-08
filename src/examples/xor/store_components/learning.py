@@ -3,12 +3,13 @@
 import json
 import math
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 
 from automl import runtime
-from automl.experiment.state import encode_states, json_bytes
+from automl.experiment.state import decode_states, encode_states, json_bytes
 
 from ..components.features import feature_array, sample_label
 from ..components.learning import FullBatch as _FullBatch
@@ -25,7 +26,57 @@ def _names(value, field):
     return value
 
 
-def _saved_validation(checkpoint, progress):
+def _model_state_digest(models):
+    return sha256(encode_states(models, {}, {})).hexdigest()
+
+
+def _matches_validation_origin(checkpoint, evaluation, state):
+    """Follow a retained validation result through checkpoints saved without a new round."""
+    evaluated_id = evaluation["input_checkpoint_id"]
+    if evaluation["input_kind"] != "checkpoint" or evaluated_id is None:
+        return False
+    rounds = evaluation["ordinal"]
+    ancestor = None
+    while checkpoint["checkpoint_id"] > evaluated_id:
+        progress = checkpoint.get("progress")
+        if (checkpoint["ordinal"] != rounds or checkpoint["checkpoint_extents"]
+                or not isinstance(progress, dict)
+                or progress.get("validation_evaluation_id") != evaluation["evaluation_id"]):
+            return False
+        run_id = checkpoint["run_id"]
+        run, = runtime.read("runs", after=run_id - 1, through=run_id, limit=1).payload["runs"]
+        parent_id = run["link_checkpoint_id"]
+        if run["link_kind"] != "continuation" or not evaluated_id <= parent_id < checkpoint["checkpoint_id"]:
+            return False
+        ancestor = runtime.read("checkpoint", checkpoint_id=parent_id)
+        checkpoint = ancestor.payload
+        if checkpoint["run_id"] != run["origin_run_id"]:
+            return False
+    if (checkpoint["checkpoint_id"], checkpoint["run_id"], checkpoint["ordinal"]) != (
+            evaluated_id, evaluation["run_id"], rounds):
+        return False
+    if ancestor is None:
+        return True
+    content = ancestor.blobs.get(checkpoint["state_digest"])
+    if content is not None:
+        return decode_states(content)["models"] == state["models"]
+    progress = checkpoint["progress"]
+    if "model_state_digest" in progress:
+        return progress["model_state_digest"] == _model_state_digest(state["models"])
+    # A copied boundary can also prove equality to a deleted, older canonical checkpoint.
+    original = encode_states(state["models"], state["training"], progress)
+    return sha256(original).hexdigest() == checkpoint["original_state_digest"]
+
+
+def _recorded_binary_score(report, metric):
+    """Derive either shipped binary classification rate from the retained counts."""
+    count, correct = report.get("count"), report.get("correct")
+    if type(count) is int and type(correct) is int and count > 0 and 0 <= correct <= count:
+        return correct / count if metric == "accuracy" else (count - correct) / count
+    return None
+
+
+def _saved_validation(checkpoint, progress, state):
     """Recover the XOR scoring outcome for this boundary, if it was recorded."""
     if not progress["validation_scheduled"]:
         return None, None
@@ -41,6 +92,10 @@ def _saved_validation(checkpoint, progress):
         return None, None
 
     evaluation = runtime.read("evaluation", evaluation_id=evaluation_id).payload
+    if source is not None and (
+            evaluation["ordinal"] != progress["rounds"]
+            or not _matches_validation_origin(checkpoint, evaluation, state)):
+        raise ValueError(f"XOR evaluation {source} does not match checkpoint validation history")
     for aggregate in evaluation["aggregates"]:
         value = aggregate["value"]
         if (evaluation["ordinal"] == progress["rounds"] and aggregate["ordinal"] == 0
@@ -82,7 +137,7 @@ class FullBatch:
         model.load_state_dict(state["models"]["model"])
         rng.bit_generator.state = training["rng"]
         self.training.restore_transform_states(training, transform=transform)
-        evaluation_id, report = _saved_validation(checkpoint, progress)
+        evaluation_id, report = _saved_validation(checkpoint, progress, state)
         if evaluation_id is not None:
             progress["validation_evaluation_id"] = evaluation_id
         return progress, report
@@ -125,16 +180,22 @@ class FullBatch:
             if transform is not None and transform.stateful:
                 # Continuation imports the checkpoint into a fresh transform.
                 self.training.restore_transform_states(training, transform=deepcopy(components["transform"]))
-            state = encode_states({"model": model.state_dict()}, training, progress)
+            models = {"model": model.state_dict()}
+            saved_progress = progress | {"model_state_digest": _model_state_digest(models)}
+            state = encode_states(models, training, saved_progress)
             extents = [{"process": 0, "end_position": position}] if position else []
-            latest = runtime.record_checkpoint(completed, progress, state, extents)
+            latest = runtime.record_checkpoint(completed, saved_progress, state, extents)
             saved_round = completed
 
         def apply_validation(report, *, new_result):
             nonlocal best, best_rank
             if not report["complete"]:
                 return False
-            score = report.get(self.training.selection_metric)
+            metric = self.training.selection_metric
+            score = report.get(metric)
+            if (score is None and not new_result and metric in ("accuracy", "error_rate")
+                    and report.get("metric") in ("accuracy", "error_rate")):
+                score = _recorded_binary_score(report, metric)
             if type(score) not in (int, float) or not math.isfinite(score):
                 raise ValueError(f"invalid validation score for {self.training.selection_metric!r}")
             rank = -score if self.training.minimize else score

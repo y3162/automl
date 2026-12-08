@@ -71,8 +71,7 @@ class SoftmaxClassifier(ArrayModel):
 
     def update(self, features, labels, learning_rate):
         loss, delta = _softmax_loss_gradient(self._logits(features), labels)
-        self.parameters["weight"] -= learning_rate * (features.T @ delta)
-        self.parameters["bias"] -= learning_rate * delta.sum(axis=0)
+        self._apply_gradients({"weight": features.T @ delta, "bias": delta.sum(axis=0)}, learning_rate)
         return loss
 
 
@@ -112,8 +111,10 @@ class MLPClassifier(ArrayModel):
         loss, delta = _softmax_loss_gradient(logits, labels)
         p = self.parameters
         hidden_delta = (delta @ p["output_weight"].T) * (hidden > 0)
-        p["output_weight"] -= learning_rate * (hidden.T @ delta)
-        p["output_bias"] -= learning_rate * delta.sum(axis=0)
-        p["hidden_weight"] -= learning_rate * (features.T @ hidden_delta)
-        p["hidden_bias"] -= learning_rate * hidden_delta.sum(axis=0)
+        self._apply_gradients({
+            "output_weight": hidden.T @ delta,
+            "output_bias": delta.sum(axis=0),
+            "hidden_weight": features.T @ hidden_delta,
+            "hidden_bias": hidden_delta.sum(axis=0),
+        }, learning_rate)
         return loss

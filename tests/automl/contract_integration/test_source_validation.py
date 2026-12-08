@@ -66,10 +66,21 @@ def test_writer_validates_the_source_blob_before_extraction(workspace, monkeypat
     monkeypatch.setattr(lifecycle, "launch_writer", damage_before_commit)
     run_id = workspace.start()
     outcome = workspace.wait(run_id, state="failed")
-    assert outcome["stages"] == [{"kind": "train", "state": "skipped"}]
+    stage, = outcome["stages"]
+    assert (stage["kind"], stage["state"]) == ("train", "skipped")
     assert workspace.log(run_id, "stdout") == workspace.log(run_id, "stderr") == b""
     directory, = launched
     assert not (directory / "project").exists()
+    diagnostic = stage["reason"]["launch_diagnostic"]
+    assert (diagnostic["run_id"], diagnostic["launch_id"]) == (run_id, directory.name)
+    assert (diagnostic["origin"], diagnostic["phase"]) == ("writer", "read_source")
+    expected_cause = "cannot be read" if damage == "missing" else "does not match its SHA-256"
+    assert expected_cause in diagnostic["exception_message"]
+    assert diagnostic["traceback_status"] == "saved"
+    traceback = workspace.reader.read(record="log", log_id=diagnostic["traceback_log_id"])
+    assert traceback.payload["run_id"] == run_id
+    assert traceback.payload["digest"] == diagnostic["traceback_digest"]
+    assert diagnostic["exception_message"].encode("utf-8") in traceback.blobs[diagnostic["traceback_digest"]]
     with pytest.raises(Error) as error:
         workspace.reader.read(record="run", run_id=run_id)
     assert error.value.code == "invalid_store"

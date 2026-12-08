@@ -2,7 +2,7 @@
 
 ## 公開 API
 
-Python の入口は `automl.experiment.Store(store_dir, *, read_only=False)` である。`store_dir` は `store.sqlite` と `blobs/` があるディレクトリである。書き込み可能な `Store` では `start`、`status`、`wait`、`stop`、`read`、`judge`、`delete_checkpoint_state` を使える。`read` は `request_id` を省略すると SQLite の読み取り接続を使い、指定すると応答を要求 ID に対応付けて保存する。ほかの操作では `request_id` は必須である。`read_only=True` では、SQLite の読み取り接続で `status`、`wait`、`read` を使える。この場合は `request_id` を指定しても受領記録を作らない。`start` だけが `project_root` を受け、ソースの採取と `data/` の解決に使う。`project_root` を省略した Python の呼び出しはカレントディレクトリを使う。CLI のプロジェクトルートはカレントディレクトリ、store は `--store` で、省略時は `data/store` である。正本の SQLite が未公開の Store は `start` または `judge` の初回受理で公開できる。ほかの操作は `not_found` となる。
+Python の入口は `automl.experiment.Store(store_dir, *, read_only=False)` である。`store_dir` は `store.sqlite` と `blobs/` があるディレクトリである。書き込み可能な `Store` では `start`、`status`、`wait`、`stop`、`read`、`judge`、`delete_checkpoint_state`、`recover_run`、`protect_checkpoints`、`release_protection` を使える。`read` は `request_id` を省略すると SQLite の読み取り接続を使い、指定すると応答を要求 ID に対応付けて保存する。ほかの操作では `request_id` は必須である。`read_only=True` では、SQLite の読み取り接続で `status`、`wait`、`read` を使える。この場合は `request_id` を指定しても受領記録を作らない。`start` だけが `project_root` を受け、ソースの採取と `data/` の解決に使う。`project_root` を省略した Python の呼び出しはカレントディレクトリを使う。CLI のプロジェクトルートはカレントディレクトリ、store は `--store` で、省略時は `data/store` である。正本の SQLite が未公開の Store は `start` または `judge` の初回受理で公開できる。ほかの操作は `not_found` となる。
 
 各メソッドはフィールドをキーワード引数で受け、CLI の長いオプション名はキーのアンダースコアをハイフンにしたものである。CLI で個別に渡す配列とオブジェクトは JSON とする。保存する引数では、その操作のキーが過不足なく揃うよう、省略された関係を `null`、省略された配列を `[]` で補う。`components` は名前の昇順、`initialization_inputs` は `component_name` の次に `checkpoint_id` の昇順、`external_corpora` は `corpus_id` の昇順、`evidence` は `kind` の次に `target_id` の昇順に並べる。基盤が決めるオブジェクトは、ここに挙げるキーだけを受け付ける。設定、測定値、レシピ、照合基準、再現条件などの渡された JSON は、中のキーを制限しない。
 
@@ -24,7 +24,7 @@ CLI は個別フィールドと同じ構成の YAML を `--config` で受けら�
 
 ### 状態、停止、判断と削除の引数
 
-`status` と `stop` の引数は `run_id` だけである。`status` の結果は `run_id`、`state`、`finished_at`、`stop_request_id`、`stages` である。段階は `kind`、`state` と、記録されていれば `reason` を持ち、`train`、`evaluate`、それ以外の符号順に並べる。
+`status` と `stop` の引数は `run_id` だけである。`status` の結果は `run_id`、`state`、`finished_at`、`stop_request_id`、`stages` である。管理復旧を確定した実行では `recovery_request_id` を返す。段階は `kind`、`state` と、記録されていれば `reason` を持ち、`train`、`evaluate`、それ以外の符号順に並べる。
 
 `wait` の引数は `run_id` と `timeout` である。`timeout` は非負の有限の秒数で、省略または `null` は終端まで待つ。0 は SQLite のロックを待たずに一回の観測を試みる。`wait` は期限までに得た最新の状態と段階を `status` と同じフィールドで返し、UTC の `observed_at` と真偽値の `deadline_reached` を加える。終端を観測した場合は `deadline_reached` が `false` になる。期限に達した場合、および 0 で終端を観測できなかった場合は `true` になる。まったく観測できなかった場合は `run_id` と `deadline_reached` 以外のフィールドを `null` にする。書き込み可能な `wait` は選んだ応答を一件の受領に保存する。 [観測と受領の順序](03_execution_state_and_processes.md#状態)
 
@@ -32,11 +32,31 @@ CLI は個別フィールドと同じ構成の YAML を `--config` で受けら�
 
 `delete_checkpoint_state` の受理後は、同じ要求 ID の再送を含め、Store 内の回収待ちを処理する。回収障害の `Error` は `code` に `blob_collection_failed`、`acceptance` に `accepted` を持ち、受理した要求 ID と結果を添える。回収できていない候補は同じ Store に残り、削除要求を再送すると回収を再試行する。 [バイト列の保持と回収](../20_basic_design/02_history_and_artifacts.md#ディレクトリとバイト列)
 
+### 復旧、保護と解除
+
+生存記録の喪失で終端を確定できないときは、書き込み権限を持つ運用者が対象の起動を照合し、復旧と保護の要否を決める。次の取得では `request_id` を省略すると、読んだ時点の結果を取得できる。
+
+`read(record="run_control", run_id=実行ID)` は、Store の場所と SQLite ファイル、実行と起動、現在の状態と保護に結び付いた `target` を返す。同じ場所を指すシンボリックリンクから同じ対象を取得できる。移設・複製した先やファイルを交換した後は、操作する先で新たに `target` を読む。ここでの `target` は、そのホストから見えるファイルのデバイス番号と inode に基づく。
+
+結果の `liveness` は、照合したロックの `locked`、`released`、または記録が欠けた場合などの `unavailable` を示す。ロックは通常の回収中にも保持される。PID は記録の値であり、端末からの独立した観測を `evidence` に記録できる。`continuation` は続きの占有を示す。`checkpoint_protections` は、利用中の実行による保護の理由と、管理操作による保護を設定した要求 ID を、保存点ごとに返す。
+
+各操作に `target`、`request_id`、`actor`、`reason` を指定する。`actor` は実行主体として申告するラベルで、呼び出したプロセスのホスト名、実効 UID と PID は別の `caller` に記録する。`evidence` は観測した事実を文字列の配列で指定する。Store の書き込み権限でこれらの操作を利用できる。
+
+| 操作 | 指定するフィールドと動作 |
+| --- | --- |
+| `recover_run` | `decision` に旧起動の停止・隔離について採用した判断と根拠を記す。Store が書き手を遮断して終端を確定すると `interrupted` になる。通常の回収で書き手の起動失敗を確認できた場合は、診断と `failed` を記録する。既定で `retain_input_protections=true` と `retain_continuation=true` により保護中の保存点と続きの占有を管理用に保持する。復旧と同時に対象の自動保護または占有を解くには該当フィールドを `false` にする。以前の管理操作で設定した保護は、その操作の要求 ID とともに続く。 |
+| `protect_checkpoints` | バイト列が保持されている `checkpoint_ids` を指定する。対象の実行に属する削除保護を設定し、終端後にも保持する。 |
+| `release_protection` | 解除する `checkpoint_ids` を指定する。続きの管理用占有を解除するには `release_continuation=true` を独立に指定する。実行中の自動保護と他の実行が所有する保護は引き続き有効である。バイト列の削除には `delete_checkpoint_state` を使う。 |
+
+同じ Store と起動に対する同じ要求 ID と引数の再送は既存の結果を返し、操作を重ねない。別の要求では `target` の状態を照合し、対象や保護が変わっていれば `target_changed` を返す。ロックを確認できて保持中なら `recover_run` は `writer_active` を返す。解放済みの照合記録があるときは、既定で通常の回収でログを保存する。ログの破損で回収できないときは、破損の観測を記録して `capture_output=false` で操作できる。応答の `recovery_observation` にはロックの観測、終端を確定した経路、取得した根拠の範囲とログの処理を載せる。
+
+結果は、操作前後の状態、対象、指定した引数、呼び出し元の観測情報、確定時刻、結果を返す。`read(record="run_control_history", run_id=実行ID)` は確定済みの操作を `operation_id` 順で返す。ページの境界もこの ID を使う。管理復旧された実行は `status`、`wait`、実行の一件取得に `recovery_request_id` を含める。 [実行記録を失った後の運用](../90_operations_and_maintenance/01_data_and_backup.md#実行記録を失った後の復旧)
+
 ### 記録の読み取りとバイト列
 
 `read` は `record` と識別子で一件または一覧を指定する。一件は応答の直下に公開フィールドを持つ。一覧はその種類名の配列を持ち、`limit`、`after`、`through` のいずれかを指定すると `page` に継続用の境界も返す。書き込み可能な `Store` に `request_id` を渡すと、その一件またはページの応答 JSON を保存して同じ要求の再送に使う。 [識別子とページの境界](10_evaluation_history_api.md)
 
-`blobs` にバイト列を載せるのは、実行、保存点、ログ、サンプル、評価の名前付きバイト列の一件取得である。版と評価の一件はダイジェストを JSON に含め、バイト列はサンプルまたは `evaluation_blob` の取得で読む。
+`blobs` にバイト列を載せるのは、実行、保存点、ログ、サンプル、評価の名前付きバイト列、保持済みの traceback がある起動診断の一件取得である。版と評価の一件はダイジェストを JSON に含め、バイト列はサンプルまたは `evaluation_blob` の取得で読む。 [起動診断を読む](10_evaluation_history_api.md#起動診断を読む)
 
 実行の一件は、開始受領を指す `start_request_id` と、受理した `external_corpora`、`accepted_evaluation_input` を返す。`accepted_evaluation_input` は評価だけの実行に対し、受理時に選んだ入力を示す。外部予測を取り込んだ場合は、取り込み時に確定したバイト版への参照となる。開始時に評価入力を受け取らない学習計画では `null` となる。 [評価の履歴](10_evaluation_history_api.md#評価結果をたどる)
 
@@ -44,7 +64,7 @@ CLI は個別フィールドと同じ構成の YAML を `--config` で受けら�
 
 ## CLI の起動
 
-`automl` または `python -m automl` で七つの公開操作を呼ぶ。`--store`、`--request-id`、`--blob-dir`、`--read-only` は操作名の前後に置ける。`--read-only` は `status`、`wait`、`read` で使う。`read` で `--request-id` を省略した場合も読み取り専用になる。成功時の JSON は標準出力、エラーの JSON は標準エラーへ出る。
+`automl` または `python -m automl` で公開操作を呼ぶ。`--store`、`--request-id`、`--blob-dir`、`--read-only` は操作名の前後に置ける。`--read-only` は `status`、`wait`、`read` で使う。`read` で `--request-id` を省略した場合も読み取り専用になる。成功時の JSON は標準出力、エラーの JSON は標準エラーへ出る。
 
 ```sh
 automl --store data/store --read-only status --run-id 1
@@ -81,7 +101,11 @@ automl read --record usages --run-id 1 --process 0 --through 1000 --limit 100
 | `not_found` | 指定した ID や store が無い |
 | `invalid_request` | 受領済みの要求と別内容である場合を除き、決めた規則に反する |
 | `request_conflict` | 受け付け済みの要求 ID に対し、操作または引数が違う |
-| `continuation_busy` | 同じ保存点を続きに使う未終了の実行がすでにある |
+| `continuation_busy` | 同じ保存点を続きに使う未終了の実行または管理用の占有がすでにある |
+| `target_changed` | 管理操作の対象と現在の Store、起動または状態が異なる |
+| `writer_active` | 復旧対象の照合済みのロックを保持中である |
+| `incompatible_writer` | 版の切り替え時、別起動で旧版の照合済みロックを保持中である |
+| `legacy_writer_unconfirmed` | 版の切り替えのため、照合不能な別起動について外部の停止・隔離の確認が必要である |
 | `invalid_config` | 計画と部品の設定が解決できない |
 | `invalid_store` | 有効な blob 参照の実体が欠けているか、内容がダイジェストと一致しないなど、store が不正である |
 | `unsupported_store` | SQLite のスキーマ版が、この読み手の知っている版でない |

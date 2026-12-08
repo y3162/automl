@@ -79,6 +79,8 @@ class GANUpdate:
                 torch.nn.utils.clip_grad_norm_(getattr(self.model, name).parameters(), self.grad_clip,
                                                error_if_nonfinite=True)
         optimizer.step()
+        if not optimizer.state:
+            raise ValueError(f"{optimizer_name} produced no AdamW history after an update")
         require_finite_state({name: getattr(self.model, name).state_dict() for name in names}, "model")
         require_finite_state(optimizer.state_dict(), f"training.{optimizer_name}")
         self._broadcast(names)
@@ -231,27 +233,77 @@ class GANUpdate:
                 raise ValueError(f"{name} learning rate state is inconsistent with its optimizer")
 
     @staticmethod
-    def _validate_optimizer(optimizer, name):
-        parameters = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+    def _optimizer_scalar(value):
+        if isinstance(value, torch.Tensor) and value.numel() == 1:
+            value = value.item()
+        if type(value) in (int, float):
+            try:
+                if math.isfinite(value):
+                    return value
+            except OverflowError:
+                pass
+        return None
+
+    @classmethod
+    def _validate_optimizer_group(cls, group, name):
+        betas = group.get("betas")
+        if not isinstance(betas, (tuple, list)) or len(betas) != 2:
+            raise ValueError(f"{name} requires two betas")
+        for beta in betas:
+            value = cls._optimizer_scalar(beta)
+            if value is None or not 0 <= value < 1:
+                raise ValueError(f"{name} betas must be finite and in [0, 1)")
+        for field in ("eps", "weight_decay"):
+            value = cls._optimizer_scalar(group.get(field))
+            if value is None or value < 0:
+                raise ValueError(f"{name} {field} must be finite and nonnegative")
+        for field in ("amsgrad", "maximize", "capturable", "differentiable"):
+            if type(group.get(field, False)) is not bool:
+                raise ValueError(f"{name} {field} must be a boolean")
+        for field in ("foreach", "fused"):
+            value = group.get(field)
+            if value is not None and type(value) is not bool:
+                raise ValueError(f"{name} {field} must be a boolean or null")
+
+    @classmethod
+    def _validate_moments(cls, entries, name):
+        steps = {}
         negative_moments = {}
-        for parameter, moments in optimizer.state.items():
-            if id(parameter) not in parameters:
-                raise ValueError(f"{name} has state for an unknown parameter")
-            for field in ("exp_avg", "exp_avg_sq"):
+        for parameter, moments, amsgrad in entries:
+            if not isinstance(moments, dict):
+                raise ValueError(f"{name} requires a mapping for each parameter state")
+            variance_fields = ("exp_avg_sq", "max_exp_avg_sq") if amsgrad else ("exp_avg_sq",)
+            for field in ("exp_avg", *variance_fields):
                 moment = moments.get(field)
                 if not isinstance(moment, torch.Tensor) or moment.shape != parameter.shape:
                     raise ValueError(f"{name} {field} shape does not match its parameter")
-            variance = moments["exp_avg_sq"]
-            if variance.is_complex():
-                variance = torch.view_as_real(variance)
-            negative_moments.setdefault(variance.device, []).append((variance < 0).any())
-            step = moments.get("step")
-            count = step.item() if isinstance(step, torch.Tensor) and step.numel() == 1 else None
-            if type(count) not in (int, float) or not math.isfinite(count) or count < 0 or int(count) != count:
+            for field in variance_fields:
+                variance = moments[field]
+                if variance.is_complex():
+                    variance = torch.view_as_real(variance)
+                negative_moments.setdefault((field, variance.device), []).append((variance < 0).any())
+            count = cls._optimizer_scalar(moments.get("step"))
+            if count is None or count < 0 or int(count) != count:
                 raise ValueError(f"{name} step must be a finite nonnegative integer")
+            steps[id(parameter)] = int(count)
+        for (field, _), flags in negative_moments.items():
+            if torch.stack(flags).any().item():
+                raise ValueError(f"{name} {field} must be nonnegative")
+        return steps
+
+    @classmethod
+    def _validate_optimizer(cls, optimizer, name):
+        parameters = {}
+        for group in optimizer.param_groups:
+            cls._validate_optimizer_group(group, name)
+            parameters.update((id(parameter), group.get("amsgrad", False)) for parameter in group["params"])
+        entries = []
+        for parameter, moments in optimizer.state.items():
+            if id(parameter) not in parameters:
+                raise ValueError(f"{name} has state for an unknown parameter")
+            entries.append((parameter, moments, parameters[id(parameter)]))
         require_finite_state(optimizer.state_dict(), f"training.{name}")
-        if any(torch.stack(flags).any().item() for flags in negative_moments.values()):
-            raise ValueError(f"{name} exp_avg_sq must be nonnegative")
+        return cls._validate_moments(entries, name)
 
     def training_state(self, device):
         for name in ("optim_g", "optim_d"):
@@ -266,24 +318,81 @@ class GANUpdate:
             "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
         }
 
-    def restore_training(self, state, device):
-        for key in ("optim_g", "optim_d"):
-            optimizer = getattr(self, key)
-            saved = state[key]
-            groups = []
-            for source, target in zip(saved["param_groups"], optimizer.param_groups, strict=True):
-                names = target["param_names"]
-                group = {**source, "param_names": names}
-                if "param_names" in source:
-                    ids = dict(zip(source["param_names"], source["params"], strict=True))
-                    if (ids.keys() != set(names) or len(ids) != len(source["params"])
-                            or len(set(ids.values())) != len(ids)):
-                        raise ValueError(f"{key} parameters do not match the saved parameter names")
-                    group["params"] = [ids[name] for name in names]
-                # Older snapshots rely on the model's original parameter order.
-                groups.append(group)
-            optimizer.load_state_dict({**saved, "param_groups": groups})
-            self._validate_optimizer(optimizer, key)
+    @classmethod
+    def _restore_optimizer(cls, optimizer, saved, name, *, allow_legacy_position):
+        if not isinstance(saved, dict):
+            raise ValueError(f"{name} requires a saved optimizer mapping")
+        source_groups = saved.get("param_groups")
+        if not isinstance(source_groups, (tuple, list)) or len(source_groups) != len(optimizer.param_groups):
+            raise ValueError(f"{name} parameter group count does not match the saved optimizer")
+        groups, matching, parameters = [], [], {}
+        for number, (source, target) in enumerate(zip(source_groups, optimizer.param_groups, strict=True)):
+            label = f"{name} group {number}"
+            if not isinstance(source, dict):
+                raise ValueError(f"{label} requires a saved parameter group mapping")
+            names = target["param_names"]
+            indices = source.get("params")
+            if not isinstance(indices, (tuple, list)) or len(indices) != len(names):
+                raise ValueError(f"{label} parameter count does not match the saved optimizer")
+            if (any(type(index) is not int or index < 0 for index in indices)
+                    or len(set(indices)) != len(indices) or parameters.keys() & set(indices)):
+                raise ValueError(f"{name} parameters do not match: state IDs must be unique nonnegative integers")
+            if "param_names" in source:
+                saved_names = source["param_names"]
+                if (not isinstance(saved_names, (tuple, list)) or len(saved_names) != len(names)
+                        or any(not isinstance(saved_name, str) or not saved_name for saved_name in saved_names)
+                        or set(saved_names) != set(names)):
+                    raise ValueError(f"{name} parameters do not match the saved parameter names in group {number}")
+                by_name = dict(zip(saved_names, indices, strict=True))
+                indices = [by_name[param_name] for param_name in names]
+                matching.append("name")
+            else:
+                if allow_legacy_position is not True:
+                    raise ValueError(
+                        f"{label} has no saved parameter names. Set resume_optimizer_matching=allow_legacy_position "
+                        "only if the saved and current parameter order match."
+                    )
+                matching.append("position")
+            cls._validate_optimizer_group(source, label)
+            groups.append({**source, "params": indices, "param_names": names})
+            amsgrad = source.get("amsgrad", False)
+            parameters.update(
+                (index, (parameter, amsgrad))
+                for index, parameter in zip(indices, target["params"], strict=True)
+            )
+        slots = saved.get("state")
+        if not isinstance(slots, dict) or any(type(index) is not int or index not in parameters for index in slots):
+            raise ValueError(f"{name} has state for an unknown parameter ID")
+        # Validate serialized slots before PyTorch casts their values to the live parameter types.
+        steps = cls._validate_moments(
+            ((parameter, slots[index], amsgrad) for index, (parameter, amsgrad) in parameters.items()
+             if index in slots), name,
+        )
+        optimizer.load_state_dict({**saved, "param_groups": groups})
+        if cls._validate_optimizer(optimizer, name) != steps:
+            raise ValueError(f"{name} step changed during restoration")
+        return matching
+
+    @staticmethod
+    def _restore_numpy_rng(state):
+        if not isinstance(state, tuple) or len(state) != 5:
+            raise ValueError("Invalid NumPy MT19937 state in speech checkpoint")
+        algorithm, words, position, has_gauss, cached_gauss = state
+        # NumPy's legacy setter can coerce these fields while loading MT19937.
+        if (algorithm != "MT19937" or not isinstance(words, (list, tuple)) or len(words) != 624
+                or any(type(word) is not int or not 0 <= word < 2**32 for word in words)
+                or type(position) is not int or not 0 <= position <= 624
+                or type(has_gauss) is not int or has_gauss not in (0, 1)
+                or type(cached_gauss) is not float or not math.isfinite(cached_gauss)):
+            raise ValueError("Invalid NumPy MT19937 state in speech checkpoint")
+        np.random.set_state(state)
+
+    def restore_training(self, state, device, *, allow_legacy_position=False):
+        matching = {
+            key: self._restore_optimizer(getattr(self, key), state[key], key,
+                                         allow_legacy_position=allow_legacy_position)
+            for key in ("optim_g", "optim_d")
+        }
         for key in ("scheduler_g", "scheduler_d"):
             scheduler = getattr(self, key)
             saved = state[key]
@@ -292,17 +401,18 @@ class GANUpdate:
             scheduler.load_state_dict(saved)
         self._validate_schedulers()
         random.setstate(state["python"])
-        np.random.set_state(state["numpy"])
+        self._restore_numpy_rng(state["numpy"])
         torch.set_rng_state(state["torch"])
         if device.type == "cuda":
             torch.cuda.set_rng_state(state["cuda"], device)
+        return matching
 
 
 _TRAINER_DEFAULTS = {
     "epochs": 100, "max_steps": None, "batch_size": 8, "micro_batch_size": 8, "window": 48000,
     "seed": 42, "device": "cuda", "learning_rate": 0.0002, "gamma": 0.99, "grad_clip": None,
     "valid_frame_aggregation": False, "save_every": None, "selection_metric": None, "train_split": "train",
-    "evaluators": None, "resume_lr": "restore",
+    "evaluators": None, "resume_lr": "restore", "resume_optimizer_matching": "named_only",
 }
 
 class GuidedSEMambaPPTrainer(Trainer):
@@ -319,6 +429,7 @@ class GuidedSEMambaPPTrainer(Trainer):
         self.seed, self.device = values["seed"], self.devices[0]
         self.learning_rate, self.gamma, self.grad_clip = (values[key] for key in ("learning_rate", "gamma", "grad_clip"))
         self.resume_lr = values["resume_lr"]
+        self.resume_optimizer_matching = values["resume_optimizer_matching"]
         self.valid_frame_aggregation = values["valid_frame_aggregation"]
         self.save_every, self.selection_metric = values["save_every"], values["selection_metric"]
         self.train_split = values["train_split"]
@@ -344,6 +455,8 @@ class GuidedSEMambaPPTrainer(Trainer):
                 raise ValueError(f"{key} must be finite and positive")
         if values["resume_lr"] not in ("restore", "override"):
             raise ValueError("resume_lr must be restore or override")
+        if values["resume_optimizer_matching"] not in ("named_only", "allow_legacy_position"):
+            raise ValueError("resume_optimizer_matching must be named_only or allow_legacy_position")
         if type(values["valid_frame_aggregation"]) is not bool or type(values["seed"]) is not int:
             raise ValueError("Expected a boolean valid_frame_aggregation and an integer seed")
         devices = values["device"] if isinstance(values["device"], list) else [values["device"]]
@@ -394,6 +507,12 @@ class GuidedSEMambaPPTrainer(Trainer):
         keys = {"optim_g", "optim_d", "scheduler_g", "scheduler_d", "python", "numpy", "torch", "cuda", "epoch_order"}
         if not isinstance(state, dict) or state.keys() - {"transform_states"} != keys:
             raise ValueError("Incomplete training state in speech checkpoint")
+        if progress["step"]:
+            for name in ("optim_g", "optim_d"):
+                optimizer = state[name]
+                slots = optimizer.get("state", {}) if isinstance(optimizer, dict) else None
+                if isinstance(slots, dict) and not slots:
+                    raise ValueError(f"{name} has no saved AdamW history after a recorded speech update")
         order = state.pop("epoch_order")
         offset = progress["offset"]
         if offset:
@@ -413,9 +532,12 @@ class GuidedSEMambaPPTrainer(Trainer):
         self._resume_state(training_state, progress)
 
     def _restore_update(self, update, state):
-        update.restore_training(state, self.device)
+        matching = update.restore_training(
+            state, self.device, allow_legacy_position=self.resume_optimizer_matching == "allow_legacy_position",
+        )
         if self.resume_lr == "override":
             update.override_learning_rates(self.learning_rate, self.gamma)
+        return matching
 
     def _training_state(self, update, order, offset, *, wave_crop=None):
         state = {**update.training_state(self.device), "epoch_order": order if offset else None}
@@ -518,11 +640,8 @@ class GuidedSEMambaPPTrainer(Trainer):
         seed_training_stream(self.seed, cuda=cuda)
         restored_conditions = {}
         if restored_update is not None:
-            self._restore_update(update, restored_update)
-            restored_conditions["optimizer_parameter_matching"] = {
-                key: ["name" if "param_names" in group else "position" for group in restored_update[key]["param_groups"]]
-                for key in ("optim_g", "optim_d")
-            }
+            restored_conditions["optimizer_parameter_matching"] = self._restore_update(update, restored_update)
+            restored_conditions["resume_optimizer_matching"] = self.resume_optimizer_matching
         self._log("training_conditions", resume_lr=self.resume_lr if restored_update is not None else None,
                   optimizer_settings=update.learning_conditions(), **restored_conditions)
 
@@ -644,7 +763,7 @@ class GuidedSEMambaPPTrainer(Trainer):
         with torch.random.fork_rng(devices=devices):
             try:
                 update = self._build_update(models["model"], prepare_recognizers=False)
-                update.restore_training(state, self.device)
+                self._restore_update(update, state)
             finally:
                 random.setstate(python_rng)
                 np.random.set_state(numpy_rng)

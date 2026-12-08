@@ -194,6 +194,57 @@ Database.prepare_blob = fail_preparation
     assert {name: workspace.log(lost, name) for name in logs} == logs
 
 
+def test_writer_recovers_an_unrelated_aborted_store_write(workspace):
+    run_id = workspace.start(components=training({"gate": "before-journal-rollback"}))
+    child = workspace.entered("before-journal-rollback", run_id=run_id)
+    database = workspace.directory / "store.sqlite"
+
+    # Force cache spilling to leave a hot rollback journal on process exit.
+    subprocess.run(
+        [sys.executable, "-c", """
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+conn = sqlite3.connect(path)
+conn.execute("PRAGMA cache_size = 2")
+conn.execute("BEGIN IMMEDIATE")
+arguments = json.dumps({"body": "x" * 350_000, "corrects_id": None, "evidence": []})
+conn.execute(
+    "INSERT INTO requests (request_id, operation, arguments, result) "
+    "VALUES ('aborted-write', 'judge', ?, '{}')",
+    (arguments,),
+)
+journal = path.with_name("store.sqlite-journal")
+with journal.open("rb") as stream:
+    assert stream.read(8).hex() == "d9d505f920a163d7", "SQLite did not spill dirty pages"
+os._exit(0)
+""", str(database)],
+        check=True, timeout=20,
+    )
+
+    # Neither the parent nor the child makes a Store request while parked.
+    # The writer's normal supervision is the only path that can recover it.
+    journal = database.with_name("store.sqlite-journal")
+    deadline = time.monotonic() + 15
+    while journal.exists():
+        assert time.monotonic() < deadline, "The writer did not recover the abandoned journal."
+        time.sleep(.02)
+    assert process_is_live(child["pid"])
+    assert workspace.reader.status(run_id=run_id).payload["state"] == "running"
+    workspace.release("before-journal-rollback")
+    workspace.wait(run_id)
+
+    checkpoint = workspace.reader.read(record="checkpoint", checkpoint_id=workspace.checkpoint(run_id))
+    assert checkpoint.blobs[checkpoint.payload["state_digest"]] == b"checkpoint state"
+    assert workspace.store.judge(request_id="aborted-write", body="Retried after rollback").payload == {
+        "judgment_id": 1,
+    }
+
+
 def test_writer_and_child_outlive_the_accepting_process(workspace):
     start_script = """
 import json

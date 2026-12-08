@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from automl.evaluator import Evaluator
+from automl.runtime import Interrupted as StoreInterrupted
 from automl.transform import Transform
 
 from .features import feature_array, require_components, sample_label
@@ -135,6 +136,8 @@ class Accuracy(Evaluator):
 
     def measure(self, samples, predict, *, by_id, record_result, check_stop, log_failure):
         """Score in split order while preserving completed measurements across errors."""
+        from automl.experiment.runtime import Interrupted as LegacyInterrupted
+
         max_attempts = 1 + (self.max_retries if by_id is None and self.on_error == "retry" else 0)
         seen = set()
         included = []
@@ -158,6 +161,8 @@ class Accuracy(Evaluator):
                     predicted, stages = predict(sample)
                     if not isinstance(predicted, (int, float)) or predicted not in (0, 1):
                         raise ValueError("expected a binary prediction")
+                except (StoreInterrupted, LegacyInterrupted):
+                    raise
                 except Exception as exc:
                     if attempt == max_attempts:
                         failure = {"sample_id": sample_id, "reason": str(exc), "attempts": attempt}

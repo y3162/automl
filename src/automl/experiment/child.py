@@ -97,7 +97,7 @@ def _is_deferred(procedure):
 
 
 def execute(tree: Path):
-    environment = ExecutionEnvironment(tree)
+    environment = ExecutionEnvironment()
     config = runtime._request(
         "initialize", python_implementation=platform.python_implementation(),
         python_version=platform.python_version(), packages=_prepare_component_imports(tree),

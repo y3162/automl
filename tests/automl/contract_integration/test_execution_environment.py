@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import zlib
+from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -128,6 +129,42 @@ def test_run_records_relative_dependency_at_execution_directory(workspace, tmp_p
         "mapped": False, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
     }
     assert f"{path}/{entry}" not in files
+
+
+def test_run_observes_a_native_library_loaded_from_the_source_archive(workspace):
+    source = workspace.project / "src"
+    library = source / "archived-library.so"
+    shutil.copyfile(zlib.__file__, library)
+    (source / "archive_trainer.py").write_text(
+        """from ctypes import CDLL
+from pathlib import Path
+
+from automl import runtime
+
+class Trainer:
+    def __init__(self, settings):
+        pass
+
+    def run(self, components):
+        path = Path(__file__).with_name("archived-library.so")
+        loaded = CDLL(str(path))
+        runtime.record_log("library-path", loaded._name.encode("utf-8"))
+""",
+        encoding="utf-8",
+    )
+    components = training()
+    components[0]["class_name"] = "archive_trainer.Trainer"
+    run_id = workspace.start(components=components)
+    workspace.wait(run_id)
+
+    result = workspace.reader.read(record="run", run_id=run_id)
+    with ZipFile(BytesIO(result.blobs[result.payload["source_digest"]])) as archive:
+        assert archive.read("src/archived-library.so") == library.read_bytes()
+    path = workspace.log(run_id, "library-path").decode("utf-8")
+    assert _files(result.payload)[path] == {
+        "path": path, "modules": [], "mapped": True,
+        "sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
+    }
 
 
 def test_run_distinguishes_active_common_code_and_same_version_dependency_builds(workspace, tmp_path):

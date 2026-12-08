@@ -100,15 +100,26 @@ automl wait --request-id speech-a7-smoke-wait --run-id 1
 
 保存点のバイト列は `torch.save` 形式で、`model` に `generator`、`mrd`、`cqt` の PyTorch `state_dict` を、`training` に両 optimizer、両 scheduler、乱数状態を格納する。データ版と学習分割は状態に、エポック、次の発話位置、更新数は `progress` に記録する。エポック途中では使用中の発話 ID の順列を `training.epoch_order` に保持する。エポック境界の `epoch_order` は `null` とする。状態付き `wave_crop` を使う場合は、部品が `export_state` で返した値を `training.transform_states` に保存し、続行時に `import_state` で復元する。部品は保存形式に収まる状態を出力し、対応する状態を読み込める必要がある。Parakeet は固定リビジョンの外部重みとして読み込む。
 
-optimizer 更新後にモデルと AdamW の状態を確認し、エポック末尾の scheduler 適用後に学習率を確認する。保存と復元の両方でモデルと学習状態の有限性、AdamW moment の形状、二次モーメントの非負性、更新回数が非負整数であること、optimizer と scheduler の学習率の整合を調べる。新しい保存点は AdamW の状態番号に対応するパラメータ名を持ち、復元はその名前を使う。パラメータ名の記録を持たない従来の保存点で続行する場合は、作成時と同じパラメータの登録順を持つ実装を使う。異常が生じた学習は失敗とし、確定済みの有効な保存点は保持する。
+optimizer 更新後にモデルと AdamW の状態を確認し、エポック末尾の scheduler 適用後に学習率を確認する。保存と復元の両方でモデルと学習状態の有限性、AdamW moment の形状、二次モーメントの非負性、更新回数が非負整数であること、optimizer と scheduler の学習率の整合を調べる。復元では、型変換前の moment と更新回数、AdamW の係数の有効範囲、NumPy の MT19937 状態も確認する。新しい保存点は AdamW の状態番号に対応するパラメータ名を持つ。異常が生じた学習は失敗とし、確定済みの有効な保存点は保持する。
 
 各エポックの終わりに保存点を作り、`validation` があればその保存点を入力にして WER を測定する。`selection_metric: wer` のときはその実行の保持中の採点済み候補から最小値を選び、`checkpoint_selection` ログに保存点と評価の ID を記録する。途中のエポックで終わるなど該当候補が0件なら、学習は最終状態を保存し、そのログに理由を記録する。後段の評価を予定していた場合はスキップとなる。得点のない保存点も継続に使える。`selection_metric: null` では最終保存点を後段の評価に渡す。
 
-学習後に評価を行う場合は設定の `plan` を `train_then_evaluate` にし、`trainer` の設定に `evaluators: [validation]` など呼ぶ評価部品名を順番に指定する。`plan: train` では `evaluators` を省略する。評価だけを実行するときは `plan: evaluate` と `evaluation_input: {input_kind: checkpoint, input_checkpoint_id: 1}` を指定し、実際の保存点 ID に差し替える。後段と単独の WER 評価は既定で順序整数 0 を使う。一つの実行で複数の WER 評価部品を呼ぶときは、独立した評価ごとに異なる `ordinal` を指定する。内部検証の順序整数は、後段の評価部品が持つ順序整数を避けて割り当てる。エポック末尾の保存点は検証開始前に確定する。検証の完了は呼び出しと集計の履歴で確認できる。中断した検証をやり直す場合は、その保存点を評価だけの実行に指定できる。
+学習後に評価を行う場合は設定の `plan` を `train_then_evaluate` にし、`trainer` の設定に `evaluators: [validation]` など呼ぶ評価部品名を順番に指定する。`plan: train` では `evaluators` を省略する。評価だけを実行するときは `plan: evaluate` と `evaluation_input: {input_kind: checkpoint, input_checkpoint_id: 1}` を指定し、実際の保存点 ID に差し替える。後段と単独の WER 評価は既定で順序整数 0 を使う。一つの実行で複数の WER 評価部品を呼ぶときは、独立した評価ごとに異なる `ordinal` を指定する。内部検証の順序整数は、後段の評価部品が持つ順序整数を避けて割り当てる。エポック末尾の保存点は検証開始前に確定する。検証の完了は呼び出しと集計の履歴で確認できる。 [中断後の個別評価](#中断した検証を個別評価する)
 
 継続するときは保存点を作った実行の ID を `origin_run_id`、保存点 ID を `link_checkpoint_id` に渡し、`link_kind: continuation` を指定する。同じデータ版と分割でモデル、optimizer、scheduler、乱数、進捗を復元する。エポック途中から続けるときは、保存した順列の次の発話位置から消費する。Trainer の `seed` を変更したときは、次に開始するエポックの順序から反映する。crop は `wave_crop` の設定、発話 ID、エポックに従う。使用位置は続行した実行の1から記録する。
 
-Trainer の `settings.resume_lr` で続行時の学習率を選ぶ。`restore`（既定）では保存した AdamW の現在学習率と scheduler の減衰係数 `gamma` を復元する。`override` では AdamW の moment と更新回数、scheduler のエポック進捗を復元し、続行の最初の更新から設定の `learning_rate` と `gamma` を両 optimizer に適用する。エポックの終了時に、その時点の学習率へ選んだ `gamma` を乗じる。復元直後の値と選択を `training_conditions` に、各更新に使う値を `training_progress-<step>` の `optimizer_settings` に記録する。続行時の `training_conditions.optimizer_parameter_matching` は、各 optimizer のパラメータグループを名前で対応付けた場合に `name`、登録順を使った場合に `position` を記録する。
+Trainer の `settings.resume_lr` で続行時の学習率を選ぶ。`restore`（既定）では保存した AdamW の現在学習率と scheduler の減衰係数 `gamma` を復元する。`override` では AdamW の moment と更新回数、scheduler のエポック進捗を復元し、続行の最初の更新から設定の `learning_rate` と `gamma` を両 optimizer に適用する。エポックの終了時に、その時点の学習率へ選んだ `gamma` を乗じる。復元直後の値と選択を `training_conditions` に、各更新に使う値を `training_progress-<step>` の `optimizer_settings` に記録する。
+
+Trainer の `settings.resume_optimizer_matching` の既定値は `named_only`。一つでも名前の記録が無い optimizer グループがあれば、続行は学習更新前に失敗する。旧形式の保存元と現在の実装が同じ登録順だと判断して位置順の復元を使う場合は、Trainer に次の設定を指定する。
+
+```yaml
+settings:
+  resume_optimizer_matching: allow_legacy_position
+```
+
+この指定は、名前の記録が無いグループについて呼び出し元がその順序を仮定するものである。名前の記録を持つグループでは常に名前で照合する。同名の重複、現行の名前との不一致、状態 ID の重複や未定義の参照、不正な moment や scheduler はどちらの設定でも拒否する。更新済みの保存点には両 optimizer の履歴が必要で、勾配が一度も付かなかった個別パラメータの状態は省略できる。単独評価と重みの初期化はモデル状態を使い、名前の記録が無い保存点も利用できる。
+
+明示した方針は `read(record="run", run_id=...)` の Trainer 設定に残る。続行時の `training_conditions` ログに `resume_optimizer_matching` と、実際の `optimizer_parameter_matching` を記録する。後者は `optim_g` と `optim_d` ごとにグループ順の `name` または `position` を持つ。位置順で続行した後の保存点にも名前が付く。その続行で採用した仮定は、保存点の作成元 run と続行リンクの `origin_run_id`、`link_checkpoint_id` をたどり、元の続行のログで参照できる。拒否時の理由は実行の学習段階に記録する。 [記録の読取り](../../30_detailed_design/10_evaluation_history_api.md)
 
 重みから学習を初期化するときは `link_kind: initialization` と、保存点 ID と `component_name: model` を持つ `initialization_inputs` 一件を指定する。例えば保存点 12 は `initialization_inputs: [{checkpoint_id: 12, component_name: model}]` で指定できる。optimizer、scheduler、乱数、進捗は初期値から始める。 [継続・初期化の結合試験](../../../tests/methods/test_speech_store.py)
 
@@ -117,3 +128,28 @@ Trainer の `settings.resume_lr` で続行時の学習率を選ぶ。`restore`�
 16 kHz に変換した強調入力が反射パディング付き STFT に必要な長さ（SEMamba++ では201点）より短ければ、末尾をゼロで埋める。逆 STFT の後に追加部分を切り、元のサンプリングレートと長さへ戻す。Parakeet へは実際のサンプル数を渡す。Parakeet の前処理内では、STFT の反射パディングと2フレーム以上の特徴量の正規化に必要な長さ（このチェックポイントでは257点）まで短い入力をゼロで埋める。
 
 学習では、元音声が `WaveCrop` の窓より短い場合にゼロパディングを行い、元の内容長を保持する。窓長には選んだ生成器と判別器の計算が成立する設定を使う。学習用の `model.generator(clean, noisy, lengths)` は、強調波形 `audio` と損失計算に使うスペクトルを返す。
+
+### 中断した検証を個別評価する
+
+中断した実行の `evaluations` と `evaluation_calls` を読み、検証が使用した `input_checkpoint_id` と呼び出した評価部品名を確認する。`checkpoint` でその保存点の `state_digest` が残っていることを確認する。`evaluation_targets-<evaluation_id>` のログがあれば、記録した版・分割・対象順・上限を参照できる。呼び出しの開始や一部の測定だけで、WER が確定したとは判断できない。
+
+同じ条件で測定するときは学習設定を別ファイルへコピーし、`plan: evaluate` にする。再構成に必要な `external_corpora`、`dataset`、`model` と、検証に使った `WordErrorRate` の部品・設定を残し、Trainer と学習用の窓切り出し部品を外す。登録済みの版を明示する場合は `dataset.settings.version_id` を指定し、生成用の `manifest`、`recipe`、`snr_shift_db`、`sha256` を設定から外す。評価入力に、確認した保存点の整数 ID を渡す。
+
+```yaml
+plan: evaluate
+evaluation_input:
+  input_kind: checkpoint
+  input_checkpoint_id: 12
+```
+
+```sh
+automl --store "$STORE" start --request-id speech-reevaluate-12 --config "$EVAL_CONFIG"
+# RUN に start が返した run_id を指定する
+automl --store "$STORE" wait --request-id speech-reevaluate-12-wait --run-id "$RUN"
+automl --store "$STORE" read --record evaluation_calls --run-id "$RUN"
+automl --store "$STORE" read --record evaluations --run-id "$RUN"
+# EVAL に evaluations が返した evaluation_id を指定する
+automl --store "$STORE" read --record evaluation --evaluation-id "$EVAL"
+```
+
+`input_checkpoint_id`、測定の版・発話、集計の `split`・`test_material`・`limit` を照合する。WER は全対象の測定と `complete: true` を持つ集計から読む。中断・失敗時の測定は元の評価に留まり、再測定は新しい評価に記録される。続きの実行を開始した際の選択候補は、その実行で採点した保存点である。異なる設定や互換実装での評価は、新しい実行の設定と固定ソースを参照して比較する。[評価結果の公開記録](../../30_detailed_design/10_evaluation_history_api.md#評価結果をたどる)

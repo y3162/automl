@@ -3,7 +3,7 @@
 import time
 from contextlib import ExitStack
 
-from . import acceptance, lifecycle, operations, records
+from . import acceptance, administration, lifecycle, operations, records
 from .database import Database, PublicationError, _is_busy
 from .values import ACTIVE, TERMINAL, Error, Result, json_text, nonempty, stored_json
 
@@ -15,6 +15,7 @@ _NORMALIZE = {
     "stop": operations.normalize_run,
     "wait": operations.normalize_wait,
     "delete_checkpoint_state": operations.normalize_delete,
+    **administration.NORMALIZE,
 }
 
 
@@ -89,16 +90,14 @@ class Store:
             nonempty(request_id, "request_id")
         return None if self.read_only else request_id
 
-    def _result(self, conn, operation, arguments, payload):
-        blobs = {}
-        if operation == "read":
-            blobs = records.result_blobs(self._database, conn, arguments, payload)
-        return Result(payload, blobs)
-
     def _lookup_response(self, operation, request_id, encoded):
         try:
             with self._database.observe(recover=True) as conn:
-                return _replay(_receipt(conn, request_id), operation, encoded)
+                previous = _replay(_receipt(conn, request_id), operation, encoded)
+                if previous is not None and operation in administration.NORMALIZE:
+                    arguments = stored_json(encoded, "run control arguments")
+                    administration.require_identity(conn, arguments["target"])
+                return previous
         except Error as error:
             if error.code != "not_found":
                 raise
@@ -160,42 +159,43 @@ class Store:
 
     def _execute_request(self, operation, request_id, fields, reconcile, observed_blobs):
         database = self._database
-        write = not self.read_only and (operation != "read" or request_id is not None)
+        write = not self.read_only
         try:
             with database.transaction(write=write, create=operation == "judge") as conn:
                 arguments, encoded, previous = _prepare(conn, operation, request_id, fields)
-                if previous is not None:
-                    self._sync_response(operation, request_id, previous)
-                    try:
-                        return self._result(conn, operation, arguments, previous)
-                    except Error as error:
-                        raise Error(error.code, error.detail, acceptance="accepted", operation=operation,
-                                    request_id=request_id, result=previous) from error
-                if request_id is not None:
-                    _insert_request(conn, request_id, operation, encoded)
+                if previous is None:
+                    if request_id is not None:
+                        _insert_request(conn, request_id, operation, encoded)
 
-                if operation == "status":
-                    if not self.read_only:
-                        reconcile(conn, arguments["run_id"])
-                    payload = operations.status_payload(conn, arguments["run_id"])
-                elif operation == "read":
-                    payload = records.read_payload(conn, arguments)
-                elif operation == "judge":
-                    payload = operations.judge(conn, request_id, arguments)
-                elif operation == "stop":
-                    payload = operations.stop(conn, request_id, arguments)
-                elif operation == "delete_checkpoint_state":
-                    payload = operations.delete_checkpoint_state(
-                        database, conn, arguments, reconcile=reconcile, observed_blobs=observed_blobs,
-                    )
-                else:
-                    raise AssertionError(operation)
+                    if operation == "status":
+                        if not self.read_only:
+                            reconcile(conn, arguments["run_id"])
+                        payload = operations.status_payload(conn, arguments["run_id"])
+                    elif operation == "judge":
+                        payload = operations.judge(conn, request_id, arguments)
+                    elif operation == "stop":
+                        payload = operations.stop(conn, request_id, arguments)
+                    elif operation == "delete_checkpoint_state":
+                        payload = operations.delete_checkpoint_state(
+                            database, conn, arguments, reconcile=reconcile, observed_blobs=observed_blobs,
+                        )
+                    elif operation in administration.NORMALIZE:
+                        payload = administration.apply(
+                            database, conn, request_id, operation, arguments,
+                            reconcile=reconcile, observed_blobs=observed_blobs,
+                        )
+                    else:
+                        raise AssertionError(operation)
 
-                if request_id is not None:
-                    _save_response(conn, request_id, payload)
-                return self._result(conn, operation, arguments, payload)
+                    if request_id is not None:
+                        _save_response(conn, request_id, payload)
+                    return Result(payload)
+                if operation in administration.NORMALIZE:
+                    administration.require_identity(conn, arguments["target"])
         except PublicationError as error:
             return self._resolve_write_failure(operation, request_id, encoded, error)
+        self._sync_response(operation, request_id, previous)
+        return Result(previous)
 
     def _accept_start(self, request_id, arguments, encoded, prepared):
         database = self._database
@@ -356,11 +356,49 @@ class Store:
 
     def read(self, *, request_id=None, **fields):
         """Read a record or a history page. Supply a request ID to record the result."""
-        return self._execute("read", request_id, fields)
+        request_id = self._request("read", request_id)
+        return self._database.retry_blob_read(
+            lambda observed_reads: self._read_request(request_id, fields, observed_reads),
+        )
+
+    def _read_request(self, request_id, fields, observed_reads):
+        database = self._database
+        previous = None
+        try:
+            with database.transaction(write=request_id is not None) as conn:
+                arguments, encoded, previous = _prepare(conn, "read", request_id, fields)
+                payload = records.read_payload(conn, arguments) if previous is None else previous
+                blobs = records.result_blobs(database, conn, arguments, payload, observed_reads=observed_reads)
+                if previous is None and request_id is not None:
+                    _insert_request(conn, request_id, "read", encoded)
+                    _save_response(conn, request_id, payload)
+        except PublicationError as error:
+            return self._resolve_write_failure("read", request_id, encoded, error)
+        except Error as error:
+            if previous is None:
+                raise
+            self._sync_response("read", request_id, previous)
+            raise Error(error.code, error.detail, acceptance="accepted", operation="read",
+                        request_id=request_id, result=previous) from error
+        if previous is not None:
+            self._sync_response("read", request_id, previous)
+        return Result(payload, blobs)
 
     def judge(self, *, request_id=None, **fields):
         """Append a judgment with its body, optional corrects_id and evidence."""
         return self._execute("judge", request_id, fields)
+
+    def recover_run(self, *, request_id=None, **fields):
+        """Fence a launch and choose which automatic protections to retain."""
+        return self._execute("recover_run", request_id, fields)
+
+    def protect_checkpoints(self, *, request_id=None, **fields):
+        """Record run-owned protections for specified retained checkpoints."""
+        return self._execute("protect_checkpoints", request_id, fields)
+
+    def release_protection(self, *, request_id=None, **fields):
+        """Release specified administrative protections or continuation occupancy."""
+        return self._execute("release_protection", request_id, fields)
 
     def delete_checkpoint_state(self, *, request_id=None, **fields):
         """Release unprotected state and process pending blob collection."""

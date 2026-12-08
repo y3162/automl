@@ -58,12 +58,14 @@ def stream_info(path: Path) -> tuple[int, int, int]:
             and header[8:16] == b"WAVEfmt "
             and header[36:40] == b"data"
         ):
-            fmt_size, codec, channels, rate, _, align = struct.unpack_from("<IHHIIH", header, 16)
+            fmt_size, codec, channels, rate, _, align, bits = struct.unpack_from("<IHHIIHH", header, 16)
             data_size = int.from_bytes(header[40:44], "little")
             if fmt_size == 16 and codec in (1, 3) and channels and rate and align and data_size != 0xFFFFFFFF:
                 if data_size > os.fstat(handle.fileno()).st_size - len(header):
                     raise ValueError(f"Truncated WAV data in {path}")
-                return rate, data_size // align, channels
+                sample_sizes = (8, 16, 24, 32) if codec == 1 else (32, 64)
+                if bits in sample_sizes and align == channels * (bits // 8) and data_size % align == 0:
+                    return rate, data_size // align, channels
     if (
         header[:4] == b"fLaC"
         and len(header) >= 42

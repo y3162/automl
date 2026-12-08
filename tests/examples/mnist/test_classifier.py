@@ -1,6 +1,7 @@
 """Check classifier updates and the two paths for evaluating digit predictions."""
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -55,6 +56,24 @@ def test_softmax_keeps_finite_large_logit_loss(target_logit):
     assert np.isfinite([expected, loss]).all()
     assert loss == pytest.approx(expected, abs=0, rel=1e-12)
     assert all(weights.dtype == np.float32 for weights in model.parameters.values())
+
+
+def test_softmax_keeps_finite_updates_when_the_rate_exceeds_float32():
+    model = SoftmaxClassifier()
+    model.parameters["weight"].fill(0)
+    model.parameters["bias"][0] = 20
+    rate = 1e40
+    loss = model.update(np.zeros((1, 784), dtype=np.float32), [0], rate)
+    relative_mass = math.exp(-20)
+    denominator = 1 + 9 * relative_mass
+    displacement = rate * relative_mass / denominator
+    expected_bias = [20 + 9 * displacement, *([-displacement] * 9)]
+    bias = model.parameters["bias"]
+    assert bias.dtype == np.float32
+    assert np.isfinite([loss, *bias, *expected_bias]).all()
+    assert loss == pytest.approx(math.log1p(9 * relative_mass), rel=2e-6, abs=0)
+    np.testing.assert_allclose(bias, expected_bias, atol=0, rtol=2e-6)
+    np.testing.assert_array_equal(model.parameters["weight"], 0)
 
 
 def test_mlp_minibatch_gradients_match_cross_entropy(tmp_path):

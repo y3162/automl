@@ -2,7 +2,9 @@
 
 ## 表定義
 
-`store.sqlite` の `user_version` は 2、`application_id` は `1095584817`（文字 `AML1`）である。符号化は UTF-8 にする。接続ごとに `PRAGMA foreign_keys = ON` を先に実行する。新しいファイルでは、表を作る前に符号化を定め、作成トランザクションで `application_id`、`user_version`、`project` の一行を書く。
+`store.sqlite` の `user_version` は初回公開時は 2、管理操作の受理後は 3 である。`application_id` は `1095584817`（文字 `AML1`）である。符号化は UTF-8 にする。接続ごとに `PRAGMA foreign_keys = ON` を先に実行する。新しいファイルでは、表を作る前に符号化を定め、作成トランザクションで `application_id`、`user_version`、`project` の一行を書く。
+
+version 3 では、管理操作を初めて受理するトランザクションで [管理操作の DDL](../../src/automl/experiment/run_control_schema.sql) を追加する。`run_control_operations` は実行、操作、要求 ID を追記順の整数で結び付ける。監査に使う応答と引数は `requests` に保持する。`checkpoint_protections` と `continuation_reservations` は管理操作が設定した保護または占有を指し、対応する解除の受理時に現在の行を取り除く。受理済みの管理操作と元の実行・保存点は履歴に残る。
 
 表は `STRICT` とし、参照整合性、呼び出しの観測結果、ページ取得に使う索引を以下の DDL で定める。外部キーは即時に検査し、`ON DELETE RESTRICT` にする。store が割り当てる整数 ID と版の `commit_order` は `INTEGER PRIMARY KEY AUTOINCREMENT` であり、1 以上である。確定済みの番号は再利用せず、ロールバックした番号は再利用できる。
 
@@ -18,7 +20,7 @@ JSON は UTF-8 で、オブジェクトのキーを Unicode のコードポイ�
 
 `NaN`、無限大、重複キーは `invalid_request` にする。判断の本文は別のテキスト列に保持する。
 
-確定後の変更は、進行に伴う実行と段階の更新、評価呼び出しの結果確定、保存点の保持参照 `state_digest` の解除に限る。実行の終端時刻、処理系、`execution_environment`、停止要求、段階の理由は空から一度だけ埋める。環境観測は `environment_observations` に追記する。評価段階の入力は `running` への遷移と同じトランザクションで一度だけ埋める。評価呼び出しの `outcome` は、正常復帰か例外を記録する際に `unconfirmed` から一度だけ変更し、`finished_at` と該当する例外の欄を同時に確定する。保存点は、確定時に `original_state_digest` と `state_digest` に同じ値を設定し、削除時に `state_digest` を `NULL` にする。要求の結果 JSON は、その要求を確定するトランザクションの中で完成させてよい。確定後の結果と、それ以外の列と行は置き換えも削除もしない。
+実行と段階は進行に応じて更新し、評価呼び出しは結果を確定する。保存点の保持参照 `state_digest` は削除の受理時に解除する。実行の終端時刻、処理系、`execution_environment`、停止要求、段階の理由は空から一度だけ埋める。環境観測は `environment_observations` に追記する。評価段階の入力は `running` への遷移と同じトランザクションで一度だけ埋める。評価呼び出しの `outcome` は、正常復帰か例外を記録する際に `unconfirmed` から一度だけ変更し、`finished_at` と該当する例外の欄を同時に確定する。保存点は、確定時に `original_state_digest` と `state_digest` に同じ値を設定し、削除時に `state_digest` を `NULL` にする。要求の結果 JSON は、その要求を確定するトランザクションの中で完成させてよい。確定後の要求・応答と履歴行は保持する。管理用の保護・占有と回収待ちの現在値は、対応する操作で更新する。
 
 `runs` と `checkpoints`、評価の測定入力と `measurements` は互いに外部キーを持つ。段階と評価の入力は、既に確定した行を指す。測定入力の三列は、一列でも `NULL` だと SQLite は外部キーを検査しない。三列がすべて埋まるかすべて空であるかは実装が検査する。根拠の対象に外部キーは無い。
 
@@ -315,8 +317,8 @@ PRAGMA application_id = 1095584817;
 PRAGMA user_version = 2;
 ```
 
-符号は計画が `train`、`evaluate`、`train_then_evaluate`、段階の種類が `train` と `evaluate`、役割が `data`、`transform`、`model`、`trainer`、`evaluator` である。実行の状態は `accepted`、`running`、`succeeded`、`failed`、`interrupted` である。段階の状態は `pending`、`running`、`succeeded`、`failed`、`interrupted`、`skipped` である。操作名は `start`、`status`、`wait`、`stop`、`read`、`judge`、`delete_checkpoint_state` である。版の種類は `recipe` と `bytes`、評価入力の種類は `checkpoint`、`prediction`、`measurement`、`evaluation_blob`、版入力の種類は `version` と `corpus`、判断の根拠の種類は `run`、`evaluation`、`checkpoint` である。関係の種類は `continuation` と `initialization` である。
+符号は計画が `train`、`evaluate`、`train_then_evaluate`、段階の種類が `train` と `evaluate`、役割が `data`、`transform`、`model`、`trainer`、`evaluator` である。実行の状態は `accepted`、`running`、`succeeded`、`failed`、`interrupted` である。段階の状態は `pending`、`running`、`succeeded`、`failed`、`interrupted`、`skipped` である。操作名は `start`、`status`、`wait`、`stop`、`read`、`judge`、`delete_checkpoint_state` があり、管理操作では `recover_run`、`protect_checkpoints`、`release_protection` を使う。版の種類は `recipe` と `bytes`、評価入力の種類は `checkpoint`、`prediction`、`measurement`、`evaluation_blob`、版入力の種類は `version` と `corpus`、判断の根拠の種類は `run`、`evaluation`、`checkpoint` である。関係の種類は `continuation` と `initialization` である。
 
-JSON の公開結果では、store が割り当てる ID を `run_id`、`checkpoint_id`、`evaluation_id`、`evaluation_call_id`、`judgment_id`、`log_id` と呼ぶ。順序整数に範囲の `CHECK` は付けない。サンプル参照は、版 ID、サンプル ID、入力番号、入力の中のサンプル ID の四つで一意である。入力の種類が `version` のときだけ、実装はそのサンプルの存在を確認する。
+JSON の公開結果では、store が割り当てる ID を `run_id`、`checkpoint_id`、`evaluation_id`、`evaluation_call_id`、`judgment_id`、`log_id`、管理操作の `operation_id` と呼ぶ。順序整数に範囲の `CHECK` は付けない。サンプル参照は、版 ID、サンプル ID、入力番号、入力の中のサンプル ID の四つで一意である。入力の種類が `version` のときだけ、実装はそのサンプルの存在を確認する。
 
 実装で実行する DDL は SQL ファイルに置く。 [schema.sql](../../src/automl/experiment/schema.sql)

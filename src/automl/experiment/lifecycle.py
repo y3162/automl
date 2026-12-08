@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+import errno
 import fcntl
 import os
 import re
@@ -12,7 +13,8 @@ from threading import Thread
 
 from automl.paths import store_path_digest, store_work_directory, sync_path
 
-from .database import BlobPreparationNeeded, PreparedBlob, PreparedBlobChanged
+from . import launch_diagnostics
+from .database import BlobPreparationNeeded, PreparedBlob, PreparedBlobChanged, RUN_CONTROL_VERSION
 from .facts import record_log
 from .values import ACTIVE, TERMINAL, Error, digest_bytes, json_text, parse_json
 
@@ -115,6 +117,10 @@ def launch_writer(database, run_id, request_id, external_corpora, launch_id):
     Thread(target=process.wait, name=f"automl-writer-{run_id}", daemon=True).start()
 
 
+def empty_child_logs():
+    return dict.fromkeys(_LOG_NAMES, b"")
+
+
 def captured_logs(directory_fd):
     logs = {}
     for name in _LOG_NAMES:
@@ -137,13 +143,12 @@ def identify_logs(captures):
     return digests, contents
 
 
-def finalize(database, db, run_id, launch_id, *, returncode, logs, observed_blobs, lost=False):
-    """Commit the result once the generated child has exited or was never launched."""
+def _active_plan(db, run_id, launch_id):
     run = db.execute(
         "SELECT plan, state, stop_request_id FROM runs WHERE id=? AND launch_id=?", (run_id, launch_id),
     ).fetchone()
     if run is None or run["state"] in TERMINAL:
-        return
+        return None, ()
     if run["state"] not in ACTIVE or run["plan"] not in _STAGES:
         raise Error("invalid_request", f"The state or plan of run {run_id} is unknown.")
     stages = db.execute("SELECT kind, state, reason FROM stages WHERE run_id=?", (run_id,)).fetchall()
@@ -151,19 +156,14 @@ def finalize(database, db, run_id, launch_id, *, returncode, logs, observed_blob
         stage["state"] not in _STAGE_STATES for stage in stages
     ):
         raise Error("invalid_request", f"Run {run_id} has an unknown stage kind or state.")
+    return run, stages
 
-    interrupted = lost or run["stop_request_id"] is not None
-    complete = all(
-        stage["state"] == "succeeded"
-        or (
-            run["plan"] == "train_then_evaluate" and stage["kind"] == "evaluate"
-            and stage["state"] == "skipped" and stage["reason"] is not None
-        )
-        for stage in stages
-    )
+
+def _close_stages(db, run_id, stages, *, interrupted, first_kind=None, launch_reason=None):
     for stage in stages:
         if stage["state"] == "pending":
-            state, reason = "skipped", None
+            state = "skipped"
+            reason = launch_reason if stage["kind"] == first_kind else None
         elif stage["state"] == "running":
             state = "interrupted" if interrupted else "failed"
             reason = None if interrupted else json_text("child exited")
@@ -174,8 +174,39 @@ def finalize(database, db, run_id, launch_id, *, returncode, logs, observed_blob
             (state, reason, run_id, stage["kind"]),
         )
 
+
+def fence_run(db, run_id, launch_id):
+    """Revoke one launch's authority without asserting a process exit."""
+    run, stages = _active_plan(db, run_id, launch_id)
+    if run is None:
+        raise Error("target_changed", "The target launch is no longer active.")
+    _close_stages(db, run_id, stages, interrupted=True)
+    db.execute("UPDATE runs SET state='interrupted', finished_at=? WHERE id=?", (now(), run_id))
+
+
+def finalize(database, db, run_id, launch_id, *, returncode, logs, observed_blobs, lost=False, diagnostic=None):
+    """Commit the result once the generated child has exited or was never launched."""
+    run, stages = _active_plan(db, run_id, launch_id)
+    if run is None:
+        return
     for name in _LOG_NAMES:
         record_log(database, db, run_id, name, logs[name], reserved=True, observed_blobs=observed_blobs)
+
+    first_kind = "evaluate" if run["plan"] == "evaluate" else "train"
+    launch_reason = None
+    if diagnostic is not None and run["state"] == "accepted":
+        launch_reason = diagnostic.publish_reason(database, db, run_id)
+    interrupted = (lost and launch_reason is None) or run["stop_request_id"] is not None
+    complete = all(
+        stage["state"] == "succeeded"
+        or (
+            run["plan"] == "train_then_evaluate" and stage["kind"] == "evaluate"
+            and stage["state"] == "skipped" and stage["reason"] is not None
+        )
+        for stage in stages
+    )
+    _close_stages(db, run_id, stages, interrupted=interrupted, first_kind=first_kind, launch_reason=launch_reason)
+
     if interrupted:
         state = "interrupted"
     elif returncode == 0 and complete:
@@ -183,10 +214,11 @@ def finalize(database, db, run_id, launch_id, *, returncode, logs, observed_blob
     else:
         state = "failed"
     db.execute("UPDATE runs SET state=?, finished_at=? WHERE id=?", (state, now(), run_id))
+    return state
 
 
 @contextmanager
-def _released_workspace(store, run_id, launch_id):
+def _workspace_liveness(store, run_id, launch_id):
     with ExitStack() as stack:
         try:
             workspace = launch_workspace(store, run_id, launch_id)
@@ -194,26 +226,49 @@ def _released_workspace(store, run_id, launch_id):
             fd = os.open("writer.json", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
             live = stack.enter_context(os.fdopen(fd, "r+b"))
             regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except FileNotFoundError:
+            yield {"state": "unavailable", "reason": "missing"}, None
+            return
         except (OSError, ValueError):
-            yield None
+            yield {"state": "unavailable", "reason": "inaccessible"}, None
             return
         if not regular:
-            yield None
+            yield {"state": "unavailable", "reason": "invalid"}, None
             return
 
         try:
-            fcntl.flock(live, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(live, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                state = "released"
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                state = "locked"
             encoded = live.read(_LIVENESS_RECORD_LIMIT + 1)
             mark = parse_json(encoded.decode("ascii")) if len(encoded) <= _LIVENESS_RECORD_LIMIT else None
             identity = liveness_identity(store, run_id, launch_id, directory_fd, live)
         except (Error, OSError, ValueError):
-            yield None
+            yield {"state": "unavailable", "reason": "invalid"}, None
             return
         pid = mark.get("pid") if isinstance(mark, dict) else None
-        if type(pid) is not int or pid <= 0 or json_text(mark) != json_text({**identity, "pid": pid}):
-            yield None
+        expected = {**identity, "pid": pid}
+        current = {**expected, "writer_protocol": RUN_CONTROL_VERSION}
+        if type(pid) is not int or pid <= 0 or json_text(mark) not in (json_text(expected), json_text(current)):
+            yield {"state": "unavailable", "reason": "invalid"}, None
             return
-        # Read captured logs relative to the same directory even if its name changes.
+        yield {"state": state, "record": mark}, directory_fd if state == "released" else None
+
+
+def writer_observation(store, run_id, launch_id):
+    """Observe a matching record without adopting an execution outcome."""
+    with _workspace_liveness(store, run_id, launch_id) as (observation, _):
+        return observation
+
+
+@contextmanager
+def _released_workspace(store, run_id, launch_id):
+    # Keep the matching lock while reading logs from the same directory.
+    with _workspace_liveness(store, run_id, launch_id) as (_, directory_fd):
         yield directory_fd
 
 
@@ -235,13 +290,16 @@ def _reconcile_run(database, db, run_id, captures, prepared, observed_blobs):
     launch_id = row["launch_id"]
     key = (run_id, launch_id)
     if key not in captures and writer_exited(database.root, run_id, launch_id):
-        raise _PrepareReconciliation(*key)
-    digests = captures.get(key)
-    if digests is None:
+        raise _PrepareReconciliation(run_id, launch_id, row["state"])
+    capture = captures.get(key)
+    if capture is None:
         return row["state"]
+    digests, diagnostic = capture
     logs = {name: prepared[digest] for name, digest in digests.items()}
-    finalize(database, db, run_id, launch_id, returncode=None, logs=logs, observed_blobs=observed_blobs, lost=True)
-    return "interrupted"
+    return finalize(
+        database, db, run_id, launch_id, returncode=None, logs=logs,
+        observed_blobs=observed_blobs, lost=True, diagnostic=diagnostic,
+    )
 
 
 def retry_reconciliation(database, stack, operation, *, expired=lambda: False):
@@ -263,17 +321,22 @@ def retry_reconciliation(database, stack, operation, *, expired=lambda: False):
         except _PrepareReconciliation as request:
             if expired():
                 break
-            run_id, launch_id = request.args
+            run_id, launch_id, state = request.args
             # Reacquire the evidence after rolling back the operation. Keep
             # the matching lock until the operation completes or is rejected.
             directory_fd = stack.enter_context(_released_workspace(database.root, run_id, launch_id))
-            digests = None
+            capture = None
             if directory_fd is not None:
-                digests, captured = identify_logs(captured_logs(directory_fd))
+                diagnosis = None
+                if state == "accepted":
+                    diagnosis = launch_diagnostics.recovered_capture(directory_fd, run_id, launch_id)
+                child_logs = captured_logs(directory_fd) if diagnosis is None else empty_child_logs()
+                digests, captured = identify_logs(child_logs)
                 contents.update(captured)
                 for digest in captured:
                     prepared.setdefault(digest, PreparedBlob(None, digest))
-            captures[run_id, launch_id] = digests
+                capture = digests, launch_diagnostics.prepare(diagnosis)
+            captures[run_id, launch_id] = capture
         except BlobPreparationNeeded as request:
             if expired():
                 break
@@ -281,4 +344,10 @@ def retry_reconciliation(database, stack, operation, *, expired=lambda: False):
                 prepared[digest] = stack.enter_context(database.prepare_blob(contents[digest], digest=digest))
         except PreparedBlobChanged as error:
             extra_digests.update(error.digests)
+        except launch_diagnostics.PrepareTraceback as request:
+            if expired():
+                break
+            request.prepare(database, stack)
+        except launch_diagnostics.TracebackTransactionAborted:
+            continue
     return None

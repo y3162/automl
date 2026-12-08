@@ -72,12 +72,12 @@ class MiniBatchSGD(Trainer):
             )
             labels = [sample.metadata["label"] for sample in batch]
             loss = model.update(inputs, labels, self.learning_rate)
+            if not math.isfinite(loss):
+                raise ValueError(f"non-finite MNIST training loss at epoch {epoch}")
             position += 1
             context.add(usage_id=str(position), position=position, batch_id=position,
                         dataset_version=version, split="train",
                         sample_ids=sample_ids, details={"epoch": epoch, "transform_stages": [stage]})
-            if not math.isfinite(loss):
-                raise ValueError(f"non-finite MNIST training loss at epoch {epoch}")
             total_loss += loss * len(batch)
         context.log("training_progress", epoch=epoch, loss=total_loss / len(samples))
         return position

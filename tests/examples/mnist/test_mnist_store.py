@@ -145,6 +145,39 @@ class SaturatedClassifier(StoreSoftmaxClassifier):
     np.testing.assert_allclose(actual, expected, atol=0, rtol=1e-6)
 
 
+@pytest.mark.parametrize(("config", "settings", "initial_progress"), [
+    pytest.param(
+        "classifier/train.yaml", {"trainer": {"epochs": 1, "limit": 1, "batch_size": 1, "learning_rate": 1e100}},
+        {"epoch": 0}, id="softmax",
+    ),
+    pytest.param(
+        "classifier/mlp.yaml", {"trainer": {"epochs": 1, "limit": 1, "batch_size": 1, "learning_rate": 1e100}},
+        {"epoch": 0}, id="mlp",
+    ),
+    pytest.param(
+        "gan/train.yaml", {"trainer": {"steps": 1, "train_limit": 1, "batch_size": 1, "rate": 1e22},
+                           "generator": {"latent_dim": 1}},
+        {"step": 0}, id="gan",
+    ),
+])
+def test_mnist_does_not_record_usage_for_nonfinite_updates(mnist_store, mnist_project, config, settings, initial_progress):
+    args = _configuration(mnist_project, config, **settings)
+    run_id = _start(mnist_store, mnist_project, args)
+    status = _wait(mnist_store, run_id, expected="failed")
+
+    reader = Store(mnist_project / "data/mock/store", read_only=True)
+    assert reader.read(record="usages", run_id=run_id).payload["usages"] == []
+    point, = reader.read(record="checkpoints", run_id=run_id).payload["checkpoints"]
+    assert point["progress"] == initial_progress and point["state_digest"] is not None
+    checkpoint = reader.read(record="checkpoint", checkpoint_id=point["checkpoint_id"])
+    initial = decode_states(checkpoint.blobs[point["state_digest"]])
+    for name in initial["models"]:
+        assert all(np.isfinite(value).all() for value in _model_parameters(initial, name).values())
+    logs = reader.read(record="logs", run_id=run_id).payload["logs"]
+    assert all(not row["name"].startswith("training/") for row in logs)
+    assert "non-finite updated parameter" in status["stages"][0]["reason"]
+
+
 def test_classifier_checks_registered_sample_splits_when_replaying_idx(mnist_store, mnist_project):
     (mnist_project / "src/wrong_split.py").write_text(
         """

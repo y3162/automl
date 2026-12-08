@@ -68,14 +68,14 @@ class StoreMiniBatchSGD(MiniBatchSGD):
             batch = [samples[index] for index in order[offset:offset + self.batch_size]]
             features = transform.apply([sample.data for sample in batch])
             loss = model.update(features.data, [sample.metadata["label"] for sample in batch], self.learning_rate)
+            if not math.isfinite(loss):
+                raise ValueError(f"non-finite MNIST training loss at epoch {epoch}")
             for sample in batch:
                 position += 1
                 runtime.record_usage(0, position, version_id, sample.sample_id, {
                     "epoch": epoch, "batch": batch_number,
                     "transform": {"component": "transform", "reproduction": features.reproduction},
                 })
-            if not math.isfinite(loss):
-                raise ValueError(f"non-finite MNIST training loss at epoch {epoch}")
             total_loss += loss * len(batch)
         runtime.record_log(f"training/epoch/{epoch}", json_bytes({
             "epoch": epoch, "loss": total_loss / len(samples), "learning_rate": self.learning_rate,

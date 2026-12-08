@@ -21,6 +21,8 @@ automl read --record evaluation_calls --run-id "$run_id" --limit 10
 
 `wait` の `state` と `observed_at` で観測した状態と時刻を、`deadline_reached` で待機期限に達したかを確認する。評価一覧で得た `evaluation_id` を使って `automl read --record evaluation --evaluation-id ID` を実行すると、測定と集計を取得できる。各測定の `evaluation_call_id` から、登録した部品と呼び出しの結果を確認できる。履歴の閲覧では要求 ID を省略できる。後で同じページを再送する必要があるときは `--request-id` を付ける。 [記録の読み取り](docs/30_detailed_design/10_evaluation_history_api.md)
 
+子の起動前に失敗した実行は、実行 ID を指定して `automl read --record launch_diagnostic --run-id ID` で原因を確認できる。監視記録を失った実行は、`automl read --record run_control --run-id ID` で起動と保護を確認してから、復旧や解除の対象を選ぶ。 [診断の読取り](docs/30_detailed_design/10_evaluation_history_api.md)・[復旧と保護の運用手順](docs/90_operations_and_maintenance/01_data_and_backup.md#実行記録を失った後の復旧)
+
 ## 実験例とデータ準備
 
 - **XOR のモデル比較**。同梱の CSV を使った過去の比較では、TinyMLP と入力の積を使うロジスティック回帰が、ともにテスト96件に全問正解した。[設定・学習経過・実行 ID](docs/80_examples/xor/README.md)

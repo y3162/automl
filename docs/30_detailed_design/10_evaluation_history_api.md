@@ -4,7 +4,7 @@
 
 | `record` | 識別子フィールド |
 | --- | --- |
-| `run` | `run_id` |
+| `run`、`run_control`、`run_control_history` | `run_id` |
 | `checkpoint` | `checkpoint_id` |
 | `version` | `version_id` |
 | `sample` | `version_id`、`sample_id` |
@@ -15,6 +15,7 @@
 | `aggregate` | `evaluation_id`、`ordinal` |
 | `usage` | `run_id`、`process`、`position` |
 | `log` | `log_id` |
+| `launch_diagnostic` | `run_id` |
 | `judgment` | `judgment_id` |
 | `runs`、`versions`、`judgments` | 省略 |
 | `checkpoints`、`evaluations`、`evaluation_calls`、`logs` | `run_id` |
@@ -49,6 +50,24 @@ while page["page"]["next_after"] is not None:
 ## 受理した入力を確認する
 
 `read(record="run", run_id=...)` の `external_corpora` は、受理した論理コーパス ID と相対パスの対応である。外部素材を処理したサンプルや使用条件は版、使用記録、測定から確認できる。評価のみの実行の `accepted_evaluation_input` は、評価器の生成に失敗した場合も取得できる。評価段階の入力は段階が開始した時点で記録される。 [開始時の入力](01_experiment_api.md#開始の設定と入力)
+
+## 起動診断を読む
+
+`Store.read(record="launch_diagnostic", run_id=...)` で、子の生成前に書き手が捕捉して確定した診断を読む。応答には `run_id`、`launch_id`、`origin`、UTC の `observed_at`、`exception_type`、`exception_message` がある。発生箇所 `phase` は `confirm_acceptance`、`read_source`、`extract_source`、`install_external_corpora`、`spawn_child` のいずれかである。最初の予定段階の `reason.launch_diagnostic` からも同じ情報を読める。診断が確定していなければ `not_found` を返す。旧 Store の実行にもこの規則を使う。
+
+| `traceback_status` | 読み取れる記録 |
+| --- | --- |
+| `saved` | `traceback_digest` で照合したバイト列を `Result.blobs` に含める。`traceback_log_id` は `writer.launch_traceback` のログを指す。 |
+| `capture_failed` | traceback の取得に失敗した。取得時の理由は `traceback_error` にある。 |
+| `storage_failed` | traceback の保存に失敗した。保存時の理由は `traceback_error` にある。 |
+
+`stdout` と `stderr` は子プロセスから捕捉したログである。保持済みの traceback は作業ディレクトリを片付けた後も Store にある。Store の読み書きや終端処理そのものが完了できなかった場合は、未確定の診断を保存済みとして返さない。
+
+```sh
+automl read --store data/store --read-only --record launch_diagnostic --run-id 17 --blob-dir ./diagnostics
+```
+
+`--blob-dir` には `traceback_digest` を名前にしたファイルが出力される。
 
 ## 評価結果をたどる
 

@@ -1,6 +1,7 @@
 """Record child requests and supervise one detached execution."""
 
 from contextlib import ExitStack
+from dataclasses import dataclass
 import fcntl
 import io
 from multiprocessing.connection import Connection
@@ -17,12 +18,13 @@ from threading import Thread
 import time
 import traceback
 
-from . import facts, measurement, records
+from . import facts, launch_diagnostics, measurement, records
 from .acceptance import accepted_evaluation_input
-from .database import BlobPreparationNeeded, Database, PreparedBlob, PreparedBlobChanged
+from .database import BlobPreparationNeeded, Database, PreparedBlob, PreparedBlobChanged, RUN_CONTROL_VERSION
 from .lifecycle import (
     _WRITER_READY,
     captured_logs,
+    empty_child_logs,
     finalize,
     identify_logs,
     launch_workspace,
@@ -61,11 +63,45 @@ _TRANSITIONS = frozenset({
 })
 
 
-def _dispatch(database, run_id, accepted_input, operation, kwargs):
+@dataclass(frozen=True)
+class _AcceptedLaunch:
+    run_id: int
+    launch_id: str
+    database_identity: tuple[int, int]
+    project_id: str
+
+    def same_store(self, db):
+        return db.database_identity == self.database_identity and db.project_id == self.project_id
+
+    def read(self, db):
+        if not self.same_store(db):
+            return None
+        return db.execute(
+            "SELECT state, stop_request_id FROM runs WHERE id=? AND launch_id=?", (self.run_id, self.launch_id),
+        ).fetchone()
+
+    def require_running(self, db):
+        run = self.read(db)
+        if run is None or run["state"] != "running":
+            raise invalid("The child no longer belongs to an active launch in this Store.")
+
+
+def _dispatch(database, launch, accepted_input, operation, kwargs):
     if "observed_blobs" in kwargs:
         raise invalid("Blob observations are made by the writer.")
+    if operation == "read":
+        arguments = records.normalize_read(**kwargs)
+
+        def read(observed_reads):
+            with database.observe(recover=True) as db:
+                launch.require_running(db)
+                payload = records.read_payload(db, arguments)
+                blobs = records.result_blobs(database, db, arguments, payload, observed_reads=observed_reads)
+                return Result(payload, blobs)
+
+        return database.retry_blob_read(read)
     if operation == "register_version":
-        return _register_version(database, run_id, **kwargs)
+        return _register_version(database, launch, **kwargs)
 
     if operation in _BLOB_ARGUMENTS:
         field, label = _BLOB_ARGUMENTS[operation]
@@ -76,27 +112,27 @@ def _dispatch(database, run_id, accepted_input, operation, kwargs):
 
         def append(db, prepared, observed):
             arguments = {**kwargs, field: prepared[digest], "observed_blobs": observed}
-            return _dispatch_transaction(database, db, run_id, accepted_input, operation, arguments)
+            return _dispatch_transaction(database, db, launch, accepted_input, operation, arguments)
 
         return _write_blob_records(database, {digest: content}, append)
 
     if operation in _EVALUATION_INPUT_OPERATIONS:
         def check_input(db, _prepared, observed):
             return _dispatch_transaction(
-                database, db, run_id, accepted_input, operation, kwargs, observed_blobs=observed,
+                database, db, launch, accepted_input, operation, kwargs, observed_blobs=observed,
             )
 
         return _write_blob_records(database, {}, check_input)
 
-    with database.transaction(write=operation not in {"read", "link", "evaluation_input", "external_corpus"}) as db:
-        return _dispatch_transaction(database, db, run_id, accepted_input, operation, kwargs)
+    transaction = (database.observe(recover=True) if operation in {"link", "evaluation_input", "external_corpus"}
+                   else database.transaction(write=True))
+    with transaction as db:
+        return _dispatch_transaction(database, db, launch, accepted_input, operation, kwargs)
 
 
-def _dispatch_transaction(database, db, run_id, accepted_input, operation, kwargs, *, observed_blobs=None):
-    if operation == "read":
-        arguments = records.normalize_read(**kwargs)
-        payload = records.read_payload(db, arguments)
-        return Result(payload, records.result_blobs(database, db, arguments, payload))
+def _dispatch_transaction(database, db, launch, accepted_input, operation, kwargs, *, observed_blobs=None):
+    launch.require_running(db)
+    run_id = launch.run_id
     if operation == "external_corpus":
         return records.external_corpus_path(db, run_id, **kwargs)
     if operation in _TRANSITIONS:
@@ -135,12 +171,18 @@ def _write_blob_records(database, contents, write):
             except PreparedBlobChanged as error:
                 for digest in error.digests:
                     observed[digest] = database.observe_blob(digest)
+            except launch_diagnostics.PrepareTraceback as request:
+                request.prepare(database, staging)
+            except launch_diagnostics.TracebackTransactionAborted:
+                continue
 
 
-def _register_version(database, run_id, component_name, version):
+def _register_version(database, launch, component_name, version):
+    run_id = launch.run_id
     payload, contents = facts._version(version)
 
     def register(db, prepared, observed):
+        launch.require_running(db)
         require_active_stage(db, run_id)
 
         def publish():
@@ -181,7 +223,7 @@ class _RequestDecoder(pickle.Unpickler):
         raise pickle.UnpicklingError("The child request contains a non-primitive value.")
 
 
-def _serve(connection, database, run_id, accepted_input):
+def _serve(connection, database, launch, accepted_input):
     while True:
         try:
             message = connection.recv_bytes()
@@ -191,7 +233,7 @@ def _serve(connection, database, run_id, accepted_input):
             operation, kwargs = _RequestDecoder(io.BytesIO(message)).load()
             if not isinstance(operation, str) or not isinstance(kwargs, dict):
                 raise invalid("The writer received a malformed child operation.")
-            result = _dispatch(database, run_id, accepted_input, operation, kwargs)
+            result = _dispatch(database, launch, accepted_input, operation, kwargs)
             response = (result, None)
         except Error as error:
             response = (None, (error.code, error.detail))
@@ -226,7 +268,7 @@ def _accepted_run(database, run_id, request_id, launch_id):
             return None
         accepted_input = accepted_evaluation_input(stored_json(receipt["arguments"], "start arguments"))
         source_digest = run["source_digest"] if run["stop_request_id"] is None else None
-        return source_digest, accepted_input
+        return source_digest, accepted_input, _AcceptedLaunch(run_id, launch_id, db.database_identity, db.project_id)
 
 
 def _drain_pipes(selector, delay):
@@ -254,13 +296,17 @@ def _drain_after_exit(selector):
             remaining -= len(data)
 
 
-def _stop_pending(database, run_id):
-    with database.transaction() as db:
-        row = db.execute("SELECT stop_request_id FROM runs WHERE id=?", (run_id,)).fetchone()
-        return row["stop_request_id"] is not None
+def _child_control(database, launch):
+    with database.observe(recover=True) as db:
+        run = launch.read(db)
+        if run is None or run["state"] != "running":
+            return "fenced"
+        if run["stop_request_id"] is not None:
+            return "stop"
+        return None
 
 
-def _watch_child(process, database, run_id, directory_fd):
+def _watch_child(process, database, launch, directory_fd):
     def create_capture(name, flags):
         return os.open(name, flags | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
 
@@ -280,7 +326,10 @@ def _watch_child(process, database, run_id, directory_fd):
                 if current >= stop_deadline:
                     process.kill()
             elif current >= check_at:
-                if _stop_pending(database, run_id):
+                control = _child_control(database, launch)
+                if control == "fenced":
+                    process.kill()
+                elif control == "stop":
                     process.send_signal(signal.SIGUSR1)
                     stop_deadline = time.monotonic() + _STOP_GRACE
                 check_at = current + _POLL
@@ -291,43 +340,55 @@ def _watch_child(process, database, run_id, directory_fd):
         _drain_after_exit(selector)
 
 
-def _run_child(database, run_id, workspace, directory_fd, live, accepted_input):
+class _ChildSpawnError(Exception):
+    """The writer failed before subprocess.Popen returned a child."""
+
+
+def _run_child(database, launch, workspace, directory_fd, live, accepted_input):
     tree = workspace / "project"
     process = None
-    parent, child = socket.socketpair()
-    with parent, child:
+    with ExitStack() as sockets:
         try:
+            parent, child = [sockets.enter_context(stream) for stream in socket.socketpair()]
             # Starting the child and a concurrent stop are ordered by this
             # transaction. The shared liveness lock is passed during spawn,
             # before the process can outlive its writer.
             with database.transaction(write=True) as db:
-                run = db.execute(
-                    "SELECT state, stop_request_id FROM runs WHERE id=? AND launch_id=?", (run_id, workspace.name),
-                ).fetchone()
+                run = launch.read(db)
                 if run is None or run["state"] != "accepted" or run["stop_request_id"] is not None:
                     return None
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
                 try:
-                    process = subprocess.Popen(
-                        process_command("automl.experiment.child", child.fileno(), os.getpid(), live.fileno()),
-                        cwd=tree, env=process_environment(tree), stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        pass_fds=(child.fileno(), live.fileno()),
-                    )
+                    try:
+                        process = subprocess.Popen(
+                            process_command("automl.experiment.child", child.fileno(), os.getpid(), live.fileno()),
+                            cwd=tree, env=process_environment(tree), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            pass_fds=(child.fileno(), live.fileno()),
+                        )
+                    except Exception as error:
+                        # Keep the process creation error separate from SQLite's transaction errors.
+                        raise _ChildSpawnError() from error
                 finally:
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-                db.execute("UPDATE runs SET state='running' WHERE id=?", (run_id,))
+                db.execute("UPDATE runs SET state='running' WHERE id=?", (launch.run_id,))
             child.close()
 
             with Connection(os.dup(parent.fileno())) as connection:
-                thread = Thread(target=_serve, args=(connection, database, run_id, accepted_input))
+                thread = Thread(target=_serve, args=(connection, database, launch, accepted_input))
                 thread.start()
                 try:
-                    _watch_child(process, database, run_id, directory_fd)
+                    _watch_child(process, database, launch, directory_fd)
                 finally:
                     parent.shutdown(socket.SHUT_RDWR)
                     thread.join()
             return process.returncode
+        except _ChildSpawnError:
+            raise
+        except Exception as error:
+            if process is None:
+                raise _ChildSpawnError() from error
+            raise
         finally:
             if process is not None:
                 if process.poll() is None:
@@ -340,41 +401,61 @@ def _run_child(database, run_id, workspace, directory_fd, live, accepted_input):
 def _execute(database, run_id, launch, workspace, directory_fd, live):
     try:
         accepted = _accepted_run(database, run_id, launch["request_id"], workspace.name)
-    except Error as error:
-        if error.code == "not_found":
+    except Exception as error:
+        if isinstance(error, Error) and error.code == "not_found":
             return  # The initial acceptance rolled back.
+        launch_diagnostics.capture(directory_fd, run_id, workspace.name, "confirm_acceptance", error)
         raise
     if accepted is None:
         return
 
     returncode = None
-    source_digest, accepted_input = accepted
+    captured_diagnostic = None
+    source_digest, accepted_input, accepted_launch = accepted
     if source_digest is not None:
+        phase = "read_source"
         try:
             tree = workspace / "project"
             # The accepted run permanently retains its source. Reading that
             # blob needs no transaction while unrelated writers commit.
             archive = database.read_blob(source_digest)
+            phase = "extract_source"
             extract_source(archive, tree)
+            phase = "install_external_corpora"
             install_external_corpora(tree, launch["external_corpora"])
-            returncode = _run_child(database, run_id, workspace, directory_fd, live, accepted_input)
-        except Exception:
-            traceback.print_exc()
-    digests, contents = identify_logs(captured_logs(directory_fd))
+        except Exception as error:
+            captured_diagnostic = launch_diagnostics.capture(directory_fd, run_id, workspace.name, phase, error)
+        else:
+            try:
+                returncode = _run_child(database, accepted_launch, workspace, directory_fd, live, accepted_input)
+            except _ChildSpawnError as error:
+                captured_diagnostic = launch_diagnostics.capture(
+                    directory_fd, run_id, workspace.name, "spawn_child", error.__cause__,
+                )
+            except Exception:
+                traceback.print_exc()
+    child_logs = captured_logs(directory_fd) if captured_diagnostic is None else empty_child_logs()
+    digests, contents = identify_logs(child_logs)
 
     def finish(db, prepared, observed_blobs):
-        finalize(
-            database, db, run_id, workspace.name, returncode=returncode,
-            logs={name: prepared[digest] for name, digest in digests.items()},
-            observed_blobs=observed_blobs,
-        )
+        if accepted_launch.same_store(db):
+            finalize(
+                database, db, run_id, accepted_launch.launch_id, returncode=returncode,
+                logs={name: prepared[digest] for name, digest in digests.items()},
+                observed_blobs=observed_blobs, diagnostic=diagnostic,
+            )
         # Allow removal of the terminal work directory as soon as the
         # transaction commits, even with open-file placeholders.
-        sys.stderr.flush()
-        with open(os.devnull, "wb") as sink:
-            os.dup2(sink.fileno(), sys.stderr.fileno())
+        try:
+            sys.stderr.flush()
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), sys.stderr.fileno())
+        except (OSError, ValueError):
+            # The work-area stream does not control durable terminal state.
+            pass
         live.close()
 
+    diagnostic = launch_diagnostics.prepare(captured_diagnostic)
     _write_blob_records(database, contents, finish)
 
 
@@ -390,7 +471,7 @@ def main(store_dir, run_id, launch_id, ready_fd):
         with open("writer.json", "x+b", opener=open_local) as live:
             fcntl.flock(live, fcntl.LOCK_EX)
             mark = liveness_identity(database.root, run_id, launch_id, directory_fd, live)
-            live.write(json_text({**mark, "pid": os.getpid()}).encode("ascii"))
+            live.write(json_text({**mark, "pid": os.getpid(), "writer_protocol": RUN_CONTROL_VERSION}).encode("ascii"))
             live.flush()
             os.fsync(live.fileno())
             os.fsync(directory_fd)

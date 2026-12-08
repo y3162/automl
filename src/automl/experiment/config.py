@@ -40,18 +40,21 @@ class _ConfigLoader(yaml.SafeLoader):
         seen = set()
         for key, _ in node.value:
             mark = key.start_mark
-            if key.tag not in ("tag:yaml.org,2002:str", "tag:yaml.org,2002:merge"):
+            if key.tag == "tag:yaml.org,2002:merge":
+                identity = None
+            elif key.tag == "tag:yaml.org,2002:str":
+                identity = key.value
+            else:
                 raise ExperimentError(
                     "invalid_config", f"{mark.name}:{mark.line + 1}: configuration keys must be strings",
                     file=mark.name, line=mark.line + 1,
                 )
-            value = key.value
-            if value in seen:
+            if identity in seen:
                 raise ExperimentError(
-                    "invalid_config", f"{mark.name}:{mark.line + 1}: duplicate key {value!r}",
-                    file=mark.name, line=mark.line + 1, key=value,
+                    "invalid_config", f"{mark.name}:{mark.line + 1}: duplicate key {key.value!r}",
+                    file=mark.name, line=mark.line + 1, key=key.value,
                 )
-            seen.add(value)
+            seen.add(identity)
         return node
 
 

@@ -192,6 +192,12 @@ def _validate_plan(arguments):
 
 
 def _check_continuation(db, checkpoint_id, reconcile):
+    from .administration import continuation_holder
+
+    holder = continuation_holder(db, checkpoint_id)
+    if holder is not None:
+        raise Error("continuation_busy",
+                    f"Checkpoint {checkpoint_id} has a continuation reservation held by run {holder['run_id']}.")
     rows = db.execute(
         "SELECT id, state, link_kind FROM runs WHERE link_checkpoint_id = ? ORDER BY id",
         (checkpoint_id,),

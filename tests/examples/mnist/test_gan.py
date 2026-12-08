@@ -56,35 +56,73 @@ def test_adversarial_updates_change_both_models():
     assert discriminator.generator_gradient(updated)[1] < loss
 
 
-def test_divergent_generator_state_cannot_become_a_required_checkpoint(mnist_experiment):
+@pytest.mark.parametrize("failure", ["update", "save"])
+def test_invalid_generator_update_or_snapshot_cannot_become_a_required_checkpoint(mnist_experiment, failure):
     exp = mnist_experiment
+    implementation = "examples.mnist.gan.model.Generator"
+    rate = 1e22
+    if failure == "save":
+        # A custom producer can still return a bad archive after a valid
+        # update. Verify the legacy checkpoint gate independently.
+        (exp.source / "invalid_snapshot.py").write_text("""
+from io import BytesIO
+
+import numpy as np
+
+from examples.mnist.gan.model import Generator
+
+
+class InvalidSnapshotGenerator(Generator):
+    def __init__(self, latent_dim=16, seed=1):
+        super().__init__(latent_dim, seed)
+        self.updated = False
+
+    def update(self, noise, images, image_gradient, rate):
+        super().update(noise, images, image_gradient, rate)
+        self.updated = True
+
+    def state_dict(self):
+        if not self.updated:
+            return super().state_dict()
+        stream = BytesIO()
+        np.savez(stream, **{**self.parameters, "weight": np.full_like(self.parameters["weight"], np.inf)})
+        return stream.getvalue()
+""", encoding="utf-8")
+        implementation = "invalid_snapshot.InvalidSnapshotGenerator"
+        rate = .05
     config = {
         "plan": ["train"],
         "components": {
             "dataset": {"implementation": "examples.mnist.data.MnistDataset", "settings": {"validation_size": 1}},
-            "generator": {"implementation": "examples.mnist.gan.model.Generator", "settings": {"latent_dim": 2}},
+            "generator": {"implementation": implementation, "settings": {"latent_dim": 2}},
             "discriminator": {"implementation": "examples.mnist.gan.model.Discriminator"},
             "trainer": {"implementation": "examples.mnist.gan.experiment.AdversarialTrainer", "settings": {
-                "steps": 1, "batch_size": 2, "train_limit": 1, "rate": 1e22, "seed": 3,
+                "steps": 1, "batch_size": 2, "train_limit": 1, "rate": rate, "seed": 3,
             }},
         },
     }
-    (exp.source / "divergent.yaml").write_text(yaml.safe_dump(config))
-    run = exp.start(exp.branch(), "divergent.yaml")
+    (exp.source / "invalid-gan.yaml").write_text(yaml.safe_dump(config))
+    run = exp.start(exp.branch(), "invalid-gan.yaml")
     status = exp.wait(run, timeout=60)
     assert status["status"] == "failed" and status["stages"] == {"train": "failed"}, status
-    assert "non-finite value" in status["stage_reasons"]["train"]
 
     history = exp.history(run)
     assert [a["kind"] for a in history["artifacts"] if a["kind"] in {"start_state", "checkpoint"}] == ["start_state"]
-    failed, = (e["payload"] for e in history["events"] if e["kind"] == "checkpoint_failed")
-    assert failed["progress"] == {"step": 1}
-    assert failed["state_error"]["details"]["component"] == "generator"
-    progress, = (e["payload"] for e in history["events"] if e["kind"] == "training_progress")
-    assert np.isfinite([progress["discriminator_loss"], progress["generator_loss"]]).all()
+    failed = [e["payload"] for e in history["events"] if e["kind"] == "checkpoint_failed"]
+    progress = [e["payload"] for e in history["events"] if e["kind"] == "training_progress"]
     usage = exp.training_usage(run)
     assert usage["commits"] == []
-    assert [record["committed"] for record in usage["records"]] == [False]
+    if failure == "update":
+        assert "non-finite updated parameter" in status["stage_reasons"]["train"]
+        assert failed == progress == usage["records"] == []
+    else:
+        assert "non-finite value" in status["stage_reasons"]["train"]
+        failure_record, = failed
+        assert failure_record["progress"] == {"step": 1}
+        assert failure_record["state_error"]["details"]["component"] == "generator"
+        step, = progress
+        assert np.isfinite([step["discriminator_loss"], step["generator_loss"]]).all()
+        assert [record["committed"] for record in usage["records"]] == [False]
 
 
 @pytest.fixture

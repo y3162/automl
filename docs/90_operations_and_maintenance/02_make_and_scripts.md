@@ -80,7 +80,7 @@ with open_corpus(Path.cwd(), "librispeech") as (db, source):
 
 実行時は作業ディレクトリに用意したコーパスへのリンクから素材を取得し、データ部品が保存したレシピと照合基準を使って内容を確かめる。索引と音声を組み合わせる準備処理には `open_corpus()` を使う。 [外部コーパスの指定](../20_basic_design/06_execution_and_replay.md#パス外部データソース)
 
-各コーパスを一時 DB に読み込み、完成したテーブルと検証した実体へのリンクを反映する。公開前に素材の読取に失敗した場合は、従来のリンクとテーブルを保持する。公開中に中断した場合は未完了印が残り、そのコーパスを `open_corpus()` で開く操作が失敗する。`make setup-data CORPUS=<corpus_id>` で再構築し、索引とリンク先の照合が成功すると印を解除する。リンク先の変更にも同じコマンドを使う。
+各コーパスを一時 DB に読み込み、完成したテーブルと検証した実体へのリンクを反映する。WAV のフレーム数は、ビット幅、チャンネル数、ブロック境界が一致する標準ヘッダから求める。ヘッダがその条件に合わないときはデコーダに照会する。公開前に素材の読取に失敗した場合は、従来のリンクとテーブルを保持する。公開中に中断した場合は未完了印が残り、そのコーパスを `open_corpus()` で開く操作が失敗する。`make setup-data CORPUS=<corpus_id>` で再構築し、索引とリンク先の照合が成功すると印を解除する。リンク先の変更にも同じコマンドを使う。
 
 CHiME-3 の派生索引は `make setup-data CORPUS=chime_3` で再構築する。`embedded/F01_141107_020_CAF.CH0.wav` は話者 `F01`、録音 `141107_020`、環境 `caf`、マイク0である。embedded はファイル名の BUS・CAF・PED・STR と CH0〜6 を読み取る。例として `WHERE track='embedded' AND environment='caf'` で該当する録音を取得できる。規則に合わない名前、未知の環境、無効なマイク番号は警告で理由を示し、環境を NULL にする。背景録音は CH1〜6 で、`backgrounds/BGD_150203_010_CAF.CH1.wav` は話者 NULL、環境 `caf`、マイク1である。再構築後の検索結果からサンプルを選び直す場合は新しい Dataset 版を登録する。[CHiME-3 の配布データ](https://www.chimechallenge.org/challenges/chime3/data)・[公式背景雑音ファイル一覧](https://huggingface.co/datasets/chimechallenge/chime3-background-noise/tree/main)
 

@@ -38,6 +38,6 @@ markers = ["gpu: requires physical CUDA hardware. An unavailable device is a tes
 
 [tool.setuptools.package-data]
 "examples.xor" = ["samples.csv"]
-"automl.experiment" = ["schema.sql"]
+"automl.experiment" = ["schema.sql", "run_control_schema.sql"]
 "methods.asr_guided_se.v1" = ["NOTICE"]
 "methods.asr_guided_se.v1.wer_normalization" = ["LICENSE"]

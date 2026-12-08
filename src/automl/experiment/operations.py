@@ -77,7 +77,12 @@ def _run_status_row(db, run_id):
 
 
 def status_payload(db, run_id):
+    from .administration import recovery_request_id
+
     payload = dict(_run_status_row(db, run_id))
+    recovery = recovery_request_id(db, run_id)
+    if recovery is not None:
+        payload["recovery_request_id"] = recovery
     payload["stages"] = [
         {field: stage[field] for field in ("kind", "state", "reason") if field in stage}
         for stage in read_stages(db, run_id)
@@ -160,6 +165,11 @@ def delete_checkpoint_state(database, db, arguments, *, reconcile, observed_blob
     if digest is None:
         return payload
 
+    from .administration import checkpoint_protector
+
+    protector = checkpoint_protector(db, checkpoint_id)
+    if protector is not None:
+        raise invalid(f"Checkpoint {checkpoint_id} has an administrative protection from run {protector['run_id']}.")
     for run_id, state in _checkpoint_consumers(db, checkpoint_id):
         _require_known_state(run_id, state)
         if state in ACTIVE and reconcile(db, run_id) not in TERMINAL:

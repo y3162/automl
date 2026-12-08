@@ -17,6 +17,7 @@ _ITEMS = {
     "aggregate": ("aggregates", ("evaluation_id", "ordinal")),
     "usage": ("usages", ("run_id", "process", "position")),
     "log": ("logs", ("log_id",)),
+    "launch_diagnostic": ("runs", ("run_id",)),
     "judgment": ("judgments", ("judgment_id",)),
 }
 
@@ -38,7 +39,8 @@ _LISTS = {
     "evaluation_blobs": ("commit_order", "evaluation"),
 }
 
-RECORD_KEYS = {name: keys for name, (_, keys) in _ITEMS.items()} | {
+_RUN_CONTROL_KEYS = {"run_control": ("run_id",), "run_control_history": ("run_id",)}
+RECORD_KEYS = _RUN_CONTROL_KEYS | {name: keys for name, (_, keys) in _ITEMS.items()} | {
     name: _ITEMS[parent][1] if parent is not None else ()
     for name, (_, parent) in _LISTS.items()
 }
@@ -97,6 +99,7 @@ _BLOB_FIELDS = {
     "sample": "digest",
     "evaluation_blob": "digest",
     "log": "digest",
+    "launch_diagnostic": "traceback_digest",
 }
 
 
@@ -106,7 +109,7 @@ def normalize_read(*, record=None, **selectors):
     if record not in RECORD_KEYS:
         raise invalid(f"Read record {record!r} is unknown.")
     keys = RECORD_KEYS[record]
-    optional = PAGE_KEYS if record in _LISTS else ()
+    optional = PAGE_KEYS if record in _LISTS or record == "run_control_history" else ()
     if record == "usages":
         optional += ("process",)
     object_fields(selectors, f"read {record}", required=keys, optional=optional)
@@ -233,12 +236,55 @@ def _list_payload(conn, record, selectors, arguments):
             "page": {"through": through, "next_after": next_after}}
 
 
+def _launch_diagnostic(conn, run_id):
+    row = conn.execute(
+        """SELECT runs.launch_id, stages.reason
+           FROM runs JOIN stages ON stages.run_id = runs.id
+           WHERE runs.id = ? AND stages.state = 'skipped'
+             AND stages.kind = CASE runs.plan WHEN 'evaluate' THEN 'evaluate' ELSE 'train' END""",
+        (run_id,),
+    ).fetchone()
+    reason = None
+    if row is not None and row["reason"] is not None:
+        reason = stored_json(row["reason"], "launch diagnostic stage reason")
+    if not isinstance(reason, dict) or "launch_diagnostic" not in reason:
+        raise Error("not_found", f"Run {run_id} has no recorded writer launch diagnostic.")
+
+    payload = reason["launch_diagnostic"]
+    if (
+        not isinstance(payload, dict) or payload.get("origin") != "writer"
+        or type(payload.get("run_id")) is not int or payload["run_id"] != run_id
+        or payload.get("launch_id") != row["launch_id"]
+    ):
+        raise Error("invalid_store", f"The diagnostic for run {run_id} has an invalid writer identity.")
+    status = payload.get("traceback_status")
+    log_id = payload.get("traceback_log_id")
+    digest = payload.get("traceback_digest")
+    if status == "saved" and type(log_id) is int and 1 <= log_id < 2**63:
+        log = conn.execute(
+            "SELECT name, digest FROM logs WHERE id = ? AND run_id = ?", (log_id, run_id),
+        ).fetchone()
+        if log is not None and log["name"] == "writer.launch_traceback" and log["digest"] == digest:
+            return payload
+    elif status in ("capture_failed", "storage_failed") and log_id is None and digest is None:
+        return payload
+    raise Error("invalid_store", f"The traceback reference for run {run_id} is invalid.")
+
+
 def read_payload(conn, arguments):
     """Read one record with its children, or one list of table rows."""
     record = arguments["record"]
     selectors = {key: arguments[key] for key in RECORD_KEYS[record]}
     if record in _LISTS:
         return _list_payload(conn, record, selectors, arguments)
+    if record == "launch_diagnostic":
+        return _launch_diagnostic(conn, selectors["run_id"])
+    if record in _RUN_CONTROL_KEYS:
+        from . import administration
+
+        if record == "run_control":
+            return administration.inspect_run(conn, selectors["run_id"])
+        return administration.history(conn, selectors["run_id"], arguments)
 
     table, _ = _ITEMS[record]
     payload = _one(conn, table, selectors, record)
@@ -246,7 +292,11 @@ def read_payload(conn, arguments):
         payload[child] = _many(conn, child, selectors, order)
     if record == "run":
         from .acceptance import accepted_evaluation_input
+        from .administration import recovery_request_id
 
+        recovery = recovery_request_id(conn, selectors["run_id"])
+        if recovery is not None:
+            payload["recovery_request_id"] = recovery
         accepted = start_arguments(conn, selectors["run_id"])
         payload["external_corpora"] = accepted["external_corpora"]
         payload["accepted_evaluation_input"] = accepted_evaluation_input(accepted)
@@ -259,8 +309,8 @@ def read_payload(conn, arguments):
     return payload
 
 
-def result_blobs(database, conn, arguments, payload):
-    """Resolve the requested digests while holding the record transaction open."""
+def result_blobs(database, conn, arguments, payload, *, observed_reads=None):
+    """Resolve digests against this snapshot's retention references."""
     record = arguments["record"]
     field = _BLOB_FIELDS.get(record)
     if field is None:
@@ -268,12 +318,14 @@ def result_blobs(database, conn, arguments, payload):
     if field not in payload:
         raise Error("invalid_store", f"The stored {record} result is missing {field}.")
     digest = payload[field]
-    if digest is None and record in {"checkpoint", "sample"}:
+    if digest is None and record in {"checkpoint", "sample", "launch_diagnostic"}:
         return {}
     try:
         digest_text(digest, field)
     except Error as error:
         raise Error("invalid_store", f"The stored {record} has an invalid {field}.") from error
     # An earlier receipt can outlive its checkpoint's state reference.
-    content = database.read_blob(digest, db=conn) if database.retained(conn, digest) else None
+    content = None
+    if database.retained(conn, digest):
+        content = database.read_blob(digest, db=conn, observed_reads=observed_reads)
     return {digest: content}

@@ -29,9 +29,17 @@ def adversarial_update(generator, discriminator, real, noise, rate):
     _require_normalized_pixels(real, "real")
     fake = generator.generate(noise)
     _require_normalized_pixels(fake, "generated")
-    discriminator_loss = discriminator.update(real, fake, rate)
-    gradient, generator_loss = discriminator.generator_gradient(fake)
-    generator.update(noise, fake, gradient, rate)
+    initial_parameters = {name: value.copy() for name, value in discriminator.parameters.items()}
+    try:
+        discriminator_loss = discriminator.update(real, fake, rate)
+        gradient, generator_loss = discriminator.generator_gradient(fake)
+        if not math.isfinite(discriminator_loss) or not math.isfinite(generator_loss):
+            raise ValueError("non-finite MNIST GAN training loss")
+        generator.update(noise, fake, gradient, rate)
+    except Exception:
+        for name, value in initial_parameters.items():
+            discriminator.parameters[name][...] = value
+        raise
     return discriminator_loss, generator_loss
 
 

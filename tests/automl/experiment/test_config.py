@@ -45,13 +45,13 @@ def test_yaml_and_json_use_the_same_number_types(tmp_path):
 def test_yaml_quoting_and_merge_preserve_explicit_settings(tmp_path):
     path = tmp_path / "quoted.yaml"
     path.write_text(
-        'defaults: &defaults {rate: 1e-3, label: "1e-3"}\n'
-        "settings: {<<: *defaults, rate: '1e-3'}\n",
+        'defaults: &defaults {rate: 1e-3, label: "1e-3", "<<": inherited}\n'
+        "settings: {<<: *defaults, rate: '1e-3', '<<': literal}\n",
         encoding="utf-8",
     )
     actual = load_start_config(path)
-    assert actual["defaults"] == {"rate": 0.001, "label": "1e-3"}
-    assert actual["settings"] == {"rate": "1e-3", "label": "1e-3"}
+    assert actual["defaults"] == {"rate": 0.001, "label": "1e-3", "<<": "inherited"}
+    assert actual["settings"] == {"rate": "1e-3", "label": "1e-3", "<<": "literal"}
     assert load_config(path, tmp_path) == actual
 
 

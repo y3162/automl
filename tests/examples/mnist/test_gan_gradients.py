@@ -5,6 +5,7 @@ import math
 import numpy as np
 import pytest
 
+from examples.mnist.gan.experiment import adversarial_update
 from examples.mnist.gan.model import Discriminator, Generator
 
 
@@ -155,6 +156,27 @@ def test_generator_gradients_survive_saturated_logits_in_both_models():
     generator.update(noise, generator.generate(noise), upstream, rate=1)
     expected_weight = -1e9 * probability_complement / (1 + math.exp(-20))
     _assert_close(generator.parameters["weight"][0, 0], expected_weight)
+
+
+def test_generator_update_failure_keeps_the_gan_pair_before_the_step():
+    generator = Generator(latent_dim=1)
+    discriminator = Discriminator()
+    models = [generator, discriminator]
+    for model in models:
+        for parameter in model.parameters.values():
+            parameter.fill(0)
+
+    rate = 1e22
+    # The constant 0.5 fake image gives the discriminator a weight gradient
+    # of 1/8 per pixel. After the discriminator's step, the fake logit is
+    # very negative. The generator's gradient from that weight is -rate/32.
+    assert rate ** 2 / 32 > float(np.finfo(np.float32).max)
+    with pytest.raises(ValueError, match="non-finite updated parameter .*Generator"):
+        adversarial_update(generator, discriminator, np.zeros((1, 784), np.float32),
+                           np.ones((1, 1), np.float32), rate)
+    for model in models:
+        for parameter in model.parameters.values():
+            np.testing.assert_array_equal(parameter, 0)
 
 
 def test_gan_loss_reductions_preserve_finite_means():

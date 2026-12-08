@@ -42,7 +42,13 @@ class _BinaryClassifier(Model):
             logits, hidden = self._forward(inputs)
             _finite(logits, "logits")
             signed_logits = np.where(targets, -logits, logits)
-            loss = _finite(np.logaddexp(0.0, signed_logits).mean(), "loss")
+            losses = np.logaddexp(0.0, signed_logits)
+            loss = losses.mean()
+            if not np.isfinite(loss):
+                # The sum can exceed float64 even though its mean is representable.
+                scale = losses.max()
+                loss = (losses / scale).mean() * scale
+            _finite(loss, "loss")
             # Differentiate the same signed softplus without subtracting from a rounded probability.
             residual = np.exp(-np.logaddexp(0.0, -signed_logits))
             delta = np.where(targets, -residual, residual) / len(inputs)
@@ -109,10 +115,16 @@ class TinyMLP(_BinaryClassifier):
         p = self.parameters
         hidden_input = _finite(inputs @ p["hidden_weight"] + p["hidden_bias"], "hidden-layer input")
         hidden = np.tanh(hidden_input)
-        return hidden @ p["output_weight"] + p["output_bias"], hidden
+        return hidden @ p["output_weight"] + p["output_bias"], (hidden, hidden_input)
 
-    def _gradients(self, inputs, hidden, delta):
-        hidden_delta = delta[:, None] * self.parameters["output_weight"] * (1 - hidden**2)
+    def _gradients(self, inputs, activations, delta):
+        hidden, hidden_input = activations
+        # Squaring rounded tanh outputs can erase a representable derivative.
+        decay = np.exp(-np.abs(hidden_input))
+        sech = 2 * decay / (1 + decay**2)
+        upstream = delta[:, None] * self.parameters["output_weight"]
+        # Multiplying by sech twice preserves products whose isolated slope underflows.
+        hidden_delta = (upstream * sech) * sech
         return {
             "output_weight": hidden.T @ delta,
             "output_bias": delta.sum(),

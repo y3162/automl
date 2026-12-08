@@ -19,7 +19,9 @@ from .values import Error, digest_bytes, digest_text, invalid, nonempty
 
 APPLICATION_ID = 1095584817
 SCHEMA_VERSION = 2
+RUN_CONTROL_VERSION = 3
 _SCHEMA = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+_RUN_CONTROL_SCHEMA = Path(__file__).with_name("run_control_schema.sql").read_text(encoding="utf-8")
 # sqlite3.executescript commits a preceding transaction. Put BEGIN inside
 # the script so schema creation and the first accepted operation commit together.
 _CREATE = _SCHEMA.replace("PRAGMA encoding = 'UTF-8';", "PRAGMA encoding = 'UTF-8';\nBEGIN IMMEDIATE;", 1)
@@ -37,6 +39,10 @@ _RETAINED = """
 class _Connection(sqlite3.Connection):
     blob_directory: Path
     writable: bool
+    schema_version: int
+    store_root: Path
+    database_identity: tuple[int, int]
+    project_id: str
 
 
 class PublicationError(Error):
@@ -85,7 +91,7 @@ def _needs_rollback(error):
 
 
 def _validate_version(application, version):
-    if application != APPLICATION_ID or version != SCHEMA_VERSION:
+    if application != APPLICATION_ID or version not in (SCHEMA_VERSION, RUN_CONTROL_VERSION):
         raise Error("unsupported_store", "The SQLite application ID or schema version is unsupported.")
 
 
@@ -94,6 +100,7 @@ def _read_version(db):
         "SELECT application_id, user_version FROM pragma_application_id, pragma_user_version"
     ).fetchone()
     _validate_version(application, version)
+    return version
 
 
 def _schema_objects(db):
@@ -103,28 +110,42 @@ def _schema_objects(db):
     return {name: " ".join(sql.split()) for name, sql in objects}
 
 
-def _expected_schema():
+def _expected_schema(schema):
     with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript(_SCHEMA)
+        db.executescript(schema)
         return _schema_objects(db)
 
 
-_SCHEMA_OBJECTS = _expected_schema()
+_SCHEMA_OBJECTS = {
+    SCHEMA_VERSION: _expected_schema(_SCHEMA),
+    RUN_CONTROL_VERSION: _expected_schema(_SCHEMA + _RUN_CONTROL_SCHEMA),
+}
 
 
 def _validate(db):
-    _read_version(db)
+    db.schema_version = _read_version(db)
     if db.execute("PRAGMA encoding").fetchone()[0] != "UTF-8":
         raise Error("invalid_store", "The store must use UTF-8 encoding.")
-    if _schema_objects(db) != _SCHEMA_OBJECTS:
+    if _schema_objects(db) != _SCHEMA_OBJECTS[db.schema_version]:
         raise Error("invalid_store", "The store objects do not match the expected schema.")
     project = db.execute("SELECT singleton, project_id FROM project").fetchall()
     if len(project) != 1 or project[0]["singleton"] != 1:
         raise Error("invalid_store", "The store must contain one project identity.")
     try:
-        nonempty(project[0]["project_id"], "project_id")
+        db.project_id = nonempty(project[0]["project_id"], "project_id")
     except Error as error:
         raise Error("invalid_store", "The store project identity must be a nonempty UTF-8 string.") from error
+
+
+def enable_run_control(db):
+    """Add the administrative records in the caller's transaction."""
+    if db.schema_version == RUN_CONTROL_VERSION:
+        return
+    # executescript would commit before running the DDL.
+    for statement in _RUN_CONTROL_SCHEMA.strip().rstrip(";").split(";"):
+        db.execute(statement)
+    db.execute(f"PRAGMA user_version = {RUN_CONTROL_VERSION}")
+    db.schema_version = RUN_CONTROL_VERSION
 
 
 def _file_identity(path):
@@ -161,8 +182,20 @@ def _open_blob(directory, digest):
 
 
 def _read_file(directory, digest):
-    with _open_blob(directory, digest) as source:
-        return source.read()
+    """Return the verified bytes or failure together with the observed identity."""
+    identity = None
+    try:
+        identity = _file_identity(directory / digest)
+        with _open_blob(directory, digest) as source:
+            identity = _stat_identity(os.fstat(source.fileno()))
+            data = source.read()
+        if digest_bytes(data) != digest:
+            raise Error("invalid_store", f"Retained blob {digest} does not match its SHA-256.")
+    except OSError as error:
+        return identity, Error("invalid_store", f"Retained blob {digest} cannot be read ({error.strerror}).")
+    except Error as error:
+        return identity, error
+    return identity, data
 
 
 class Database:
@@ -175,14 +208,20 @@ class Database:
 
     def _connect(self, path, *, write, create=False, lock_timeout=_LOCK_TIMEOUT):
         mode = "rwc" if create else "rw" if write else "ro"
+        before = None if create else path.stat()
         db = sqlite3.connect(
             f"{path.as_uri()}?mode={mode}", uri=True, isolation_level=None,
             timeout=lock_timeout, factory=_Connection,
         )
         try:
+            after = path.stat()
+            db.database_identity = (after.st_dev, after.st_ino)
+            if before is not None and db.database_identity != (before.st_dev, before.st_ino):
+                raise Error("invalid_store", "The store SQLite file was replaced while opening it.")
             db.execute("PRAGMA foreign_keys = ON")
             db.row_factory = sqlite3.Row
             db.blob_directory = path.parent / "blobs"
+            db.store_root = self.root
             db.writable = write
             return db
         except BaseException:
@@ -216,7 +255,8 @@ class Database:
                 raise
             # An interrupted rollback-journal write needs a writable
             # connection for recovery. The committed schema version is
-            # part of the main header and this implementation never edits it.
+            # part of the main header. Both supported versions use the same
+            # rollback recovery path, including an interrupted activation.
             with self.path.open("rb") as file:
                 header = file.read(72)
             if len(header) != 72 or header[:16] != b"SQLite format 3\0":
@@ -293,7 +333,9 @@ class Database:
                 staged = Path(directory)
                 with closing(self._connect(staged / self.path.name, write=True, create=True)) as db, db:
                     db.executescript(_CREATE)
-                    db.execute("INSERT INTO project (singleton, project_id) VALUES (1, ?)", (str(uuid4()),))
+                    db.schema_version = SCHEMA_VERSION
+                    db.project_id = str(uuid4())
+                    db.execute("INSERT INTO project (singleton, project_id) VALUES (1, ?)", (db.project_id,))
                     yield db
                 (staged / "blobs").mkdir(exist_ok=True)
                 self._install(staged)
@@ -351,15 +393,29 @@ class Database:
                 db.writable = False
             yield db
 
-    def read_blob(self, digest, *, db=None) -> bytes:
+    def retry_blob_read(self, read):
+        """Read the needed bytes after rolling back any transaction that selected them."""
+        observed_reads = {}
+        while True:
+            try:
+                return read(observed_reads)
+            except PreparedBlobChanged as request:
+                observed_reads = {
+                    digest: _read_file(self.blobs, digest) for digest in request.digests
+                }
+
+    def read_blob(self, digest, *, db=None, observed_reads=None) -> bytes:
         digest = _stored_digest(digest)
-        directory = self.blobs if db is None else db.blob_directory
-        try:
-            data = _read_file(directory, digest)
-        except OSError as error:
-            raise Error("invalid_store", f"Retained blob {digest} cannot be read ({error.strerror}).") from error
-        if digest_bytes(data) != digest:
-            raise Error("invalid_store", f"Retained blob {digest} does not match its SHA-256.")
+        if observed_reads is None:
+            directory = self.blobs if db is None else db.blob_directory
+            _, data = _read_file(directory, digest)
+        else:
+            if digest not in observed_reads:
+                raise PreparedBlobChanged(digest)
+            identity, data = observed_reads[digest]
+            self._require_blob_identity(db, digest, identity)
+        if isinstance(data, Error):
+            raise data
         return data
 
     @contextmanager
@@ -406,12 +462,20 @@ class Database:
         if digest not in observed_blobs:
             raise PreparedBlobChanged(digest)
         identity, matches = observed_blobs[digest]
-        if db.blob_directory.is_symlink():
-            raise Error("invalid_store", "The store blob directory must be a regular directory.")
-        if _file_identity(db.blob_directory / digest) != identity:
-            raise PreparedBlobChanged(digest)
+        self._require_blob_identity(db, digest, identity)
         if not matches:
             raise Error("invalid_store", f"Retained blob {digest} is missing or does not match its SHA-256.")
+
+    @staticmethod
+    def _require_blob_identity(db, digest, identity):
+        try:
+            if db.blob_directory.is_symlink():
+                raise Error("invalid_store", "The store blob directory must be a regular directory.")
+            current = _file_identity(db.blob_directory / digest)
+        except OSError as error:
+            raise Error("invalid_store", f"Retained blob {digest} cannot be inspected ({error.strerror}).") from error
+        if current != identity:
+            raise PreparedBlobChanged(digest)
 
     def publish_prepared_blob(self, db, prepared, observed_blobs):
         if not db.writable or not db.in_transaction:
