@@ -1,0 +1,201 @@
+{
+  "format": "tf_locoformer_dns_json_v1",
+  "dataset": "tf_locoformer.dns.accept_recipe.full_valid",
+  "renderer": "dns_pcm16_kaiser_best_v1",
+  "sample_rate": 16000,
+  "teacher": "dry_clean",
+  "selection": {
+    "rule": "utt_id_90_10",
+    "population": 360000
+  },
+  "sources_sha256": "cccfd957825ada97cac7ea5051f3b2eb2c96c3bff8feba7d02b7feb37fca22e9",
+  "splits": {
+    "train": [
+      {
+        "path": "train/000.json",
+        "cases": 16384,
+        "sha256": "32fa4466eee32eea91e932f893cd2af6c8225a8124931117dd49cfbac39efcaa"
+      },
+      {
+        "path": "train/001.json",
+        "cases": 16384,
+        "sha256": "ea751630296ac0ab8660e355ce399556cfeb8dc2e2648c3f1a8f1cfaae2fe44d"
+      },
+      {
+        "path": "train/002.json",
+        "cases": 16384,
+        "sha256": "55d8437944bebb33cd74ca6bf0b961e458b42e4218944be734e31a3efa594519"
+      },
+      {
+        "path": "train/003.json",
+        "cases": 16384,
+        "sha256": "ce6fe75f48b4f7f40723ba559463a2f93db710db047a265d71b6b2edc7cd1095"
+      },
+      {
+        "path": "train/004.json",
+        "cases": 16384,
+        "sha256": "9ccefe07e7860a1837cfeb5ef61312d7acabb1a0779189275d6f6ce53962f3b7"
+      },
+      {
+        "path": "train/005.json",
+        "cases": 16384,
+        "sha256": "befa193bffd7ad54ea3154da6be1a7748ad3b5b62b6a96c47caf573ed9133172"
+      },
+      {
+        "path": "train/006.json",
+        "cases": 16384,
+        "sha256": "e662923a90aa400bb7ca52f4f5f8301934f1eda64ba03e636103f0f28ffd1496"
+      },
+      {
+        "path": "train/007.json",
+        "cases": 16384,
+        "sha256": "33fdec73e5c5568a3ea2c5c37a778ed1f927f047705aec03a97c7a4efc68b2a8"
+      },
+      {
+        "path": "train/008.json",
+        "cases": 16384,
+        "sha256": "d16a574be3461e4a0121513a6458a3fe1e38384b7d37b3398a56c9e2ce2a971a"
+      },
+      {
+        "path": "train/009.json",
+        "cases": 16384,
+        "sha256": "c041eb78c297a5ac96cac8f931adbb2c6e6a99402634a96f650bf66f41fe0a1e"
+      },
+      {
+        "path": "train/010.json",
+        "cases": 16384,
+        "sha256": "ed6df3572580ef04e8b79359a43a29fe770f23bd9e43961b071b89b5eae5719d"
+      },
+      {
+        "path": "train/011.json",
+        "cases": 16384,
+        "sha256": "118d2354bdf7005ac6e0304448bfa26a3c37a426d299d730c59266da31f43cd7"
+      },
+      {
+        "path": "train/012.json",
+        "cases": 16384,
+        "sha256": "b5ffb6b54fce3e44d8d2abff5ec9eb4c6f53c36573c6f08ebdbc888a04cbd69f"
+      },
+      {
+        "path": "train/013.json",
+        "cases": 16384,
+        "sha256": "25725eedf43e2016b27a07141ccd74e1579b68795e458dd07262770613ddb80b"
+      },
+      {
+        "path": "train/014.json",
+        "cases": 16384,
+        "sha256": "60bea76e657c04d18d4ba0b0e243eaeaf91a09acc81133286e93e28675a2f32a"
+      },
+      {
+        "path": "train/015.json",
+        "cases": 16384,
+        "sha256": "240a041bf0e1eb676ac6296e8fba7ef52f50d24e860320802e4d19c081db4ea6"
+      },
+      {
+        "path": "train/016.json",
+        "cases": 16384,
+        "sha256": "49a5d5a2f84d85d42844b69faec30ec2f9efc75b26442b7d9901d7d61c89ac15"
+      },
+      {
+        "path": "train/017.json",
+        "cases": 16384,
+        "sha256": "7e84bddaa7c1c8d4536bf7ba60237baa11a8eddeff002da876c81f6419b804a7"
+      },
+      {
+        "path": "train/018.json",
+        "cases": 16384,
+        "sha256": "07e76c8d8229b8c7c3d1c008cb490f82a667d56073a5e1c689598643f7609a89"
+      },
+      {
+        "path": "train/019.json",
+        "cases": 12704,
+        "sha256": "5405ccf87e43af522b8491283ace26cb28ed266fe5a9b3f90c2e9cb4bef803ec"
+      }
+    ],
+    "valid": [
+      {
+        "path": "valid/000.json",
+        "cases": 16384,
+        "sha256": "eadb248fae3f7872dde13bf9542f5efd18c049b56e5359cc4a84520d15c32376"
+      },
+      {
+        "path": "valid/001.json",
+        "cases": 16384,
+        "sha256": "07b40e312e2e86bd11150eca7c4b304d3c68e8ac48b8cbd13890dc16c1425915"
+      },
+      {
+        "path": "valid/002.json",
+        "cases": 3232,
+        "sha256": "ceaf66291ed380d1aae941a4b4d526fd18cf3d61e428052236adc37861c27cb9"
+      }
+    ]
+  },
+  "generation": {
+    "renderer": "dns_pcm16_kaiser_best_v1",
+    "accepted_sha256": "8e9bb2679de7c73ed14d34880076a45954d9de8f300be4cb1fad181791c26dc9",
+    "sources_sha256": "91a9b42dadeabcc109c172595748b139b853744333a1ffd5b68d20b2185a2a86",
+    "count": 360000,
+    "build_id": "46b082afb4dd61f0d7acc3a28f20564197cec10d082fcb37342098d61f1b5022",
+    "definition": {
+      "dns_challenge_revision": "70f19285c36cca4df2338f9248775ddc50980c6b",
+      "implementation_sha256": {
+        "generate_candidates.py": "8bdc5e553d9e32bdace60763c4683ed913c05e7d386dc4252625f60fb1f64664",
+        "_dns_audio.py": "c3e2f2c442d2c4791c124df186dcb5a36003c46c0ec5b670ae919823240ef36b"
+      },
+      "algorithm_version": 2,
+      "retry_policy": "shared_cursors_dns_challenge_v1",
+      "renderer": "dns_pcm16_kaiser_best_v1",
+      "sample_rate": 16000,
+      "frames": 480000,
+      "silence_frames": 3200,
+      "clean_activity_threshold": 0.6,
+      "noise_activity_threshold": 0,
+      "clipping_threshold": 0.99,
+      "max_clipped_pieces_per_signal_attempt": 50,
+      "snr_db_half_open": [
+        -5,
+        15
+      ],
+      "target_level_dbfs_half_open": [
+        -35,
+        -15
+      ],
+      "resample": "resampy_0.4.3_kaiser_best",
+      "workers": 96,
+      "process_start_method": "fork",
+      "pool_chunk_size": 938,
+      "source_payload_cache": "sha256",
+      "random": {
+        "shuffle": "Python Random",
+        "shuffle_seed": 3,
+        "worker": "inherited NumPy RandomState",
+        "numpy_seed": 2
+      },
+      "count": 360000,
+      "source_counts": {
+        "speech": 65348,
+        "noise": 65302
+      },
+      "glob_order_sha256": "91f4092d6ce49c4d0f7d8c47af30509e20d18d3710cea31b7dc6835f5fa2c478",
+      "shuffled_order_sha256": "78c0b6104ff639178ad1a9dc6078f5edac20f24272b8b4d320220f04953655fd",
+      "sources_sha256": "91a9b42dadeabcc109c172595748b139b853744333a1ffd5b68d20b2185a2a86",
+      "versions": {
+        "python": "3.12.13",
+        "numpy": "2.1.3",
+        "soundfile": "0.14.0",
+        "libsndfile": "1.2.2",
+        "resampy": "0.4.3",
+        "numba": "0.61.0"
+      }
+    },
+    "statistics": {
+      "speech_sources_read": 488340,
+      "noise_sources_read": 1391687,
+      "activity_rejects": 108795,
+      "noise_clip_skips": 237133,
+      "post_clip_rejects": 18474,
+      "speech_clip_skips": 1071
+    },
+    "elapsed_seconds": 2017.408003212884
+  }
+}

@@ -1,6 +1,6 @@
 # `78233d60` の再調査と改修
 
-`y3162/automl` の作業開始時は `main`、HEAD は `78233d603e6f19e8145b6315120fbe4d93b9d20f`。依頼に記載の対象 SHA と一致し、ステージ済み・未ステージ・未追跡の差分は空だった。その親 `215ff65703a0b400bab84cdff02a8ca26e62e62b` からの差分は 123 ファイル。直近の改修報告が参照した実装 92 ファイルのハッシュは対象 HEAD と一致した。過去の監査報告、再現コード、CSV、試験用 Store をローカルで確認した。 [開始時の Git 状態](../../data/mock/audit-78233d6/before/git-status.txt)・[前回改修との照合](../../data/mock/audit-78233d6/before/history.md)・[直近の改修報告](215ff657-rebuild.md)
+`y3162/automl` の作業開始時は `main`、HEAD は `78233d603e6f19e8145b6315120fbe4d93b9d20f`。依頼に記載の対象 SHA と一致し、ステージ済み・未ステージ・未追跡の差分は空だった。その親 `215ff65703a0b400bab84cdff02a8ca26e62e62b` からの差分は 123 ファイル。直近の改修報告が参照した実装 92 ファイルのハッシュは対象 HEAD と一致した。過去の監査報告、再現コード、CSV、試験用 Store をローカルで確認した。 [開始時の Git 状態](../../data/mock/audit-78233d6/before/git-status.txt)・[前回改修との照合](../../data/mock/audit-78233d6/before/history.md)・[直近の改修報告](03_store_and_method_rebuild.md)
 
 共通要件を起点に、CLI、公開 `automl.experiment.Store`、子の `automl.runtime` を確認した。受付・再送・停止と監視、記録とバイト列の保存・回収、評価と履歴ページ、固定ソース・実行環境、XOR・MNIST と音声手法の学習・続行・評価、コーパス・レシピ・設定と移行手順を調べた。旧 `Experiment` と MLflow の試験は `history.sqlite3` の回帰として扱った。合成入力、障害注入、実子、独立した CLI または SQLite の読み取り接続を組み合わせた。修正前の証拠と新たな Store、再現スクリプト、出力、キャッシュは `data/mock/audit-78233d6/` に保存した。 [共通要件](../10_requirements/00_project_requirements.md)・[開始時の実装と試験](../../data/mock/audit-78233d6/before/README.md)・[改修前の指摘と再現手順](../../data/mock/audit-78233d6/before/index-findings.md)
 

@@ -4,7 +4,7 @@
 
 ## 初回の準備
 
-プロジェクトルートで `make venv-examples` を実行する。`.env` がなければ `.env.example` をコピーし、4 ファイルのパスを指定する。ファイル名は任意で、相対パスはプロジェクトルートを基準に解決する。
+プロジェクトルートで `make venv-examples` を実行する。`.env` がなければ `.env.example` をコピーし、次の 4 変数に展開済み IDX のパスを 1 件ずつ指定する。各ファイルのディレクトリと名前は個別に選べる。相対パスはプロジェクトルートを基準に解決する。
 
 ```sh
 MNIST_TRAIN_IMAGES=/datasets/mnist/train-images-idx3-ubyte

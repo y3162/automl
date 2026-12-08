@@ -38,7 +38,9 @@ def test_config_template_matches_corpus_settings():
     keys = {line.split("=")[0] for line in template.splitlines() if line.startswith("CORPUS_")}
     assert keys == {variable for variable, _ in CATALOG.values()}
     assert len(keys) == 19
-    assert {line.split("=")[0] for line in template.splitlines() if line.startswith("MNIST_")} == {
+    mnist_keys = {line.split("=")[0] for line in template.splitlines() if line.startswith("MNIST_")}
+    assert mnist_keys == set(IDX_ENV.values())
+    assert mnist_keys == {
         "MNIST_TRAIN_IMAGES", "MNIST_TRAIN_LABELS", "MNIST_TEST_IMAGES", "MNIST_TEST_LABELS",
     }
 
@@ -84,6 +86,8 @@ def test_make_dispatches_and_rebuilds_only_selected_corpus(make_project, write_a
     ("", [], "Set the four MNIST IDX paths or a CORPUS_*"),
     ("", ["CORPUS=mnist"], "MNIST_TRAIN_IMAGES"),
     ("MNIST_TRAIN_IMAGES=missing\n", [], "MNIST_TEST_LABELS"),
+    ("MNIST_ROOT=digits\n", ["CORPUS=mnist"], "Unknown corpus variables in .env: MNIST_ROOT"),
+    ("CORPUS_BABBLE=audio\nMNIST_ROOT=digits\n", [], "Unknown corpus variables in .env: MNIST_ROOT"),
     ("", ["CORPUS=librispeech"], "Set CORPUS_LIBRISPEECH"),
     ("", ["CORPUS=wrong"], "Unknown corpus ID"),
     ("CORPUS_WRONG=wrong\n", [], "CORPUS_WRONG"),

@@ -18,13 +18,13 @@ def configured_sources(project, env):
         if not env.get(variable):
             raise ValueError(f"Set {variable} in .env for {selected}")
         return {selected: project / Path(env[variable]).expanduser()}
+    known = set(variables.values()) | set(IDX_ENV.values())
+    prefixes = ("MNIST_",) if selected == "mnist" else ("MNIST_", "CORPUS_")
+    unknown = sorted(key for key, value in env.items() if value and key.startswith(prefixes) and key not in known)
+    if unknown:
+        raise ValueError(f"Unknown corpus variables in .env: {', '.join(unknown)}. See .env.example.")
     sources = {}
     if not selected:
-        known = set(variables.values())
-        unknown = sorted(key for key, value in env.items()
-                         if key.startswith("CORPUS_") and value and key not in known)
-        if unknown:
-            raise ValueError(f"Unknown corpus variables in .env: {', '.join(unknown)}")
         sources = {name: project / Path(env[key]).expanduser() for name, key in variables.items() if env.get(key)}
     if selected == "mnist" or any(env.get(key) for key in IDX_ENV.values()):
         missing = [key for key in IDX_ENV.values() if not env.get(key)]

@@ -17,6 +17,7 @@ If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is 
 
 ## 実装と設定
 
+- レシピのファイルは `recipes/<レシピ名>/` にまとめる。分割がある場合は `train/` や `valid/` を使ってよい。`.txt`、`.json`、`.jsonl`、`.list` などのプレーンテキストだけを置く。
 - 実験基盤の契約に従う。共通基盤、手法、実行環境、呼び出し元の責務と、公開 API、`store.sqlite`、子プロセスの規則は、プロジェクト共通要件から参照できる。[プロジェクト共通要件](docs/10_requirements/00_project_requirements.md)
 - `data/store/` は履歴と保持する成果物の正本とし、保存形式と記録の意味を固定する。機能の追加・変更には既存の記録形式を使う。補助索引や中間ファイルを置く `data/work/` は、正本から再生成できることを条件に、構成・形式・用途を変更できる。[正本と作業領域の保守](docs/90_operations_and_maintenance/01_data_and_backup.md#正本と作業領域の保守)
 - 共通の実行基盤と公開 API は `src/automl/`、手法固有の実装は `src/methods/`、コーパスの読み取りと索引作成は `src/corpora/`、小さな実行例は `src/examples/` に置く。

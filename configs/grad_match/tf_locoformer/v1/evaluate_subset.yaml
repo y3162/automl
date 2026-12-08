@@ -1,0 +1,52 @@
+plan: evaluate
+external_corpora:
+  - corpus_id: dns_challenge_2020
+    path: data/corpora/dns_challenge_2020
+
+components:
+  - name: dataset
+    role: data
+    class_name: methods.grad_match.tf_locoformer.v1.store_data.DNSDataset
+    settings:
+      recipe_path: recipes/dns2020_tf_locoformer/manifest_subset.json
+      recipe_sha256: c2f24bdcf742964cff2ec1198ce9f2dd50fbbd885d2ebfa9ffcca9c237050e0b
+      recipe_world_size: 4
+      seed: 0
+      chunk_length: 64000
+      shift_ratio: 0.5
+      num_samples_per_epoch: 1000
+      num_cache_chunks: 1024
+  - name: transform
+    role: transform
+    class_name: methods.grad_match.tf_locoformer.v1.transform.DNSChunkTransform
+    settings: {}
+  - name: model
+    role: model
+    class_name: methods.grad_match.tf_locoformer.v1.model.TFLocoformerModel
+    settings:
+      seed: 0
+      checkpoint_blocks: true
+      architecture:
+        n_fft: 256
+        hop_length: 128
+        normalize_variance: true
+        num_spk: 1
+        n_layers: 6
+        emb_dim: 128
+        norm_type: rmsgroupnorm
+        num_groups: 4
+        tf_order: ft
+        n_heads: 4
+        flash_attention: false
+        attention_dim: 128
+        pos_enc: rope
+        ffn_type: [swiglu_conv1d, swiglu_conv1d]
+        ffn_hidden_dim: [384, 384]
+        conv1d_kernel: 4
+        conv1d_shift: 1
+        dropout: 0.0
+        eps: 1e-5
+  - name: evaluator
+    role: evaluator
+    class_name: methods.grad_match.tf_locoformer.v1.evaluate.TFLocoformerEvaluator
+    settings: {}

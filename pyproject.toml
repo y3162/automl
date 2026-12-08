@@ -12,6 +12,7 @@ dependencies = ["PyYAML>=6,<7", "numpy>=1.26,<3", "duckdb>=1.4,<3", "soundfile>=
 [project.optional-dependencies]
 test = ["pytest>=8"]
 mlflow = ["mlflow>=2.8.1"]
+tf-locoformer = ["torch==2.6.0", "soxr==1.1.0", "resampy==0.4.3", "fast-bss-eval==0.1.4"]
 
 [project.scripts]
 automl = "automl.cli:main"
@@ -29,3 +30,4 @@ addopts = "-p pytest_workspace -p no:cacheprovider"
 [tool.setuptools.package-data]
 "examples.xor" = ["samples.csv"]
 "automl.experiment" = ["schema.sql", "run_control_schema.sql"]
+"methods.grad_match.tf_locoformer.v1" = ["LICENSE"]
