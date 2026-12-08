@@ -10,11 +10,11 @@
 
 | 操作 | 利用方法と結果 |
 |---|---|
-| 音声の続行 | ASR-guided SEMamba++ の trainer は既定の `resume_optimizer_matching: named_only` で AdamW の名前を照合する。名前のないグループがある旧状態を、保存時と同じ順序で使うと判断した場合に限り `allow_legacy_position` を指定する。名前があるグループの不一致や不正な状態IDは拒否する。使用した照合方法は `training_conditions.optimizer_parameter_matching` から optimizer・グループごとに確認できる。評価とモデル重みの初期化では optimizer を復元しない。 [設定と復元条件](../80_examples/asr_guided_se/README.md) |
+| 音声の続行 | ASR-guided SEMamba++ の trainer は既定の `resume_optimizer_matching: named_only` で AdamW の名前を照合する。名前のないグループがある旧状態を、保存時と同じ順序で使うと判断した場合に限り `allow_legacy_position` を指定する。名前があるグループの不一致や不正な状態IDは拒否する。使用した照合方法は `training_conditions.optimizer_parameter_matching` から optimizer・グループごとに確認できる。評価とモデル重みの初期化では optimizer を復元しない。 [設定と復元条件](https://github.com/y3162/automl/blob/ccef5d434c493032ffbc249d96b620664b23fce0/docs/80_examples/asr_guided_se/README.md) |
 | 起動に失敗した実行の診断 | `automl read --record launch_diagnostic --run-id ID --blob-dir PATH` で発生段階、元の例外と traceback の保存状況を取得する。保存できた traceback は指定のディレクトリにダイジェスト名で取り出せる。同じ run の子の標準出力と標準エラーは別のログである。 [診断の読取り](../30_detailed_design/10_evaluation_history_api.md#起動診断を読む) |
 | 監視記録の喪失 | `read --record run_control` で対象の Store、起動、状態と保護を確認する。運用者が旧起動の停止・隔離の根拠を記録し、`recover-run`、`protect-checkpoints`、`release-protection` を選べる。復旧後に続行の占有だけを解除し、削除保護を維持することもできる。操作前後の状態、呼び出し主体と申告した判断は `run_control_history` に残る。 [実行できる CLI 手順](../90_operations_and_maintenance/01_data_and_backup.md#実行記録を失った後の復旧) |
 | Store の版 | v2 の通常操作と既存要求の再送を維持する。最初の管理操作の受理と同じトランザクションで schema v3 に移る。旧クライアントは v3 を拒否する。複製先での管理操作には、その場所で取得した対象指定が必要である。 [互換性と表定義](../30_detailed_design/11_store_schema.md) |
-| 中断した音声検証の個別評価 | 対象の保存点とデータ版、分割、測定条件を選び、独立の evaluate 実行を開始する。A0〜A7 の選択は従来どおり公式 test の WER を使う。続行した run の選択候補はその run で採点した保存点である。 [実行例と WER の読み方](../80_examples/asr_guided_se/README.md) |
+| 中断した音声検証の個別評価 | 対象の保存点とデータ版、分割、測定条件を選び、独立の evaluate 実行を開始する。A0〜A7 の選択は従来どおり公式 test の WER を使う。続行した run の選択候補はその run で採点した保存点である。 [実行例と WER の読み方](https://github.com/y3162/automl/blob/ccef5d434c493032ffbc249d96b620664b23fce0/docs/80_examples/asr_guided_se/README.md) |
 
 ## 重要な再現と修正の根拠
 
@@ -32,7 +32,7 @@
 | API・CLI、管理操作と版切替 | [public.py](../../src/automl/experiment/public.py)、[cli.py](../../src/automl/cli.py)、[administration.py](../../src/automl/experiment/administration.py)、[追加DDL](../../src/automl/experiment/run_control_schema.sql) |
 | 監視と診断の確定 | [writer.py](../../src/automl/experiment/writer.py)、[lifecycle.py](../../src/automl/experiment/lifecycle.py)、[launch_diagnostics.py](../../src/automl/experiment/launch_diagnostics.py) |
 | 保持実体と公開読取り | [database.py](../../src/automl/experiment/database.py)、[records.py](../../src/automl/experiment/records.py)、[保存点の削除](../../src/automl/experiment/operations.py) |
-| 手法ごとの続行と計算 | [音声TrainerとAdamW](../../src/methods/asr_guided_se/v1/trainer.py)、[XORモデル](../../src/examples/xor/components/model.py)、[XORの続行と検証](../../src/examples/xor/store_components/learning.py)、[MNISTのパラメータ更新](../../src/examples/mnist/model.py) |
+| 手法ごとの続行と計算 | [音声TrainerとAdamW](https://github.com/y3162/automl/blob/ccef5d434c493032ffbc249d96b620664b23fce0/src/methods/asr_guided_se/v1/trainer.py)、[XORモデル](../../src/examples/xor/components/model.py)、[XORの続行と検証](../../src/examples/xor/store_components/learning.py)、[MNISTのパラメータ更新](../../src/examples/mnist/model.py) |
 | 音声索引、設定と実行環境 | [audio.py](../../src/corpora/audio.py)、[config.py](../../src/automl/experiment/config.py)、[environment.py](../../src/automl/experiment/environment.py) |
 
 ## 利用経路をつないだ確認

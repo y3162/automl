@@ -25,7 +25,7 @@
 | データ版、評価の登録元と再利用、履歴の範囲取得 | [データ版](../30_detailed_design/05_dataset.md)・[評価](../30_detailed_design/09_evaluator.md)・[記録の読み取り](../30_detailed_design/10_evaluation_history_api.md) |
 | スキーマと JSON の規則 | [store.sqlite の表定義](../30_detailed_design/11_store_schema.md) |
 | 子が呼ぶ操作、学習手順と評価手順 | [ランタイム API](../30_detailed_design/12_runtime_api.md) |
-| 正本と外部データの移行 | [データの配置とバックアップ](../90_operations_and_maintenance/01_data_and_backup.md) |
+| 正本の仕様と保守、作業領域の再生成、外部データの移行 | [正本と作業領域の保守](../90_operations_and_maintenance/01_data_and_backup.md#正本と作業領域の保守)・[バックアップ](../90_operations_and_maintenance/01_data_and_backup.md#バックアップ) |
 
 ## 手法が選ぶ条件
 

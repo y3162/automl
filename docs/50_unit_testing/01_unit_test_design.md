@@ -37,7 +37,7 @@
 | 条件 | 確認する動作 | 試験 |
 | --- | --- | --- |
 | 表定義、外部キー、有効な整数と文字列、JSON の境界 | DDL、版、アプリケーション ID、確定済み ID の再利用防止を照合する。省略値と明示の JSON `null`、整数と浮動小数を区別する。正準化した文字列で再送を比較し、非有限値と重複キーを拒否する。 | [SQLite と JSON](../../tests/automl/experiment/test_contract_database.py)・[CLI での入力検査](../../tests/automl/test_cli.py) |
-| 入力なしのレシピ版、入力版やコーパスを参照するレシピ版、バイト版 | 入力の要否、サンプル参照、レシピまたはバイト列を照合する。再送でも初回の版と登録元が残る。コーパスの読み取りでは、新規登録、再登録、既存版からの再生成で、実行の宣言と ID・パスの対応を確認する。 | [データ版の試験](../../tests/automl/experiment/test_facts.py)・[音声手法の Store 実行](../../tests/methods/test_speech_store.py) |
+| 入力なしのレシピ版、入力版やコーパスを参照するレシピ版、バイト版 | 入力の要否、サンプル参照、レシピまたはバイト列を照合する。再送でも初回の版と登録元が残る。コーパスの読み取りでは、新規登録、再登録、既存版からの再生成で、実行の宣言と ID・パスの対応を確認する。 | [データ版の試験](../../tests/automl/experiment/test_facts.py)・[MNIST の Store 実行](../../tests/examples/mnist/test_mnist_store.py) |
 | 用途別の評価入力と外部予測の取り込み | 状態が残る保存点、予測の版、既存の測定、名前付き出力を参照できる。予測取り込みは開始時に確定し、要求の照合にはダイジェストを使う。入力の混在や参照キーの欠落を拒否する。 | [開始と取り込み](../../tests/automl/experiment/test_contract_acceptance.py)・[評価入力](../../tests/automl/experiment/test_measurement.py)・[CLI の予測入力](../../tests/automl/test_cli.py) |
 | 使用位置、保存点の終端、過去の保存点の再送 | プロセスごとの欠番を拒否する。空の終端一覧、複数プロセス、終端より後の使用、続きでの位置の振り直しを確認する。更新と検証の用途が混在する使用記録を保存点の終端で読み、状態を削除した後も同じ範囲と条件を確認する。再送は内容一致なら元の ID を返し、状態の削除後も保存時ダイジェストを比較する。 | [使用と保存点](../../tests/automl/experiment/test_facts.py)・[保存点に対応する使用範囲](../../tests/automl/contract_integration/test_checkpoint_usage_scope.py) |
 | 検証と後続の評価、測定・集計・名前付き出力 | 学習中に保存点を検証に使える。測定、集計、名前付き出力から登録した評価呼び出しをたどれる。複数の評価で確定した測定への直接参照や、再利用した出力の評価 ID と名前を照合する。 | [評価の記録](../../tests/automl/experiment/test_measurement.py)・[評価入力の再利用](../../tests/automl/contract_integration/test_evaluation_reuse.py) |
@@ -47,13 +47,13 @@
 | 正本だけの移行、ファイルの欠落・改変 | 書き込み終了後に `store.sqlite` と `blobs/` をコピーし、移行元を参照せずに同じプロジェクト ID、実行、関係とバイト列を取得する。有効な blob の欠落や照合不一致は `invalid_store`。 | [正本のコピー](../../tests/automl/contract_integration/test_store_roundtrip.py)・[破損の読み取り](../../tests/automl/experiment/test_contract_read.py) |
 | CLI の設定、状態、blob 出力 | YAML と個別オプションが同じ受付条件で動く。実行状態を含む正常応答は stdout の JSON と終了コード 0。stderr の JSON と終了コード 1 で、操作の拒否と、受領後の `output_error` を区別できる。実プロセスで出力先を変えた再送、保存点削除後の再送、要求 ID への異なる取得条件の指定を照合する。 | [CLI の試験](../../tests/automl/test_cli.py)・[出力と受領の試験](../../tests/automl/contract_integration/test_cli_output.py) |
 
+作業領域を変更したときは、変更前の正本から空の作業領域に必要なデータを再生成し、対象の操作の結果を照合する。たとえば MNIST の試験では、正本をコピーした先で同じ版の外部データを用意し、保存点から再評価した測定値を元の評価と照合する。[空の作業領域からの再生成](../90_operations_and_maintenance/01_data_and_backup.md#空の作業領域からの再生成)・[MNIST のコピーと再評価の試験](../../tests/examples/mnist/test_mnist_store.py)
+
 ## 個別手法の試験
 
 XOR と MNIST は小さな入力から、実際の更新、データ版の登録、使用、保存点と測定の追跡を確認する。XOR の継続試験では、停止を検証の予定前や予定の境界に入れ、更新・検証・停止判定の順を照合する。非有限の演算は通常の二値予測になる前に検出できることを確認する。MNIST は状態付き変換の保存と復元、検証と単独評価に適用した状態と条件を照合する。 [XOR の起動・評価](../../tests/examples/xor/test_store_examples.py)・[MNIST の保存と復元](../../tests/examples/mnist/test_mnist_store.py)
 
 XOR の保存点利用では、作成時と同じモデル、設定だけを変えたモデル、実装だけを変えた同名モデルを使い、測定と保存された予測を保存状態から計算した値と照合する。作成元と利用側の部品設定・固定ソースは、別の読み取り専用 Store で取得する。状態形式が適用できないモデルでは評価が失敗することも確認する。 [XOR の保存点利用](../../tests/examples/xor/test_store_examples.py)
-
-音声は短い WAV と JSONL で、VoiceBank レシピの検証、マニフェストを移した場合の版、音源の再構成を確かめる。エポック途中で seed を変えた続きでは、中断したエポックの残りと次のエポックの順序を照合する。継承する状態と実効学習率、更新後の状態の保存・読み込みも確認する。波形の入力・変換・強調・認識の試験では、正常な無音や短音を含め、認識器に渡した入力と、測定・集計に含めた発話を照合する。バッチ分割で損失や勾配を比較するときは、有限であるべき期待値と実測値を両方検査してから許容差を適用する。認識器、CPU と GPU、対象データ、学習範囲は試験ごとに明記する。 [VoiceBank レシピと準備](../../tests/methods/test_voicebank_recipe.py)・[音声手法の Store 実行](../../tests/methods/test_speech_store.py)・[音声の数値回帰試験](../../tests/methods/test_logical_batch.py)・[数値等価性](../20_basic_design/04_runtime_contracts.md#数値等価性)
 
 ## 実行方法
 
@@ -65,7 +65,7 @@ make venv-examples
   --ignore-glob='tests/automl/test_mlflow*.py'
 ```
 
-CPU の全プロファイルは `make venv-examples venv-mlflow venv-speech-cpu` の後に `make test-cpu`（別名 `make test`）を実行する。共通基盤、examples、コーパス、旧形式の MLflow と音声手法を対象とする。GPU 固有の試験は CUDA 環境を準備して `make test-gpu` で実行する。 [プロファイルと仮想環境](../90_operations_and_maintenance/02_make_and_scripts.md#make-ターゲット)
+CPU 試験全体は `make venv-examples venv-mlflow` の後に `make test-cpu`（別名 `make test`）で実行する。共通基盤、examples、コーパス、旧形式の MLflow を対象とする。[プロファイルと仮想環境](../90_operations_and_maintenance/02_make_and_scripts.md#make-ターゲット)
 
 書き込みを伴う試験の正本、作業領域とコピー元・先は、ケースごとに `data/mock/` 配下に置く。一時ファイルとキャッシュは起動ごとの作業領域を使い、作成した領域を片付ける。 [テスト領域の準備](../../tests/pytest_workspace.py)
 

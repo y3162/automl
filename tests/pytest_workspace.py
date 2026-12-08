@@ -24,7 +24,6 @@ sys.dont_write_bytecode = True
 tempfile.tempdir = str(tmp)
 os.environ.update({
     "PYTHONDONTWRITEBYTECODE": "1",
-    # Lhotse calls Path.home() when imported, independently of XDG settings.
     "HOME": str(test_user_directory),
     "JOBLIB_MULTIPROCESSING": "0",
     "TMPDIR": str(tmp),
@@ -34,14 +33,6 @@ os.environ.update({
     "XDG_CACHE_HOME": str(cache),
     "XDG_CONFIG_HOME": str(root / "config"),
     "MPLCONFIGDIR": str(cache / "matplotlib"),
-    "NUMBA_CACHE_DIR": str(cache / "numba"),
-    "HF_HOME": str(cache / "huggingface"),
-    "TORCH_HOME": str(cache / "torch"),
-    # Inductor may pre-fork an idle compiler during import. A child that
-    # outlives pytest could otherwise open files after this session is removed.
-    "TORCHINDUCTOR_COMPILE_THREADS": "1",
-    "TRITON_CACHE_DIR": str(cache / "triton"),
-    "CUDA_CACHE_PATH": str(cache / "cuda"),
     "MLFLOW_DISABLE_TELEMETRY": "true",
     "MLFLOW_TRACKING_URI": f"sqlite:///{root}/tracking.db",
 })
@@ -66,12 +57,5 @@ def pytest_configure(config):
 
 
 if __name__ == "__main__":
-    # The same isolation applies while make test checks all three environments.
-    packages = sys.argv[1:]
-    if packages and packages[0] == "--cpu-torch":
-        torch = importlib.import_module("torch")
-        if torch.version.cuda is not None or torch.version.hip is not None:
-            raise SystemExit("The CPU test profile requires a CPU build of PyTorch")
-        packages = packages[1:]
-    for package in packages:
+    for package in sys.argv[1:]:
         importlib.import_module(package)

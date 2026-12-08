@@ -8,7 +8,6 @@
 /.codegraph/
 /data/*
 !/data/.gitkeep
-/recipes/voicebank28.jsonl
 /recipes/.automl-preparing-*
 
 *.py[cod]

@@ -2,6 +2,22 @@
 
 TinyMLP と、二つの入力の積を特徴にするロジスティック回帰を比較する。インライン設定には訓練、検証、テストそれぞれ四件のデータがある。配布 CSV は訓練 320 件、検証 96 件、テスト 96 件である。[インライン設定](../../../configs/examples/xor/inline.yaml)・[配布 CSV](../../../src/examples/xor/samples.csv)
 
+## 同梱データで試す
+
+実験用の仮想環境を有効にしたシェルで、リポジトリのルートから次を実行する。設定に含まれるデータを使って学習し、テスト用の 4 件で評価する。[セットアップ](../../../README.md#セットアップ)
+
+```bash
+request_prefix=$(python -c 'import uuid; print(uuid.uuid4())')
+run_id=$(automl start --request-id "$request_prefix-start" \
+    --config configs/examples/xor/inline.yaml |
+    python -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
+automl wait --request-id "$request_prefix-wait" --run-id "$run_id"
+automl read --record evaluations --run-id "$run_id" --limit 10
+automl read --record evaluation_calls --run-id "$run_id" --limit 10
+```
+
+`wait` の出力で `state` が `succeeded` なら、学習と評価が完了している。評価一覧の `evaluation_id` を使って `automl read --record evaluation --evaluation-id ID` を実行すると、個々の測定値と集計結果を確認できる。[評価履歴の読み方](../../30_detailed_design/10_evaluation_history_api.md)
+
 ## データ版と使用記録
 
 `InlineDataset` は設定の各分割を行順に読み、`test/0` のように分割名と行番号からサンプル ID を付ける。生成規則と行の内容を入力の無いレシピ版に保存する。照合基準の SHA-256 は、分割の辞書を `json.dumps(splits, sort_keys=True, ensure_ascii=True, allow_nan=False)` で直列化し、終端の改行を付けたバイト列から求める。

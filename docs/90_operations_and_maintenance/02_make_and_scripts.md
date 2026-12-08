@@ -10,17 +10,13 @@ Makefile は、人がプロジェクトルートで定型作業を実行する�
 | --- | --- |
 | `make venv` / `make venv-examples` | XOR・MNIST と共通基盤のテスト用に `.venvs/examples` を作る。 |
 | `make venv-mlflow` | 旧形式の正本の MLflow 同期・閲覧・テスト用に `.venvs/mlflow` を作る。 |
-| `make venv-speech-cpu` | `uv` で Python 3.12 と CPU 版 PyTorch を使う音声テスト環境 `.venvs/speech-cpu` を準備する。 |
 | `make setup-data` | `.env` に実体パスを設定したコーパスの配置情報と、必要な作業用メタデータを作る。 |
 | `make test` / `make test-cpu` | CPU で完結する試験を実行する。 |
-| `make test-gpu` | `gpu` マーカー付きの試験を CUDA 環境で実行する。必要な GPU 台数を利用できないときは環境エラーを返す。 |
 | `make clean-mock` | テスト用の `data/mock/` を削除する。 |
 
 コーパスを準備する場合は `make venv-examples` を実行する。`.env.example` をひな形に `.env` を記入し、`make setup-data` を実行する。音声コーパスのディレクトリへのリンクは `data/corpora/` に作る。MNIST は 4 ファイルのパスを個別に指定する。`make setup-data CORPUS=mnist` はファイルを照合し、その組に対応する `data/mnist` のリンクを作る。実験では利用するコーパスへのリンクを `external_corpora` に指定する。再構築できる索引と配置情報は `data/work/` に置く。 [外部コーパスの指定](../20_basic_design/06_execution_and_replay.md#パス外部データソース)・[MNIST の準備](../80_examples/mnist/README.md)
 
-`make setup-data` は既定で `.venvs/examples` を使い、`VENV` で変更できる。`make test-cpu` は共通基盤・コーパス・examples を `.venvs/examples`、MLflow を `.venvs/mlflow`、音声手法を `.venvs/speech-cpu` で実行する。初回は `make venv-examples venv-mlflow venv-speech-cpu` で準備する。試験開始前に3環境の依存と PyTorch のビルド種別を確認する。CPU プロファイルは NeMo の読み込み前から Numba の CUDA バックエンドを無効にする。CUDA ドライバ、GPU 可用性照会、Mamba 等の CUDA 拡張は不要。CPU の前処理試験で使う NeMo の配布メタデータに従い、`cuda-bindings` パッケージも仮想環境に入る。examples のみなら `make venv-examples` と `.venvs/examples/bin/python -m pytest -q tests/examples` で確認できる。`make venv` は `make venv-examples` の別名である。
-
-GPU プロファイルは `scripts/setup_speech_v0.sh` で準備した `.venvs/speech-v0` を使う。現行3ケースのうち2ケースが GPU 2台を要求する。全ケースの実行には対応するネイティブホイールと GPU 2台を用意する。報告には CPU と GPU それぞれのコマンドと結果を記載し、実行できない GPU ケースは未検証とする。[CUDA 環境の準備](../80_examples/asr_guided_se/README.md#環境と音源の準備)・[試験の範囲](../50_unit_testing/01_unit_test_design.md#実行方法)
+`make setup-data` は既定で `.venvs/examples` を使い、`VENV` で変更できる。CPU 試験全体は `make venv-examples venv-mlflow` で環境を用意してから `make test-cpu` を実行する。共通基盤・コーパス・examples は `.venvs/examples`、MLflow は `.venvs/mlflow` を使う。examples だけを試すときは `.venvs/examples/bin/python -m pytest -q tests/examples` を実行する。[試験の範囲](../50_unit_testing/01_unit_test_design.md#実行方法)
 
 テストで使う小さな入力例は Git で管理する。`make test` は各環境の準備後、実データ用の `.env` を設定する前でも実行できる。pytest は一時ファイル、`tmp_path`、ライブラリのキャッシュに `data/mock/work/` の起動ごとに異なるディレクトリを使う。正本にはケース専用の `data/mock/store/` 配下、またはケース専用の一時プロジェクト配下を使う。 [テスト用の正本](01_data_and_backup.md#テスト用の正本)
 
