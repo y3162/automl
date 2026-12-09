@@ -1,18 +1,22 @@
+import os
 import shutil
-import sqlite3
+import signal
 import struct
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
 from threading import Event
 
+import duckdb
 import pytest
 
-from automl.experiment.database import Database
+from automl.experiment.database import APPLICATION_ID, SCHEMA_VERSION, Database
+from automl.experiment.db_result import allocate_ids
+from automl.experiment.manager import shutdown
 from automl.experiment.values import Error, integer, json_text, parse_json, stored_json
 from automl.paths import store_work_directory
 
@@ -21,11 +25,12 @@ from automl.paths import store_work_directory
 def database():
     parent = Path(__file__).resolve().parents[3] / "data/mock/store"
     parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=parent, prefix="sqlite-contract-") as directory:
+    with TemporaryDirectory(dir=parent, prefix="duckdb-contract-") as directory:
         db = Database(Path(directory) / "history")
         try:
             yield db
         finally:
+            shutdown(db.root)
             shutil.rmtree(store_work_directory(db.root), ignore_errors=True)
 
 
@@ -34,9 +39,9 @@ def _judgment(db, key):
         "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'judge', '{}', '{}')",
         (key,),
     )
-    return db.execute(
-        "INSERT INTO judgments (body, request_id) VALUES ('test', ?)", (key,)
-    ).lastrowid
+    judgment = allocate_ids(db, "judgments")
+    db.execute("INSERT INTO judgments (id, body, request_id) VALUES (?, 'test', ?)", (judgment, key))
+    return judgment
 
 
 def _checkpoint(database, *, shared_by=None):
@@ -47,19 +52,22 @@ def _checkpoint(database, *, shared_by=None):
             "INSERT INTO requests (request_id, operation, arguments, result) VALUES ('start', 'start', ?, '{}')",
             (json_text({"external_corpora": [], "evaluation_input": None, "prediction": None}),),
         )
-        run = db.execute(
-            "INSERT INTO runs (launch_id, start_request_id, plan, state, accepted_at, source_digest) "
-            "VALUES (?, 'start', 'train', 'succeeded', '2026-12-03T00:00:00Z', ?)",
-            ("1" * 32, source),
-        ).lastrowid
+        run = allocate_ids(db, "runs")
+        db.execute(
+            "INSERT INTO runs (id, launch_id, start_request_id, plan, state, accepted_at, source_digest) "
+            "VALUES (?, ?, 'start', 'train', 'succeeded', '2026-12-03T00:00:00Z', ?)",
+            (run, "1" * 32, source),
+        )
         db.execute("UPDATE requests SET result = ? WHERE request_id = 'start'", (json_text({"run_id": run}),))
-        checkpoint = db.execute(
-            "INSERT INTO checkpoints (run_id, ordinal, original_state_digest, state_digest) "
-            "VALUES (?, 0, ?, ?)",
-            (run, state, state),
-        ).lastrowid
+        checkpoint = allocate_ids(db, "checkpoints")
+        db.execute(
+            "INSERT INTO checkpoints (id, run_id, ordinal, original_state_digest, state_digest) "
+            "VALUES (?, ?, 0, ?, ?)",
+            (checkpoint, run, state, state),
+        )
         if shared_by == "log":
-            db.execute("INSERT INTO logs (run_id, name, digest) VALUES (?, 'example', ?)", (run, state))
+            db.execute("INSERT INTO logs (id, run_id, name, digest) VALUES (?, ?, 'example', ?)",
+                       (allocate_ids(db, "logs"), run, state))
         if shared_by == "sample":
             db.execute(
                 "INSERT INTO components (run_id, name, role, class_name, settings) "
@@ -67,32 +75,36 @@ def _checkpoint(database, *, shared_by=None):
                 (run,),
             )
             db.execute(
-                "INSERT INTO versions (version_id, run_id, component_name, kind) VALUES ('v', ?, 'data', 'bytes')",
-                (run,),
+                "INSERT INTO versions (commit_order, version_id, run_id, component_name, kind) "
+                "VALUES (?, 'v', ?, 'data', 'bytes')",
+                (allocate_ids(db, "versions"), run),
             )
             db.execute(
-                "INSERT INTO samples (version_id, sample_id, split, digest) VALUES ('v', 's', 'test', ?)",
-                (state,),
+                "INSERT INTO samples (commit_order, version_id, sample_id, split, digest) "
+                "VALUES (?, 'v', 's', 'test', ?)",
+                (allocate_ids(db, "samples"), state),
             )
         if shared_by == "evaluation_blob":
-            evaluation = db.execute(
-                "INSERT INTO evaluations (run_id, ordinal, input_kind, input_checkpoint_id) "
-                "VALUES (?, 0, 'checkpoint', ?)",
-                (run, checkpoint),
-            ).lastrowid
+            evaluation = allocate_ids(db, "evaluations")
+            db.execute(
+                "INSERT INTO evaluations (id, run_id, ordinal, input_kind, input_checkpoint_id) "
+                "VALUES (?, ?, 0, 'checkpoint', ?)",
+                (evaluation, run, checkpoint),
+            )
             db.execute("INSERT INTO stages (run_id, kind, state) VALUES (?, 'train', 'succeeded')", (run,))
             db.execute(
                 "INSERT INTO components VALUES (?, 'validation', 'evaluator', 'fixture.Evaluator', '{}')", (run,),
             )
-            call = db.execute(
-                """INSERT INTO evaluation_calls (run_id, stage, component_name, started_at, outcome)
-                   VALUES (?, 'train', 'validation', '2026-12-03T00:00:01Z', 'unconfirmed')""",
-                (run,),
-            ).lastrowid
+            call = allocate_ids(db, "evaluation_calls")
             db.execute(
-                """INSERT INTO evaluation_blobs (evaluation_id, name, digest, evaluation_call_id)
-                   VALUES (?, 'output', ?, ?)""",
-                (evaluation, state, call),
+                """INSERT INTO evaluation_calls (id, run_id, stage, component_name, started_at, outcome)
+                   VALUES (?, ?, 'train', 'validation', '2026-12-03T00:00:01Z', 'unconfirmed')""",
+                (call, run),
+            )
+            db.execute(
+                """INSERT INTO evaluation_blobs (commit_order, evaluation_id, name, digest, evaluation_call_id)
+                   VALUES (?, ?, 'output', ?, ?)""",
+                (allocate_ids(db, "evaluation_blobs"), evaluation, state, call),
             )
         db.execute(
             "INSERT INTO requests (request_id, operation, arguments, result) VALUES ('read', 'read', '{}', ?)",
@@ -132,9 +144,15 @@ def test_first_refusal_rolls_back_schema_receipt_and_blobs(database):
     assert not list(database.blobs.iterdir())
 
 
-def test_orphaned_journal_cannot_be_attached_to_a_new_project(database):
+@pytest.mark.parametrize("name", [
+    "store.duckdb.wal",
+    "store.duckdb.wal.checkpoint",
+    "store.duckdb.wal.recovery",
+    "store.sqlite-journal",
+])
+def test_orphaned_journal_cannot_be_attached_to_a_new_project(database, name):
     database.root.mkdir()
-    journal = database.path.with_name("store.sqlite-journal")
+    journal = database.root / name
     journal.write_bytes(b"orphaned journal")
     with pytest.raises(Error) as refusal:
         with database.transaction(write=True, create=True):
@@ -142,6 +160,20 @@ def test_orphaned_journal_cannot_be_attached_to_a_new_project(database):
     assert refusal.value.code == "invalid_store"
     assert not database.path.exists()
     assert journal.read_bytes() == b"orphaned journal"
+
+
+def test_sqlite_store_is_preserved_and_requires_explicit_conversion(database):
+    database.root.mkdir()
+    legacy = database.root / "store.sqlite"
+    content = b"SQLite format 3\0"
+    legacy.write_bytes(content)
+    for write in (False, True):
+        with pytest.raises(Error) as refusal:
+            with database.transaction(write=write, create=write):
+                pytest.fail("Opened a legacy Store as an empty project.")
+        assert refusal.value.code == "unsupported_store"
+    assert legacy.read_bytes() == content
+    assert set(database.root.iterdir()) == {legacy}
 
 
 def test_first_requests_serialize_on_one_project_identity(database):
@@ -168,42 +200,37 @@ def test_first_requests_serialize_on_one_project_identity(database):
         assert pending.result(5) == (project, 2)
 
 
-def test_installed_schema_matches_the_documented_contract(database):
-    specification = Path(__file__).resolve().parents[3] / "docs/30_detailed_design/11_store_schema.md"
-    ddl = specification.read_text(encoding="utf-8").split("```sql\n")[1].split("```")[0]
+def test_installed_schema_matches_the_specification(database):
+    specification = Path(__file__).resolve().parents[3] / "src/automl/experiment/duckdb_schema.sql"
+    ddl = specification.read_text(encoding="utf-8")
 
     def schema(connection):
-        rows = connection.execute("SELECT name, type, sql FROM sqlite_schema ORDER BY name")
-        return [(name, kind, " ".join(sql.split()) if sql else None) for name, kind, sql in rows]
+        objects = {
+            "table": "SELECT table_name, sql FROM duckdb_tables() WHERE database_name = current_database()",
+            "index": "SELECT index_name, sql FROM duckdb_indexes() WHERE database_name = current_database()",
+        }
+        return {
+            kind: {name: " ".join(sql.split()) for name, sql in connection.execute(query).fetchall()}
+            for kind, query in objects.items()
+        }
 
-    with closing(sqlite3.connect(":memory:")) as expected:
-        expected.executescript(ddl)
+    with closing(duckdb.connect(":memory:", config={"threads": 1})) as expected:
+        expected.execute(ddl)
         with database.transaction(write=True, create=True) as actual:
             assert schema(actual) == schema(expected)
-            for setting in ("application_id", "user_version", "encoding", "foreign_keys"):
-                assert actual.execute(f"PRAGMA {setting}").fetchone()[0] == expected.execute(
-                    f"PRAGMA {setting}"
-                ).fetchone()[0]
+            assert tuple(actual.execute("SELECT * FROM store_metadata").fetchone()) == (
+                1, APPLICATION_ID, SCHEMA_VERSION,
+            )
 
 
-def test_sqlite_schema_constraints_and_copy(database):
+def test_schema_constraints_and_copy(database):
     _, checkpoint, digest = _checkpoint(database)
     with database.transaction() as db:
-        assert db.execute("PRAGMA application_id").fetchone()[0] == 1095584817
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
-        assert db.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
-        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert not db.execute("PRAGMA foreign_key_check").fetchall()
         project = db.execute("SELECT project_id FROM project").fetchone()[0]
-        objects = db.execute(
-            "SELECT type, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
-        )
-        for kind, ddl in objects:
-            assert kind in {"table", "index"}
-            if kind == "table":
-                assert ddl.endswith("STRICT")
     for sql in (
-        "INSERT INTO logs (run_id, name, digest) VALUES (999, 'name', 'digest')",
+        "INSERT INTO logs (id, run_id, name, digest) VALUES (1, 999, 'name', 'digest')",
+        "UPDATE runs SET origin_run_id = 999 WHERE id = 1",
+        "UPDATE runs SET link_checkpoint_id = 999 WHERE id = 1",
         "DELETE FROM runs WHERE id = 1",
     ):
         with pytest.raises(Error) as refusal:
@@ -213,18 +240,22 @@ def test_sqlite_schema_constraints_and_copy(database):
 
     copy = database.root.with_name("copy")
     copy.mkdir()
-    shutil.copyfile(database.path, copy / "store.sqlite")
+    database.quiesce()
+    shutil.copyfile(database.path, copy / database.path.name)
     shutil.copytree(database.blobs, copy / "blobs")
     copied = Database(copy, read_only=True)
-    with copied.transaction() as db:
-        assert db.execute("SELECT project_id FROM project").fetchone()[0] == project
-        assert db.execute("SELECT state_digest FROM checkpoints WHERE id = ?", (checkpoint,)).fetchone()[0] == digest
-        assert copied.read_blob(digest, db=db) == b"checkpoint state"
-    with pytest.raises(Error) as refusal:
-        with copied.transaction(write=True):
-            pytest.fail("Opened a writable transaction in a read-only store.")
-    assert refusal.value.code == "invalid_request"
-    assert not store_work_directory(copy).exists()
+    try:
+        with copied.transaction() as db:
+            assert db.execute("SELECT project_id FROM project").fetchone()[0] == project
+            assert db.execute("SELECT state_digest FROM checkpoints WHERE id = ?", (checkpoint,)).fetchone()[0] == digest
+            assert copied.read_blob(digest, db=db) == b"checkpoint state"
+        with pytest.raises(Error) as refusal:
+            with copied.transaction(write=True):
+                pytest.fail("Opened a writable transaction in a read-only store.")
+        assert refusal.value.code == "invalid_request"
+    finally:
+        shutdown(copy)
+        shutil.rmtree(store_work_directory(copy), ignore_errors=True)
 
 
 def test_rejected_insert_reuses_id_but_committed_id_is_not_reused(database):
@@ -245,15 +276,16 @@ def test_rejected_insert_reuses_id_but_committed_id_is_not_reused(database):
 @pytest.mark.parametrize(
     ("modify", "code"),
     [
-        ("PRAGMA user_version = 99", "unsupported_store"),
-        ("PRAGMA application_id = 1", "unsupported_store"),
+        ("UPDATE store_metadata SET schema_version = 99", "unsupported_store"),
+        ("UPDATE store_metadata SET application_id = 1", "unsupported_store"),
         ("ALTER TABLE runs ADD COLUMN future_column INTEGER", "invalid_store"),
     ],
 )
-def test_wrong_sqlite_header_or_schema_is_rejected_without_writes(database, modify, code):
+def test_wrong_metadata_or_schema_is_rejected_without_writes(database, modify, code):
     with database.transaction(write=True, create=True):
         pass
-    with closing(sqlite3.connect(database.path)) as db, db:
+    database.quiesce()
+    with closing(duckdb.connect(str(database.path), config={"threads": 1})) as db:
         db.execute(modify)
     before = database.path.read_bytes()
     for write in (False, True):
@@ -268,23 +300,24 @@ def test_wrong_sqlite_header_or_schema_is_rejected_without_writes(database, modi
 def test_unsupported_version_in_wal_is_not_checkpointed(database):
     with database.transaction(write=True, create=True):
         pass
+    database.quiesce()
     subprocess.run(
         [
             sys.executable, "-c", dedent("""
                 import os
-                import sqlite3
                 import sys
 
-                db = sqlite3.connect(sys.argv[1])
-                assert db.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
-                db.execute("PRAGMA user_version = 99")
+                import duckdb
+
+                db = duckdb.connect(sys.argv[1], config={"threads": 1})
+                db.execute("UPDATE store_metadata SET schema_version = 99")
                 os._exit(0)
             """),
             str(database.path),
         ],
-        check=True,
+        check=True, timeout=30,
     )
-    wal = database.path.with_name("store.sqlite-wal")
+    wal = database.path.with_suffix(".duckdb.wal")
     before = database.path.read_bytes(), wal.read_bytes()
     with pytest.raises(Error) as refusal:
         with database.transaction(write=True):
@@ -293,41 +326,37 @@ def test_unsupported_version_in_wal_is_not_checkpointed(database):
     assert (database.path.read_bytes(), wal.read_bytes()) == before
 
 
-def test_known_sqlite_recovers_interrupted_rollback_journal(database):
+def test_manager_restart_preserves_wal_commits_and_discards_open_transaction(database):
     with database.transaction(write=True, create=True) as db:
         project = db.execute("SELECT project_id FROM project").fetchone()[0]
+    database.checkpoint()
+    with database.transaction(write=True) as db:
+        assert _judgment(db, "committed") == 1
     subprocess.run(
         [
             sys.executable, "-c", dedent("""
                 import os
-                import sqlite3
+                import signal
                 import sys
 
-                db = sqlite3.connect(sys.argv[1])
-                db.executescript(
-                    "PRAGMA cache_size = 2; BEGIN IMMEDIATE;"
-                    "UPDATE project SET project_id = 'tentative';"
-                )
-                db.executemany(
-                    "INSERT INTO requests VALUES (?, 'judge', ?, '{}')",
-                    ((str(i), ' ' * 4000) for i in range(40)),
-                )
-                os._exit(0)
+                from automl.experiment.database import Database
+
+                with Database(sys.argv[1]).transaction(write=True) as db:
+                    db.execute("UPDATE project SET project_id = 'tentative'")
+                    db.execute("INSERT INTO requests VALUES ('tentative', 'judge', '{}', '{}')")
+                    os.kill(db.manager_pid, signal.SIGKILL)
+                    os._exit(0)
             """),
-            str(database.path),
+            str(database.root),
         ],
-        check=True,
+        check=True, timeout=30,
     )
-    assert database.path.with_name("store.sqlite-journal").is_file()
-    with pytest.raises(Error) as refusal:
-        with database.observe():
-            pytest.fail("Read an unrecovered rollback journal.")
-    assert refusal.value.code == "invalid_store"
-    with database.observe(recover=True) as db:
-        assert db.execute("PRAGMA query_only").fetchone()[0] == 1
+    assert database.path.with_suffix(".duckdb.wal").is_file()
+    with Database(database.root, read_only=True).transaction() as db:
         assert db.execute("SELECT project_id FROM project").fetchone()[0] == project
-        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 0
-    assert not database.path.with_name("store.sqlite-journal").exists()
+        assert [row["request_id"] for row in db.execute("SELECT request_id FROM requests")] == ["committed"]
+    with database.transaction(write=True) as db:
+        assert _judgment(db, "after-restart") == 2
 
 
 @pytest.mark.parametrize("shared_by", [None, "source", "log", "sample", "evaluation_blob"])
@@ -351,8 +380,9 @@ def test_collection_takes_new_references_into_account(database):
     with database.transaction(write=True) as db:
         assert database.put_blob(db, b"checkpoint state") == digest
         db.execute(
-            "INSERT INTO checkpoints (run_id, ordinal, original_state_digest, state_digest) VALUES (?, 1, ?, ?)",
-            (run, digest, digest),
+            "INSERT INTO checkpoints (id, run_id, ordinal, original_state_digest, state_digest) "
+            "VALUES (?, ?, 1, ?, ?)",
+            (allocate_ids(db, "checkpoints"), run, digest, digest),
         )
     database.collect_blob(digest)
     assert database.read_blob(digest) == b"checkpoint state"
@@ -379,34 +409,36 @@ def test_retained_blob_is_verified_and_cannot_be_replaced(database, missing):
         assert path.read_bytes() == b"corrupt"
 
 
-@pytest.mark.parametrize("journal", ["delete", "wal"])
-def test_reader_that_saw_reference_can_read_before_collection(database, journal):
+@pytest.mark.parametrize("restart", [False, True], ids=["same-manager", "manager-restarted"])
+def test_reader_that_saw_reference_can_read_before_collection(database, restart):
     _, checkpoint, digest = _checkpoint(database)
-    if journal == "wal":
-        with closing(sqlite3.connect(database.path)) as sqlite:
-            assert sqlite.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
-    writer_started = Event()
-    update_staged = Event()
+    # Keep a writable manager open so the reader can overlap a writer.
+    with database.transaction(write=True):
+        pass
+    collecting = Event()
 
     def delete():
-        writer_started.set()
-        with database.transaction(write=True) as db:
-            db.execute("UPDATE checkpoints SET state_digest = NULL WHERE id = ?", (checkpoint,))
-            update_staged.set()
+        _drop_state(database, checkpoint)
+        collecting.set()
         database.collect_blob(digest)
 
     reader = Database(database.root, read_only=True)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with reader.transaction() as db:
+        with pytest.raises(RuntimeError, match="release reader"), reader.transaction() as db:
             selected = db.execute("SELECT state_digest FROM checkpoints").fetchone()[0]
+            if restart:
+                os.kill(db.manager_pid, signal.SIGKILL)
+                channel = db._channel.socket
+                channel.settimeout(10)
+                assert channel.recv(1) == b""
             deletion = pool.submit(delete)
-            assert writer_started.wait(5)
-            if journal == "delete":
-                assert update_staged.wait(5)
-            # The selected bytes remain accessible even if the removal is
-            # already staged in a concurrent writer's SQLite transaction.
+            assert collecting.wait(10)
+            with pytest.raises(TimeoutError):
+                deletion.result(.2)
             assert reader.read_blob(selected, db=db) == b"checkpoint state"
-        deletion.result(5)
+            # Release the local lease even if its original manager is gone.
+            raise RuntimeError("release reader")
+        deletion.result(10)
 
     with reader.transaction() as db:
         assert db.execute("SELECT state_digest FROM checkpoints").fetchone()[0] is None

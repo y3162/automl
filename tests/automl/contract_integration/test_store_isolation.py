@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from automl.experiment import Store
+from automl.experiment.database import Database
 
 from .conftest import MOCK, Workspace
 from .support import process_is_live, rejected, training
@@ -50,6 +51,7 @@ def test_old_work_path_collision_keeps_copied_stores_independent(tmp_path):
             origin = a.start(request_id="origin")
             a.wait(origin)
             checkpoint = a.checkpoint(origin)
+            Database(a.directory).quiesce()
             shutil.copytree(a.directory, b.directory)
             alias_path = case / "alias"
             alias_path.symlink_to(a.directory, target_is_directory=True)
@@ -98,8 +100,10 @@ def test_old_work_path_collision_keeps_copied_stores_independent(tmp_path):
             assert a.log(run_a, "stderr") == b"from-A\ntrainer diagnostic\n"
             alias.delete_checkpoint_state(request_id="delete", checkpoint_id=checkpoint)
         finally:
-            a.unblock_all()
-            b.unblock_all()
+            try:
+                a.close()
+            finally:
+                b.close()
 
 
 def test_missing_or_copied_liveness_retains_state_occupancy_and_input(workspace):

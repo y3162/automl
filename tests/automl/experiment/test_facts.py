@@ -10,7 +10,9 @@ from uuid import uuid4
 import pytest
 
 from automl.experiment.database import Database
+from automl.experiment.db_result import allocate_ids
 from automl.experiment.facts import record_checkpoint, record_log, record_usage, register_version
+from automl.experiment.manager import shutdown
 from automl.experiment.records import read_payload, result_blobs
 from automl.experiment.values import Error, digest_bytes, json_text
 from automl.experiment.writer import _AcceptedLaunch, _dispatch
@@ -31,12 +33,13 @@ def _run(database, *, corpora=(), origin=None, checkpoint=None):
             "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, '{}')",
             (request_id, json_text(arguments)),
         )
-        run = db.execute(
-            "INSERT INTO runs (launch_id, start_request_id, plan, state, accepted_at, source_digest, "
+        run = allocate_ids(db, "runs")
+        db.execute(
+            "INSERT INTO runs (id, launch_id, start_request_id, plan, state, accepted_at, source_digest, "
             "origin_run_id, link_kind, link_checkpoint_id) "
-            "VALUES (?, ?, 'train', 'running', '2026-12-03T00:00:00Z', ?, ?, ?, ?)",
-            (launch_id, request_id, digest, origin, "continuation" if checkpoint else None, checkpoint),
-        ).lastrowid
+            "VALUES (?, ?, ?, 'train', 'running', '2026-12-03T00:00:00Z', ?, ?, ?, ?)",
+            (run, launch_id, request_id, digest, origin, "continuation" if checkpoint else None, checkpoint),
+        )
         db.executemany(
             "INSERT INTO components (run_id, name, role, class_name, settings) VALUES (?, ?, ?, ?, '{}')",
             [(run, "data", "data", "cases.Data"), (run, "trainer", "trainer", "cases.Trainer")],
@@ -56,6 +59,7 @@ def store_run():
         try:
             yield database, _run(database, corpora=("音源",))
         finally:
+            shutdown(root)
             rmtree(store_work_directory(root), ignore_errors=True)
 
 
@@ -166,6 +170,29 @@ def test_concurrent_registration_commits_one_registrar_and_reuses_the_version_id
     versions, _ = _read(database, "versions")
     assert len(versions["versions"]) == 1
     assert versions["versions"][0]["run_id"] in (run, other)
+
+
+def test_sample_and_input_reads_scope_reused_sample_id_by_version(store_run):
+    database, run = store_run
+    for version_id, split, inputs in (("v1", "train", ("a", "b")), ("v2", "test", ("c", "d"))):
+        sample = _sample("shared", split=split, refs=[
+            {"input_ordinal": 8, "external_sample_id": name} for name in inputs
+        ])
+        _register(database, run, _recipe(version_id, inputs=_version_inputs()[:1], samples=[sample]))
+
+    for version_id, split, inputs in (("v1", "train", ("a", "b")), ("v2", "test", ("c", "d"))):
+        selectors = {"version_id": version_id, "sample_id": "shared"}
+        sample, _ = _read(database, "sample", **selectors)
+        assert sample["split"] == split
+        assert [reference["external_sample_id"] for reference in sample["sample_inputs"]] == list(inputs)
+        first, _ = _read(database, "sample_inputs", **selectors, limit=1, after=0, through=None)
+        assert [reference["external_sample_id"] for reference in first["sample_inputs"]] == [inputs[0]]
+        second, _ = _read(
+            database, "sample_inputs", **selectors, limit=1, after=first["page"]["next_after"],
+            through=first["page"]["through"],
+        )
+        assert [reference["external_sample_id"] for reference in second["sample_inputs"]] == [inputs[1]]
+        assert second["page"] == {"through": first["page"]["through"], "next_after": None}
 
 
 def _version_inputs():
@@ -306,6 +333,8 @@ def test_recipe_requires_reproduction_and_verification_values(store_run, missing
     (_version_inputs(), [{"input_ordinal": 8, "external_sample_id": "s"}] * 2, "invalid_request", "unique"),
     (_version_inputs(), [{"input_ordinal": 8, "external_sample_id": ""}], "invalid_request", "External sample ID"),
     (_version_inputs(), [{"input_ordinal": -2, "external_sample_id": "missing"}], "not_found", "Sample"),
+    (_version_inputs(), [{"input_ordinal": -2, "external_sample_id": "missing"},
+                         {"input_ordinal": 3, "external_sample_id": "other"}], "not_found", "Sample"),
     (_version_inputs(), [{"input_ordinal": -2, "external_sample_id": "test", "sample_id": "other"}],
      "invalid_request", "enclosing record"),
     ([_version_inputs()[0]] * 2, [], "invalid_request", "unique ordinal"),
@@ -382,6 +411,49 @@ def test_usage_retry_rejects_changed_sample_or_number_type(store_run, sample, co
     assert error.value.code == "invalid_request"
     original, _ = _read(database, "usage", run_id=run, process=0, position=1)
     assert original["sample_id"] == "test" and type(original["conditions"]) is float
+
+
+def test_usage_cannot_repair_an_older_gap_and_checkpoint_detects_it(store_run):
+    database, run = store_run
+    _register(database, run, _bytes())
+    with database.transaction(write=True) as db:
+        for position in (1, 2, 3):
+            record_usage(database, db, run, 0, position, "bytes", "test")
+        db.execute("DELETE FROM usages WHERE run_id=? AND process=0 AND position=2", (run,))
+
+    with database.transaction(write=True) as db:
+        with pytest.raises(Error, match="immediately follow"):
+            record_usage(database, db, run, 0, 2, "bytes", "test")
+        record_usage(database, db, run, 0, 3, "bytes", "test")
+        record_usage(database, db, run, 0, 4, "bytes", "test")
+        with pytest.raises(Error, match="through position 4"):
+            record_checkpoint(database, db, run, 1, None, b"state", [{"process": 0, "end_position": 4}])
+
+    usages, _ = _read(database, "usages", run_id=run)
+    assert [row["position"] for row in usages["usages"]] == [1, 3, 4]
+    assert _read(database, "checkpoints", run_id=run) == ({"checkpoints": []}, {})
+
+
+def test_usage_head_and_order_rollback_with_appended_row(store_run):
+    database, run = store_run
+    _register(database, run, _bytes())
+    with database.transaction(write=True) as db:
+        record_usage(database, db, run, 0, 1, "bytes", "test")
+
+    with pytest.raises(RuntimeError, match="abandon append"), database.transaction(write=True) as db:
+        record_usage(database, db, run, 0, 2, "bytes", "test", {"abandoned": True})
+        assert db.execute("SELECT position FROM usage_heads WHERE run_id = ?", (run,)).fetchone()[0] == 2
+        raise RuntimeError("abandon append")
+
+    with database.transaction() as db:
+        assert db.execute("SELECT position FROM usage_heads WHERE run_id = ?", (run,)).fetchone()[0] == 1
+        assert [tuple(row) for row in db.execute("SELECT commit_order, position FROM usages")] == [(1, 1)]
+
+    with database.transaction(write=True) as db:
+        record_usage(database, db, run, 0, 2, "bytes", "test", {"abandoned": False})
+        assert [
+            tuple(row) for row in db.execute("SELECT commit_order, position FROM usages ORDER BY commit_order")
+        ] == [(1, 1), (2, 2)]
 
 
 def test_checkpoint_keeps_usage_prefixes_sorted_and_retries_empty_extent(store_run):

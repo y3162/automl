@@ -1,4 +1,4 @@
-"""Record child requests and supervise one detached execution."""
+"""Supervise one detached execution and dispatch its Store requests."""
 
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -13,6 +13,7 @@ import socket
 import struct
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 import termios
 from threading import Thread
 import time
@@ -20,7 +21,15 @@ import traceback
 
 from . import facts, launch_diagnostics, measurement, records
 from .acceptance import accepted_evaluation_input
-from .database import BlobPreparationNeeded, Database, PreparedBlob, PreparedBlobChanged, RUN_CONTROL_VERSION
+from .database import (
+    RUN_CONTROL_VERSION,
+    BlobPreparationNeeded,
+    Database,
+    PreparedBlob,
+    PreparedBlobChanged,
+    PublicationError,
+    _is_busy,
+)
 from .lifecycle import (
     _WRITER_READY,
     captured_logs,
@@ -31,6 +40,7 @@ from .lifecycle import (
     liveness_identity,
     open_workspace,
 )
+from .manager import UnavailableError
 from .source import extract_source, install_external_corpora, process_command, process_environment
 from .transitions import handle_transition, require_active_stage
 from .values import Error, Result, digest_bytes, invalid, json_text, stored_json
@@ -60,6 +70,13 @@ _MEASUREMENT = {
 _TRANSITIONS = frozenset({
     "initialize", "observe_environment", "begin", "finish_train", "finish_evaluation", "fail_stage", "link",
     "evaluation_input",
+})
+# These operations match a durable record by its identity and content on
+# retry. The child sends them serially, so its stage and evaluator call
+# cannot advance before it receives the result.
+_REPLAYABLE = frozenset({
+    "read", "link", "evaluation_input", "external_corpus", "register_version",
+    *_APPEND, "record_measurement", "record_aggregate",
 })
 
 
@@ -128,6 +145,18 @@ def _dispatch(database, launch, accepted_input, operation, kwargs):
                    else database.transaction(write=True))
     with transaction as db:
         return _dispatch_transaction(database, db, launch, accepted_input, operation, kwargs)
+
+
+def _retry_manager(action, *, replayable=False):
+    """Reopen after transport loss, replaying only when the outcome is safe."""
+    try:
+        return action()
+    except Error as error:
+        if not isinstance(error.__cause__, UnavailableError):
+            raise
+        if isinstance(error, PublicationError) and not replayable:
+            raise
+    return action()
 
 
 def _dispatch_transaction(database, db, launch, accepted_input, operation, kwargs, *, observed_blobs=None):
@@ -233,7 +262,10 @@ def _serve(connection, database, launch, accepted_input):
             operation, kwargs = _RequestDecoder(io.BytesIO(message)).load()
             if not isinstance(operation, str) or not isinstance(kwargs, dict):
                 raise invalid("The writer received a malformed child operation.")
-            result = _dispatch(database, launch, accepted_input, operation, kwargs)
+            result = _retry_manager(
+                lambda: _dispatch(database, launch, accepted_input, operation, kwargs),
+                replayable=operation in _REPLAYABLE,
+            )
             response = (result, None)
         except Error as error:
             response = (None, (error.code, error.detail))
@@ -297,13 +329,18 @@ def _drain_after_exit(selector):
 
 
 def _child_control(database, launch):
-    with database.observe(recover=True) as db:
-        run = launch.read(db)
-        if run is None or run["state"] != "running":
-            return "fenced"
-        if run["stop_request_id"] is not None:
-            return "stop"
-        return None
+    try:
+        with database.observe(recover=True, lock_timeout=0) as db:
+            run = launch.read(db)
+            if run is None or run["state"] != "running":
+                return "fenced"
+            if run["stop_request_id"] is not None:
+                return "stop"
+    except Error as error:
+        # Keep capturing output while an active transaction or manager
+        # restart delays the next control observation.
+        if not (_is_busy(error.__cause__) or isinstance(error.__cause__, UnavailableError)):
+            raise
 
 
 def _watch_child(process, database, launch, directory_fd):
@@ -341,7 +378,7 @@ def _watch_child(process, database, launch, directory_fd):
 
 
 class _ChildSpawnError(Exception):
-    """The writer failed before subprocess.Popen returned a child."""
+    """The supervisor failed before subprocess.Popen returned a child."""
 
 
 def _run_child(database, launch, workspace, directory_fd, live, accepted_input):
@@ -350,28 +387,44 @@ def _run_child(database, launch, workspace, directory_fd, live, accepted_input):
     with ExitStack() as sockets:
         try:
             parent, child = [sockets.enter_context(stream) for stream in socket.socketpair()]
+
             # Starting the child and a concurrent stop are ordered by this
             # transaction. The shared liveness lock is passed during spawn,
-            # before the process can outlive its writer.
-            with database.transaction(write=True) as db:
-                run = launch.read(db)
-                if run is None or run["state"] != "accepted" or run["stop_request_id"] is not None:
-                    return None
-                mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
-                try:
-                    try:
-                        process = subprocess.Popen(
-                            process_command("automl.experiment.child", child.fileno(), os.getpid(), live.fileno()),
-                            cwd=tree, env=process_environment(tree), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            pass_fds=(child.fileno(), live.fileno()),
-                        )
-                    except Exception as error:
-                        # Keep the process creation error separate from SQLite's transaction errors.
-                        raise _ChildSpawnError() from error
-                finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-                db.execute("UPDATE runs SET state='running' WHERE id=?", (launch.run_id,))
+            # before the process can outlive its supervisor.
+            def start():
+                nonlocal process
+                with database.transaction(write=True) as db:
+                    run = launch.read(db)
+                    if run is None:
+                        return False
+                    # The Store manager may have committed and then lost
+                    # the reply. The same child is still waiting on its RPC.
+                    if process is not None and run["state"] == "running":
+                        return True
+                    if run["state"] != "accepted" or run["stop_request_id"] is not None:
+                        return False
+                    if process is None:
+                        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+                        try:
+                            process = subprocess.Popen(
+                                process_command(
+                                    "automl.experiment.child", child.fileno(), os.getpid(), live.fileno(),
+                                ),
+                                cwd=tree, env=process_environment(tree), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                pass_fds=(child.fileno(), live.fileno()),
+                            )
+                        except Exception as error:
+                            # Preserve the original spawn error past the
+                            # Store transaction's storage error translation.
+                            raise _ChildSpawnError() from error
+                        finally:
+                            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                    db.execute("UPDATE runs SET state='running' WHERE id=?", (launch.run_id,))
+                return True
+
+            if not _retry_manager(start, replayable=True):
+                return None
             child.close()
 
             with Connection(os.dup(parent.fileno())) as connection:
@@ -383,10 +436,8 @@ def _run_child(database, launch, workspace, directory_fd, live, accepted_input):
                     parent.shutdown(socket.SHUT_RDWR)
                     thread.join()
             return process.returncode
-        except _ChildSpawnError:
-            raise
         except Exception as error:
-            if process is None:
+            if process is None and not isinstance(error, _ChildSpawnError):
                 raise _ChildSpawnError() from error
             raise
         finally:
@@ -400,7 +451,9 @@ def _run_child(database, launch, workspace, directory_fd, live, accepted_input):
 
 def _execute(database, run_id, launch, workspace, directory_fd, live):
     try:
-        accepted = _accepted_run(database, run_id, launch["request_id"], workspace.name)
+        accepted = _retry_manager(
+            lambda: _accepted_run(database, run_id, launch["request_id"], workspace.name), replayable=True,
+        )
     except Exception as error:
         if isinstance(error, Error) and error.code == "not_found":
             return  # The initial acceptance rolled back.
@@ -437,26 +490,31 @@ def _execute(database, run_id, launch, workspace, directory_fd, live):
     child_logs = captured_logs(directory_fd) if captured_diagnostic is None else empty_child_logs()
     digests, contents = identify_logs(child_logs)
 
-    def finish(db, prepared, observed_blobs):
-        if accepted_launch.same_store(db):
-            finalize(
-                database, db, run_id, accepted_launch.launch_id, returncode=returncode,
-                logs={name: prepared[digest] for name, digest in digests.items()},
-                observed_blobs=observed_blobs, diagnostic=diagnostic,
-            )
-        # Allow removal of the terminal work directory as soon as the
-        # transaction commits, even with open-file placeholders.
-        try:
-            sys.stderr.flush()
-            with open(os.devnull, "wb") as sink:
-                os.dup2(sink.fileno(), sys.stderr.fileno())
-        except (OSError, ValueError):
-            # The work-area stream does not control durable terminal state.
-            pass
-        live.close()
+    def finish():
+        diagnostic = launch_diagnostics.prepare(captured_diagnostic)
 
-    diagnostic = launch_diagnostics.prepare(captured_diagnostic)
-    _write_blob_records(database, contents, finish)
+        def publish(db, prepared, observed_blobs):
+            if accepted_launch.same_store(db):
+                finalize(
+                    database, db, run_id, accepted_launch.launch_id, returncode=returncode,
+                    logs={name: prepared[digest] for name, digest in digests.items()},
+                    observed_blobs=observed_blobs, diagnostic=diagnostic,
+                )
+            # The launch directory can be removed when terminal state is
+            # visible. Release the capture stream before publishing it.
+            try:
+                sys.stderr.flush()
+                with open(os.devnull, "wb") as sink:
+                    os.dup2(sink.fileno(), sys.stderr.fileno())
+            except (OSError, ValueError):
+                # The work-area stream does not control durable terminal state.
+                pass
+
+        _write_blob_records(database, contents, publish)
+
+    # Keep the liveness lock through terminal commit and recovery of a
+    # lost reply. A reconciler may otherwise race the finalization retry.
+    _retry_manager(finish, replayable=True)
 
 
 def main(store_dir, run_id, launch_id, ready_fd):
@@ -468,12 +526,18 @@ def main(store_dir, run_id, launch_id, ready_fd):
 
         with open("launch.json", encoding="utf-8", opener=open_local) as source:
             launch = stored_json(source.read(), "writer launch")
-        with open("writer.json", "x+b", opener=open_local) as live:
+        # Keep the descriptor's name outside the launch directory until it
+        # closes. The writer.json hard link preserves evidence after exit and
+        # the launch directory can be removed on NFS once terminal state is visible.
+        with NamedTemporaryFile(prefix=".writer-", dir=workspace.parent) as live:
             fcntl.flock(live, fcntl.LOCK_EX)
             mark = liveness_identity(database.root, run_id, launch_id, directory_fd, live)
-            live.write(json_text({**mark, "pid": os.getpid(), "writer_protocol": RUN_CONTROL_VERSION}).encode("ascii"))
+            live.write(json_text(
+                {**mark, "pid": os.getpid(), "writer_protocol": RUN_CONTROL_VERSION},
+            ).encode("ascii"))
             live.flush()
             os.fsync(live.fileno())
+            os.link(live.name, "writer.json", dst_dir_fd=directory_fd)
             os.fsync(directory_fd)
             try:
                 os.write(ready_fd, _WRITER_READY)

@@ -1,7 +1,5 @@
 import json
 import shutil
-import sqlite3
-from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,17 +7,20 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from automl.experiment import Store
+from automl.experiment.database import Database
+from automl.experiment.manager import shutdown
+from automl.paths import store_work_directory
 
 from .support import evaluator, inputs, rejected, training
 
 
 def _query(directory, statement, parameters=()):
-    uri = (directory / "store.sqlite").as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
-        return db.execute(statement, parameters).fetchall()
+    with Database(directory, read_only=True).transaction() as db:
+        return [tuple(row) for row in db.execute(statement, parameters)]
 
 
 def test_rejected_requests_leave_no_store_or_receipt(workspace):
+    path = Database(workspace.directory).path
     operations = [
         (workspace.store.read, {"record": "runs"}),
         (workspace.store.status, {"run_id": 1}),
@@ -30,13 +31,13 @@ def test_rejected_requests_leave_no_store_or_receipt(workspace):
     for operation, arguments in operations:
         with rejected("not_found"):
             operation(request_id="reusable", **arguments)
-        assert not (workspace.directory / "store.sqlite").exists()
+        assert not path.exists()
     with rejected("not_found"):
         workspace.store.judge(request_id="reusable", body="Review", corrects_id=1)
-    assert not (workspace.directory / "store.sqlite").exists()
+    assert not path.exists()
     with rejected("invalid_config"):
         workspace.start(request_id="reusable", components=[])
-    assert not (workspace.directory / "store.sqlite").exists()
+    assert not path.exists()
 
     body = "確認の記録\n意図した空白を残す  "
     judgment = workspace.store.judge(request_id="reusable", body=body)
@@ -229,10 +230,12 @@ def test_copy_keeps_project_facts_receipts_and_retained_blobs(workspace):
     ]
     originals = [workspace.reader.read(**arguments) for arguments in reads]
     project_id = _query(workspace.directory, "SELECT project_id FROM project")
+    source = Database(workspace.directory)
+    source.quiesce()
     with TemporaryDirectory(dir=workspace.directory.parent, prefix="contract-copy-") as destination:
         copied_dir = Path(destination) / "copy"
         copied_dir.mkdir()
-        shutil.copyfile(workspace.directory / "store.sqlite", copied_dir / "store.sqlite")
+        shutil.copyfile(source.path, copied_dir / source.path.name)
         shutil.copytree(workspace.directory / "blobs", copied_dir / "blobs")
         copy = Store(copied_dir, read_only=True)
         original_root = workspace.directory.rename(Path(destination) / "moved-original")
@@ -248,6 +251,8 @@ def test_copy_keeps_project_facts_receipts_and_retained_blobs(workspace):
             assert copy.status(run_id=run_id).payload["state"] == "succeeded"
         finally:
             original_root.rename(workspace.directory)
+            shutdown(copied_dir)
+            shutil.rmtree(store_work_directory(copied_dir), ignore_errors=True)
 
 
 @pytest.mark.parametrize("missing", [False, True], ids=["damaged", "absent"])
@@ -280,7 +285,7 @@ def test_invalid_blob_refuses_reads_and_admissions_without_receipts(workspace, m
 def test_unknown_symbols_survive_reads_but_cannot_be_classified(workspace):
     run_id = workspace.start()
     workspace.wait(run_id)
-    with closing(sqlite3.connect(workspace.directory / "store.sqlite")) as db, db:
+    with Database(workspace.directory).transaction(write=True) as db:
         db.execute("UPDATE runs SET state = 'future_run' WHERE id = ?", (run_id,))
         db.execute("INSERT INTO stages (run_id, kind, state) VALUES (?, 'future_stage', 'future_state')", (run_id,))
     assert workspace.reader.read(record="run", run_id=run_id).payload["state"] == "future_run"

@@ -3,29 +3,30 @@
 import json
 import os
 import signal
-import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from automl.experiment import lifecycle, operations, public
+from automl.experiment.database import Database
+from automl.experiment.manager import _lock
 
 from .support import process_is_live, training
 
 
 _WAITER = """
 import json
-import sqlite3
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 
 from automl.experiment import Error, Store, operations
+from automl.experiment.manager import BusyError
 
 store_dir, control_dir, run_id, timeout, read_only = sys.argv[1:]
 control = Path(control_dir)
@@ -40,7 +41,7 @@ def track_observing(**fields):
         with observe(**fields) as conn:
             yield conn
     except Error as error:
-        if getattr(error.__cause__, 'sqlite_errorcode', None) == sqlite3.SQLITE_BUSY:
+        if isinstance(error.__cause__, BusyError):
             (control / 'wait-locked').touch()
         raise
 
@@ -91,7 +92,7 @@ def _reply(process):
     return json.loads(output)
 
 
-def test_wait_keeps_last_observation_when_terminal_commit_blocks_new_reads(workspace):
+def test_wait_keeps_last_observation_when_blob_gate_blocks_new_reads(workspace):
     run_id = workspace.start(components=training({"gate": "train", "exit_gate": "exit"}))
     workspace.entered("train", run_id=run_id)
     timeout = 3
@@ -101,20 +102,16 @@ def test_wait_keeps_last_observation_when_terminal_commit_blocks_new_reads(works
         workspace.release("train")
         workspace.entered("exit", run_id=run_id)
         _wait_for_marker(workspace, process, "wait-saw-succeeded")
+        assert workspace.reader.status(run_id=run_id).payload["state"] == "running"
 
-        # Hold a read transaction through the writer's real terminal commit.
-        # The pending commit blocks new snapshots in the waiter process.
-        db = (workspace.directory / "store.sqlite").as_uri()
-        with closing(sqlite3.connect(f"{db}?mode=ro", uri=True, isolation_level=None)) as reader:
-            assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
-            reader.execute("BEGIN")
-            assert reader.execute("SELECT state FROM runs WHERE id = ?", (run_id,)).fetchone() == ("running",)
+        # An exclusive file-collection gate can prevent new snapshots through
+        # the end of the deadline while the child is exiting.
+        with _lock(workspace.directory, "blobs.lock", exclusive=True, deadline=time.monotonic() + 5):
             workspace.release("exit")
             _wait_for_marker(workspace, process, "wait-locked")
             _wait_for_marker(workspace, process, "wait-saving")
             assert process.poll() is None
             before_unlock = datetime.now(timezone.utc)
-            reader.commit()
         timed = _reply(process)
 
     assert timed["run_id"] == run_id
@@ -139,13 +136,15 @@ def test_wait_keeps_last_observation_when_terminal_commit_blocks_new_reads(works
 def test_wait_can_report_no_observation(workspace, read_only):
     run_id = workspace.start(components=training({"gate": "train"}))
     workspace.entered("train", run_id=run_id)
-    with closing(sqlite3.connect(workspace.directory / "store.sqlite", isolation_level=None)) as blocker:
-        blocker.execute("BEGIN EXCLUSIVE")
-        with _wait_process(workspace, run_id, .2, read_only=read_only) as process:
-            if not read_only:
+    with ExitStack() as stack:
+        with _lock(workspace.directory, "blobs.lock", exclusive=True, deadline=time.monotonic() + 5):
+            process = stack.enter_context(_wait_process(workspace, run_id, .3, read_only=read_only))
+            if read_only:
+                timed = _reply(process)
+            else:
                 _wait_for_marker(workspace, process, "wait-saving")
                 assert process.poll() is None
-                blocker.commit()
+        if not read_only:
             timed = _reply(process)
 
     assert timed == {
@@ -153,13 +152,13 @@ def test_wait_can_report_no_observation(workspace, read_only):
         "stages": None, "observed_at": None, "deadline_reached": True,
     }
     assert workspace.reader.status(run_id=run_id).payload["state"] == "running"
-    with closing(sqlite3.connect(workspace.directory / "store.sqlite")) as reader:
+    with Database(workspace.directory, read_only=True).transaction() as reader:
         receipts = reader.execute("SELECT result FROM requests WHERE request_id = 'deadline'").fetchall()
     if read_only:
         assert receipts == []
     else:
         assert [json.loads(result) for (result,) in receipts] == [timed]
-        assert workspace.store.wait(run_id=run_id, timeout=.2, request_id="deadline").payload == timed
+        assert workspace.store.wait(run_id=run_id, timeout=.3, request_id="deadline").payload == timed
 
 
 def test_wait_discards_a_snapshot_completed_after_the_deadline(workspace, monkeypatch):

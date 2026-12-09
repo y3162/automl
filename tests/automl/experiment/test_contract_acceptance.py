@@ -4,10 +4,8 @@ import fcntl
 import hashlib
 import json
 import shutil
-import sqlite3
 import time
 import zipfile
-from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +14,7 @@ import pytest
 
 from automl.experiment import Error, Store, lifecycle
 from automl.experiment.database import Database
+from automl.experiment.manager import shutdown
 from automl.paths import store_work_directory
 
 
@@ -154,13 +153,14 @@ def project_store(tmp_path):
         try:
             yield project, root, writer, reader
         finally:
-            if (root / "store.sqlite").is_file():
+            if Database(root).path.is_file():
                 for row in reader.read(record="runs").payload["runs"]:
                     run_id = row["run_id"]
                     if row["state"] in ("accepted", "running"):
                         writer.stop(run_id=run_id, request_id=f"cleanup-stop-{run_id}")
                         writer.wait(run_id=run_id, request_id=f"cleanup-wait-{run_id}", timeout=15)
                     _await_writer_exit(root, run_id)
+            shutdown(root)
             shutil.rmtree(store_work_directory(root), ignore_errors=True)
 
 
@@ -187,8 +187,7 @@ def _checkpoint(project_store, run_id):
 
 
 def _receipt(root, request_id):
-    uri = (root / "store.sqlite").as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
+    with Database(root, read_only=True).transaction() as db:
         row = db.execute(
             "SELECT arguments FROM requests WHERE request_id = ?", (request_id,)
         ).fetchone()
@@ -245,7 +244,7 @@ def test_start_rejection_leaves_no_store(project_store, fields, code):
     with pytest.raises(Error) as failure:
         _start(project_store, "rejected", **fields)
     assert failure.value.code == code
-    assert not (project_store[1] / "store.sqlite").exists()
+    assert not Database(project_store[1]).path.exists()
 
 
 def test_first_start_with_store_inside_src_excludes_its_staging_database():
@@ -278,7 +277,8 @@ def test_first_start_with_store_inside_src_excludes_its_staging_database():
                 writer.stop(request_id=f"cleanup-stop-{run_id}", run_id=run_id)
                 writer.wait(request_id=f"cleanup-wait-{run_id}", run_id=run_id, timeout=15)
                 _await_writer_exit(root, run_id)
-            shutil.rmtree(store_work_directory(Path(directory)), ignore_errors=True)
+            shutdown(root)
+            shutil.rmtree(store_work_directory(root), ignore_errors=True)
 
 
 def test_corpus_resolution_retry_and_start_receipt(project_store):
@@ -295,11 +295,11 @@ def test_corpus_resolution_retry_and_start_receipt(project_store):
             *fields["external_corpora"], {"corpus_id": "z-label", "path": "data/z"},
         ]})
     assert ambiguous.value.code == "invalid_request"
-    assert not (root / "store.sqlite").exists()
+    assert not Database(root).path.exists()
     with pytest.raises(Error) as missing:
         _start(project_store, "corpus", **fields)
     assert missing.value.code == "invalid_config"
-    assert not (root / "store.sqlite").exists()
+    assert not Database(root).path.exists()
 
     corpus = project.parent / "original"
     corpus.write_bytes(b"external bytes")
@@ -361,7 +361,7 @@ def test_writer_readiness_failure_rolls_back_prediction_and_receipt(project_stor
         with pytest.raises(Error) as failure:
             _start(project_store, "writer-refused", **fields)
         assert failure.value.code == "invalid_config"
-        assert not (root / "store.sqlite").exists()
+        assert not Database(root).path.exists()
 
         # The same rollback covers records tentatively inserted into an existing store.
         writer.judge(request_id="initialize-store", body="Initialize the project.")
@@ -476,7 +476,7 @@ def test_start_cannot_classify_unknown_continuation_state(project_store):
     assert _receipt(root, "former-continuation") is None
     completed = _start(project_store, "former-continuation", **fields)
     _wait(project_store, completed, "succeeded")
-    with closing(sqlite3.connect(root / "store.sqlite")) as db, db:
+    with Database(root).transaction(write=True) as db:
         db.execute("UPDATE runs SET state = 'future' WHERE id = ?", (completed,))
     assert reader.status(run_id=completed).payload["state"] == "future"
     before = reader.read(record="runs").payload

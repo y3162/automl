@@ -8,7 +8,9 @@ import pytest
 
 from automl.experiment import Error, Store
 from automl.experiment.database import Database
+from automl.experiment.db_result import allocate_ids
 from automl.experiment.lifecycle import launch_workspace, liveness_identity, open_workspace
+from automl.experiment.manager import shutdown
 from automl.experiment.measurement import checkpoint_input
 from automl.experiment.operations import (
     normalize_delete,
@@ -32,6 +34,7 @@ def database():
         try:
             yield database
         finally:
+            shutdown(database.root)
             rmtree(store_work_directory(database.root), ignore_errors=True)
 
 
@@ -50,24 +53,26 @@ def _run(database, db, *, state="succeeded", plan="train", origin=None, link=Non
         "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, '{}')",
         (start_request_id, json_text(arguments)),
     )
-    run_id = db.execute(
-        """INSERT INTO runs (plan, state, accepted_at, finished_at, source_digest,
+    run_id = allocate_ids(db, "runs")
+    db.execute(
+        """INSERT INTO runs (id, plan, state, accepted_at, finished_at, source_digest,
                              origin_run_id, link_kind, link_checkpoint_id, launch_id, start_request_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (plan, state, _TIME, _TIME if state == "succeeded" else None,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (run_id, plan, state, _TIME, _TIME if state == "succeeded" else None,
          source, origin, link, checkpoint, launch_id, start_request_id),
-    ).lastrowid
+    )
     db.execute("UPDATE requests SET result = ? WHERE request_id = ?", (json_text({"run_id": run_id}), start_request_id))
     return run_id
 
 
 def _checkpoint(database, db, run_id, ordinal=1):
     digest = database.put_blob(db, b"state")
-    checkpoint_id = db.execute(
-        """INSERT INTO checkpoints (run_id, ordinal, original_state_digest, state_digest)
-           VALUES (?, ?, ?, ?)""",
-        (run_id, ordinal, digest, digest),
-    ).lastrowid
+    checkpoint_id = allocate_ids(db, "checkpoints")
+    db.execute(
+        """INSERT INTO checkpoints (id, run_id, ordinal, original_state_digest, state_digest)
+           VALUES (?, ?, ?, ?, ?)""",
+        (checkpoint_id, run_id, ordinal, digest, digest),
+    )
     return checkpoint_id, digest
 
 
@@ -117,7 +122,7 @@ def test_judgment_defaults_first_write_and_no_store_from_rejection(database, sto
     with pytest.raises(Error) as missing:
         store.judge(request_id="judgment", body="note", corrects_id=1)
     assert missing.value.code == "not_found"
-    assert not (database.root / "store.sqlite").exists()
+    assert not database.path.exists()
     judgment = store.judge(request_id="judgment", body="").payload
     with database.transaction() as db:
         receipt = _receipt(db, "judgment")
@@ -130,11 +135,12 @@ def test_judgment_retains_body_and_earlier_judgment(database, store):
     with database.transaction(write=True, create=True) as db:
         run_id = _run(database, db)
         checkpoint_id, _ = _checkpoint(database, db, run_id)
-        evaluation_id = db.execute(
-            """INSERT INTO evaluations (run_id, ordinal, input_kind, input_checkpoint_id)
-               VALUES (?, 1, 'checkpoint', ?)""",
-            (run_id, checkpoint_id),
-        ).lastrowid
+        evaluation_id = allocate_ids(db, "evaluations")
+        db.execute(
+            """INSERT INTO evaluations (id, run_id, ordinal, input_kind, input_checkpoint_id)
+               VALUES (?, ?, 1, 'checkpoint', ?)""",
+            (evaluation_id, run_id, checkpoint_id),
+        )
     body = "  観測した結果\n次の行。  "
     evidence = [
         {"kind": "run", "target_id": run_id},

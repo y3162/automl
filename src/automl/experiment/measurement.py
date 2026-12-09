@@ -1,7 +1,8 @@
 """Commit evaluations and their facts within the writer's transaction."""
 
 from .database import blob_digest
-from .facts import require_sample
+from .db_result import allocate_ids
+from .facts import _REFERENCE_BATCH_SIZE, require_sample
 from .lifecycle import now
 from .values import Error, integer, invalid, json_text, nonempty, object_fields
 
@@ -117,11 +118,13 @@ def start_evaluation_call(connection, run_id, component_name):
     roles = {"evaluator", "trainer"} if stage == "train" else {"evaluator"}
     if component is None or component["role"] not in roles:
         raise invalid(f"Component {component_name!r} cannot evaluate during the {stage} stage.")
-    return connection.execute(
-        """INSERT INTO evaluation_calls (run_id, stage, component_name, started_at, outcome)
-           VALUES (?, ?, ?, ?, 'unconfirmed')""",
-        (run_id, stage, component_name, now()),
-    ).lastrowid
+    call_id = allocate_ids(connection, "evaluation_calls")
+    connection.execute(
+        """INSERT INTO evaluation_calls (id, run_id, stage, component_name, started_at, outcome)
+           VALUES (?, ?, ?, ?, ?, 'unconfirmed')""",
+        (call_id, run_id, stage, component_name, now()),
+    )
+    return call_id
 
 
 def _require_open_call(connection, run_id, evaluation_call_id):
@@ -177,10 +180,12 @@ def record_evaluation(database, connection, run_id, ordinal, *, checkpoint_id=No
         require_checkpoint(database, connection, checkpoint_id, run_id=run_id, observed_blobs=observed_blobs)
     fields = ", ".join(INPUT_FIELDS)
     placeholders = ", ".join("?" for _ in INPUT_FIELDS)
-    return connection.execute(
-        f"INSERT INTO evaluations (run_id, ordinal, {fields}) VALUES (?, ?, {placeholders})",
-        (run_id, ordinal, *(inputs[field] for field in INPUT_FIELDS)),
-    ).lastrowid
+    evaluation_id = allocate_ids(connection, "evaluations")
+    connection.execute(
+        f"INSERT INTO evaluations (id, run_id, ordinal, {fields}) VALUES (?, ?, ?, {placeholders})",
+        (evaluation_id, run_id, ordinal, *(inputs[field] for field in INPUT_FIELDS)),
+    )
+    return evaluation_id
 
 
 def _require_own_evaluation(connection, run_id, evaluation_id, evaluation_call_id):
@@ -211,9 +216,9 @@ def record_measurement(connection, run_id, evaluation_id, version_id, sample_id,
         return
     require_sample(connection, version_id, sample_id)
     connection.execute(
-        """INSERT INTO measurements (evaluation_id, version_id, sample_id, value, evaluation_call_id)
-           VALUES (?, ?, ?, ?, ?)""",
-        (*key, value, evaluation_call_id),
+        """INSERT INTO measurements (commit_order, evaluation_id, version_id, sample_id, value, evaluation_call_id)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (allocate_ids(connection, "measurements"), *key, value, evaluation_call_id),
     )
 
 
@@ -235,6 +240,22 @@ def _aggregate_inputs(inputs, evaluation_id):
     return sorted(keys)
 
 
+def _require_measurement_inputs(connection, inputs):
+    for start in range(0, len(inputs), _REFERENCE_BATCH_SIZE):
+        missing = connection.execute(
+            """WITH refs AS (
+                   SELECT unnest(?::BIGINT[]) AS evaluation_id, unnest(?::VARCHAR[]) AS version_id,
+                          unnest(?::VARCHAR[]) AS sample_id
+               )
+               SELECT refs.evaluation_id, refs.version_id, refs.sample_id
+               FROM refs ANTI JOIN measurements USING (evaluation_id, version_id, sample_id)
+               ORDER BY evaluation_id, version_id, sample_id LIMIT 1""",
+            tuple(zip(*inputs[start:start + _REFERENCE_BATCH_SIZE], strict=True)),
+        ).fetchone()
+        if missing is not None:
+            _require_measurement(connection, *missing)
+
+
 def record_aggregate(connection, run_id, evaluation_id, ordinal, value, inputs, *, evaluation_call_id):
     _require_own_evaluation(connection, run_id, evaluation_id, evaluation_call_id)
     integer(ordinal, "ordinal")
@@ -253,16 +274,17 @@ def record_aggregate(connection, run_id, evaluation_id, ordinal, value, inputs, 
         if previous["value"] != value or [tuple(row) for row in previous_inputs] != inputs:
             raise invalid(f"Aggregate ordinal {ordinal} already has different content.")
         return
-    for reference in inputs:
-        _require_measurement(connection, *reference)
+    _require_measurement_inputs(connection, inputs)
     connection.execute(
-        "INSERT INTO aggregates (evaluation_id, ordinal, value, evaluation_call_id) VALUES (?, ?, ?, ?)",
-        (*key, value, evaluation_call_id),
+        "INSERT INTO aggregates (commit_order, evaluation_id, ordinal, value, evaluation_call_id) VALUES (?, ?, ?, ?, ?)",
+        (allocate_ids(connection, "aggregates"), *key, value, evaluation_call_id),
     )
+    first_input = allocate_ids(connection, "aggregate_inputs", len(inputs))
     connection.executemany(
-        """INSERT INTO aggregate_inputs (evaluation_id, ordinal, measurement_evaluation_id, version_id, sample_id)
-           VALUES (?, ?, ?, ?, ?)""",
-        ((*key, *reference) for reference in inputs),
+        """INSERT INTO aggregate_inputs (commit_order, evaluation_id, ordinal, measurement_evaluation_id,
+                                        version_id, sample_id)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        ((order, *key, *reference) for order, reference in enumerate(inputs, first_input)),
     )
 
 
@@ -283,7 +305,7 @@ def record_evaluation_blob(
         return digest
     database.put_blob(connection, content, observed_blobs=observed_blobs)
     connection.execute(
-        "INSERT INTO evaluation_blobs (evaluation_id, name, digest, evaluation_call_id) VALUES (?, ?, ?, ?)",
-        (*key, digest, evaluation_call_id),
+        "INSERT INTO evaluation_blobs (commit_order, evaluation_id, name, digest, evaluation_call_id) VALUES (?, ?, ?, ?, ?)",
+        (allocate_ids(connection, "evaluation_blobs"), *key, digest, evaluation_call_id),
     )
     return digest

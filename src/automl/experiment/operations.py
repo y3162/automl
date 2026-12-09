@@ -2,6 +2,7 @@
 
 import math
 
+from .db_result import allocate_ids
 from .records import read_stages
 from .values import ACTIVE, TERMINAL, Error, integer, invalid, nonempty, object_fields
 
@@ -118,10 +119,11 @@ def judge(db, request_id, arguments):
         if db.execute(f"SELECT 1 FROM {table} WHERE id = ?", (target_id,)).fetchone() is None:
             raise Error("not_found", f"Evidence target {kind} {target_id} does not exist.")
 
-    judgment_id = db.execute(
-        "INSERT INTO judgments (body, corrects_id, request_id) VALUES (?, ?, ?)",
-        (arguments["body"], corrects_id, request_id),
-    ).lastrowid
+    judgment_id = allocate_ids(db, "judgments")
+    db.execute(
+        "INSERT INTO judgments (id, body, corrects_id, request_id) VALUES (?, ?, ?, ?)",
+        (judgment_id, arguments["body"], corrects_id, request_id),
+    )
     db.executemany(
         "INSERT INTO judgment_evidence (judgment_id, kind, target_id) VALUES (?, ?, ?)",
         ((judgment_id, item["kind"], item["target_id"]) for item in arguments["evidence"]),
@@ -146,7 +148,7 @@ def _checkpoint_consumers(db, checkpoint_id):
             SELECT accepted.id FROM runs AS accepted
             JOIN requests ON requests.request_id = accepted.start_request_id
             WHERE operation = 'start'
-              AND json_extract(arguments, '$.evaluation_input.input_checkpoint_id') = ?
+              AND json_extract(arguments, '$.evaluation_input.input_checkpoint_id') = to_json(?)
         ) AS consumers ON runs.id = consumers.run_id
         ORDER BY runs.id
         """,

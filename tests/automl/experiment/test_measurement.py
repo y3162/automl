@@ -7,6 +7,8 @@ from uuid import uuid4
 import pytest
 
 from automl.experiment.database import Database
+from automl.experiment.db_result import allocate_ids
+from automl.experiment.manager import shutdown
 from automl.experiment.measurement import (
     INPUT_FIELDS,
     checkpoint_input,
@@ -32,11 +34,12 @@ def _run(database, connection, *, plan="train", inputs=None):
         "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, '{}')",
         (request_id, json_text(arguments)),
     )
-    run_id = connection.execute(
-        "INSERT INTO runs (launch_id, start_request_id, plan, state, accepted_at, source_digest) "
-        "VALUES (?, ?, ?, 'running', ?, ?)",
-        (launch_id, request_id, plan, "2026-12-03T00:00:00Z", source),
-    ).lastrowid
+    run_id = allocate_ids(connection, "runs")
+    connection.execute(
+        "INSERT INTO runs (id, launch_id, start_request_id, plan, state, accepted_at, source_digest) "
+        "VALUES (?, ?, ?, ?, 'running', ?, ?)",
+        (run_id, launch_id, request_id, plan, "2026-12-03T00:00:00Z", source),
+    )
     connection.execute(
         "UPDATE requests SET result = ? WHERE request_id = ?", (json_text({"run_id": run_id}), request_id),
     )
@@ -70,11 +73,13 @@ def _start_evaluation(connection, run_id, inputs):
 
 def _checkpoint(database, connection, run_id, ordinal, content):
     digest = database.put_blob(connection, content)
-    return connection.execute(
-        """INSERT INTO checkpoints (run_id, ordinal, original_state_digest, state_digest)
-           VALUES (?, ?, ?, ?)""",
-        (run_id, ordinal, digest, digest),
-    ).lastrowid
+    checkpoint_id = allocate_ids(connection, "checkpoints")
+    connection.execute(
+        """INSERT INTO checkpoints (id, run_id, ordinal, original_state_digest, state_digest)
+           VALUES (?, ?, ?, ?, ?)""",
+        (checkpoint_id, run_id, ordinal, digest, digest),
+    )
+    return checkpoint_id
 
 
 @pytest.fixture
@@ -91,16 +96,23 @@ def project():
                 (run_id,),
             )
             version = (run_id, "data", "recipe", '{"seed":0}', "{}")
+            first_version = allocate_ids(connection, "versions", 2)
             connection.executemany(
-                """INSERT INTO versions (version_id, run_id, component_name, kind, recipe, criteria)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (("data-v1", *version), ("data-v2", *version)),
+                """INSERT INTO versions (commit_order, version_id, run_id, component_name, kind, recipe, criteria)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                [(first_version, "data-v1", *version), (first_version + 1, "data-v2", *version)],
             )
+            samples = [("data-v1", "first"), ("data-v1", "second"), ("data-v2", "first")]
+            first_sample = allocate_ids(connection, "samples", len(samples))
             connection.executemany(
-                "INSERT INTO samples (version_id, sample_id, split) VALUES (?, ?, 'test')",
-                (("data-v1", "first"), ("data-v1", "second"), ("data-v2", "first")),
+                "INSERT INTO samples (commit_order, version_id, sample_id, split) VALUES (?, ?, ?, 'test')",
+                [(order, *sample) for order, sample in enumerate(samples, first_sample)],
             )
-        yield database, run_id, checkpoint
+        try:
+            yield database, run_id, checkpoint
+        finally:
+            shutdown(store)
+            shutil.rmtree(store_work_directory(store), ignore_errors=True)
 
 
 @pytest.mark.parametrize("values", [
@@ -282,7 +294,8 @@ def test_measurements_compare_canonical_values_and_reference_existing_samples(pr
         ]
 
 
-def test_aggregate_inputs_are_sorted_for_replay(project):
+def test_aggregate_inputs_are_sorted_for_replay(project, monkeypatch):
+    monkeypatch.setattr("automl.experiment.measurement._REFERENCE_BATCH_SIZE", 2)
     database, run_id, checkpoint = project
     with database.transaction(write=True) as connection:
         evaluation = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
@@ -327,6 +340,24 @@ def test_aggregate_inputs_must_be_distinct_and_exist(project):
             with pytest.raises(Error) as caught:
                 record_aggregate(connection, run_id, evaluation, 2, None, inputs, evaluation_call_id=call)
             assert caught.value.code == code
+        assert connection.execute("SELECT COUNT(*) FROM aggregates").fetchone()[0] == 0
+
+
+def test_aggregate_checks_missing_inputs_in_reference_order(project):
+    database, run_id, checkpoint = project
+    with database.transaction(write=True) as connection:
+        source = record_evaluation(database, connection, run_id, 1, checkpoint_id=checkpoint)
+        target = record_evaluation(database, connection, run_id, 2, checkpoint_id=checkpoint)
+        call = start_evaluation_call(connection, run_id, "measure")
+        record_measurement(connection, run_id, source, "data-v1", "first", 1, evaluation_call_id=call)
+        inputs = [
+            {"evaluation_id": target, "version_id": "data-v1", "sample_id": "first"},
+            {"evaluation_id": source, "version_id": "data-v1", "sample_id": "first"},
+            {"evaluation_id": source, "version_id": "data-v1", "sample_id": "second"},
+        ]
+        with pytest.raises(Error, match=f"Evaluation {source} has no measurement for sample 'second'") as caught:
+            record_aggregate(connection, run_id, target, 1, None, inputs, evaluation_call_id=call)
+        assert caught.value.code == "not_found"
         assert connection.execute("SELECT COUNT(*) FROM aggregates").fetchone()[0] == 0
 
 
@@ -447,6 +478,7 @@ def prediction_project():
         try:
             yield Path(store), root
         finally:
+            shutdown(store)
             work = store_work_directory(store)
             if work.exists():
                 shutil.rmtree(work)

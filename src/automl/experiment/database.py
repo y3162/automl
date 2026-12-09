@@ -1,12 +1,11 @@
-"""The SQLite and content-addressed byte storage used by Store."""
+"""Store transactions and content-addressed byte storage."""
 
 import fcntl
 import os
-import sqlite3
 import stat
-import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import file_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -14,17 +13,17 @@ from uuid import uuid4
 
 from automl.paths import STORE_STAGING_PREFIX, store_work_directory, sync_path
 
+from . import manager
 from .values import Error, digest_bytes, digest_text, invalid, nonempty
 
 
 APPLICATION_ID = 1095584817
 SCHEMA_VERSION = 2
 RUN_CONTROL_VERSION = 3
-_SCHEMA = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
-_RUN_CONTROL_SCHEMA = Path(__file__).with_name("run_control_schema.sql").read_text(encoding="utf-8")
-# sqlite3.executescript commits a preceding transaction. Put BEGIN inside
-# the script so schema creation and the first accepted operation commit together.
-_CREATE = _SCHEMA.replace("PRAGMA encoding = 'UTF-8';", "PRAGMA encoding = 'UTF-8';\nBEGIN IMMEDIATE;", 1)
+STORE_FILENAME = manager.STORE_FILENAME
+_LEGACY_FILENAMES = ("store.sqlite", "history.sqlite3")
+_BOOTSTRAP_MARKER = ".automl-store-bootstrap"
+_WAL_SUFFIXES = (".wal", ".wal.checkpoint", ".wal.recovery")
 _LOCK_TIMEOUT = 60
 _RETAINED = """
     SELECT 1 FROM runs WHERE source_digest = ?
@@ -34,15 +33,6 @@ _RETAINED = """
     UNION ALL SELECT 1 FROM evaluation_blobs WHERE digest = ?
     LIMIT 1
 """
-
-
-class _Connection(sqlite3.Connection):
-    blob_directory: Path
-    writable: bool
-    schema_version: int
-    store_root: Path
-    database_identity: tuple[int, int]
-    project_id: str
 
 
 class PublicationError(Error):
@@ -83,68 +73,122 @@ def _stored_digest(digest):
 
 
 def _is_busy(error):
-    return (getattr(error, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-
-
-def _needs_rollback(error):
-    return getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK
+    return isinstance(error, manager.BusyError)
 
 
 def _validate_version(application, version):
     if application != APPLICATION_ID or version not in (SCHEMA_VERSION, RUN_CONTROL_VERSION):
-        raise Error("unsupported_store", "The SQLite application ID or schema version is unsupported.")
+        raise Error("unsupported_store", "The Store application ID or schema version is unsupported.")
 
 
 def _read_version(db):
-    application, version = db.execute(
-        "SELECT application_id, user_version FROM pragma_application_id, pragma_user_version"
-    ).fetchone()
+    rows = db.execute("SELECT singleton, application_id, schema_version FROM store_metadata").fetchall()
+    if len(rows) != 1 or rows[0][0] != 1:
+        raise Error("invalid_store", "The store must contain one format marker.")
+    _, application, version = rows[0]
     _validate_version(application, version)
     return version
 
 
-def _schema_objects(db):
-    objects = db.execute(
-        "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
-    )
-    return {name: " ".join(sql.split()) for name, sql in objects}
-
-
-def _expected_schema(schema):
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript(schema)
-        return _schema_objects(db)
-
-
-_SCHEMA_OBJECTS = {
-    SCHEMA_VERSION: _expected_schema(_SCHEMA),
-    RUN_CONTROL_VERSION: _expected_schema(_SCHEMA + _RUN_CONTROL_SCHEMA),
-}
+def _project_id(singleton, project_id):
+    if singleton != 1:
+        raise Error("invalid_store", "The store must contain one project identity.")
+    try:
+        return nonempty(project_id, "project_id")
+    except Error as error:
+        raise Error("invalid_store", "The store project identity must be a nonempty UTF-8 string.") from error
 
 
 def _validate(db):
-    db.schema_version = _read_version(db)
-    if db.execute("PRAGMA encoding").fetchone()[0] != "UTF-8":
-        raise Error("invalid_store", "The store must use UTF-8 encoding.")
-    if _schema_objects(db) != _SCHEMA_OBJECTS[db.schema_version]:
-        raise Error("invalid_store", "The store objects do not match the expected schema.")
-    project = db.execute("SELECT singleton, project_id FROM project").fetchall()
-    if len(project) != 1 or project[0]["singleton"] != 1:
-        raise Error("invalid_store", "The store must contain one project identity.")
+    # Both values are read in the operation's snapshot, including the schema
+    # version of an administrative upgrade concurrent with a reader.
+    rows = db.execute(
+        "SELECT m.singleton, m.application_id, m.schema_version, p.singleton, p.project_id "
+        "FROM store_metadata AS m CROSS JOIN project AS p"
+    ).fetchall()
+    if len(rows) != 1 or rows[0][0] != 1:
+        raise Error("invalid_store", "The store must contain one format marker and one project identity.")
+    _, application, version, singleton, project_id = rows[0]
+    _validate_version(application, version)
+    db.schema_version = version
+    db.project_id = _project_id(singleton, project_id)
+
+
+@lru_cache(maxsize=2)
+def _ddl(name):
+    return Path(__file__).with_name(name).read_text(encoding="utf-8")
+
+
+def _apply_ddl(db, name):
+    for statement in _ddl(name).split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
+def _schema_objects(db):
+    rows = db.execute("""
+        SELECT 'table', schema_name, table_name, sql FROM duckdb_tables()
+        WHERE database_name = current_database() AND NOT internal
+        UNION ALL SELECT 'index', schema_name, index_name, sql FROM duckdb_indexes()
+        WHERE database_name = current_database()
+        UNION ALL SELECT 'view', schema_name, view_name, sql FROM duckdb_views()
+        WHERE database_name = current_database() AND NOT internal
+        UNION ALL SELECT 'schema', schema_name, schema_name, NULL FROM duckdb_schemas()
+        WHERE database_name = current_database() AND NOT internal
+        UNION ALL SELECT 'sequence', schema_name, sequence_name, sql FROM duckdb_sequences()
+        WHERE database_name = current_database()
+    """).fetchall()
+    # DuckDB may spell the default schema explicitly in foreign keys that
+    # were persisted by a different engine version.
+    return {
+        (kind, schema, name, sql.replace("REFERENCES main.", "REFERENCES ") if kind == "table" else sql)
+        for kind, schema, name, sql in rows
+    }
+
+
+@lru_cache(maxsize=2)
+def _expected_schema(version):
+    from .duckdb_backend import open_database
+
+    # Generate both sides with the same engine so catalog formatting differences
+    # between supported DuckDB releases do not masquerade as Store changes.
+    with closing(open_database(":memory:")) as db:
+        _apply_ddl(db, "duckdb_schema.sql")
+        if version == RUN_CONTROL_VERSION:
+            _apply_ddl(db, "duckdb_run_control_schema.sql")
+        return _schema_objects(db)
+
+
+def _validate_catalog(db):
+    """Verify an existing Store from the owner's read-only preflight connection."""
+    from .duckdb_backend import duckdb
+
     try:
-        db.project_id = nonempty(project[0]["project_id"], "project_id")
-    except Error as error:
-        raise Error("invalid_store", "The store project identity must be a nonempty UTF-8 string.") from error
+        version = _read_version(db)
+    except (duckdb.CatalogException, duckdb.BinderException) as error:
+        raise Error("unsupported_store", "The DuckDB file is missing its Store format marker.") from error
+    if _schema_objects(db) != _expected_schema(version):
+        raise Error("invalid_store", "The DuckDB objects do not match the expected Store schema.")
+    project = db.execute("SELECT singleton, project_id FROM project").fetchall()
+    if len(project) != 1:
+        raise Error("invalid_store", "The store must contain one project identity.")
+    _project_id(*project[0])
+
+
+def _initialize(db):
+    _apply_ddl(db, "duckdb_schema.sql")
+    db.schema_version = SCHEMA_VERSION
+    db.project_id = str(uuid4())
+    db.execute("INSERT INTO store_metadata VALUES (1, ?, ?)", (APPLICATION_ID, SCHEMA_VERSION))
+    db.execute("INSERT INTO project (singleton, project_id) VALUES (1, ?)", (db.project_id,))
 
 
 def enable_run_control(db):
     """Add the administrative records in the caller's transaction."""
     if db.schema_version == RUN_CONTROL_VERSION:
         return
-    # executescript would commit before running the DDL.
-    for statement in _RUN_CONTROL_SCHEMA.strip().rstrip(";").split(";"):
-        db.execute(statement)
-    db.execute(f"PRAGMA user_version = {RUN_CONTROL_VERSION}")
+    _apply_ddl(db, "duckdb_run_control_schema.sql")
+    db.execute("UPDATE store_metadata SET schema_version = ? WHERE singleton = 1", (RUN_CONTROL_VERSION,))
     db.schema_version = RUN_CONTROL_VERSION
 
 
@@ -164,6 +208,10 @@ def _place_blob(path, directory, digest):
     path.replace(directory / digest)
     sync_path(directory)
     sync_path(directory.parent)
+
+
+def wal_paths(path):
+    return tuple(path.with_name(path.name + suffix) for suffix in _WAL_SUFFIXES)
 
 
 @contextmanager
@@ -201,38 +249,66 @@ def _read_file(directory, digest):
 class Database:
     def __init__(self, store_dir, *, read_only=False):
         self.root = Path(store_dir).resolve()
-        self.path = self.root / "store.sqlite"
+        self.path = self.root / STORE_FILENAME
         self.blobs = self.root / "blobs"
         self.read_only = read_only
         self._bootstrap_lock = store_work_directory(self.root) / "bootstrap.lock"
+        self._bootstrap_marker = self.root / _BOOTSTRAP_MARKER
+        self._wals = wal_paths(self.path)
 
-    def _connect(self, path, *, write, create=False, lock_timeout=_LOCK_TIMEOUT):
-        mode = "rwc" if create else "rw" if write else "ro"
-        before = None if create else path.stat()
-        db = sqlite3.connect(
-            f"{path.as_uri()}?mode={mode}", uri=True, isolation_level=None,
-            timeout=lock_timeout, factory=_Connection,
+    def _connect(
+        self, path, *, write, create=False, lock_timeout=_LOCK_TIMEOUT, exclusive_blobs=False,
+        settle_write=False, rpc_deadline=None,
+    ):
+        db = manager.connect(
+            self.root, path, write=write, create=create, lock_timeout=lock_timeout,
+            exclusive_blobs=exclusive_blobs, settle_write=settle_write, rpc_deadline=rpc_deadline,
         )
-        try:
-            after = path.stat()
-            db.database_identity = (after.st_dev, after.st_ino)
-            if before is not None and db.database_identity != (before.st_dev, before.st_ino):
-                raise Error("invalid_store", "The store SQLite file was replaced while opening it.")
-            db.execute("PRAGMA foreign_keys = ON")
-            db.row_factory = sqlite3.Row
-            db.blob_directory = path.parent / "blobs"
-            db.store_root = self.root
-            db.writable = write
-            return db
-        except BaseException:
-            db.close()
-            raise
+        db.blob_directory = path.parent / "blobs"
+        db.store_root = self.root
+        db.writable = write
+        return db
 
     def _exists(self):
         return _file_identity(self.path) is not None
 
-    def _has_journal(self):
-        return any(self.path.with_name(self.path.name + suffix).exists() for suffix in ("-wal", "-journal"))
+    def _check_missing(self):
+        for name in _LEGACY_FILENAMES:
+            path = self.root / name
+            if _file_identity(path) is not None:
+                raise Error("unsupported_store", f"Found a legacy SQLite Store at {path}.")
+            if any(_file_identity(self.root / (name + suffix)) is not None
+                   for suffix in ("-wal", "-journal", "-shm")):
+                raise Error("invalid_store", "The legacy SQLite database is missing while its sidecars remain.")
+        if any(_file_identity(path) is not None for path in self._wals) and not self._exists():
+            raise Error("invalid_store", "The DuckDB Store is missing while its WAL remains.")
+        if not self.root.exists():
+            return
+        if not self.root.is_dir():
+            raise Error("invalid_store", "The Store path must be a directory.")
+        for child in self.root.iterdir():
+            identity = _file_identity(child)
+            # A concurrent publisher can finish while a reader observes the directory.
+            if identity is None:
+                continue
+            if (child == self.path or child in self._wals) and self._exists():
+                return
+            if child == self._bootstrap_marker and stat.S_ISREG(identity[2]):
+                continue
+            if stat.S_ISDIR(identity[2]):
+                if child.name.startswith(STORE_STAGING_PREFIX):
+                    continue
+                if child == self.blobs and (
+                    not any(child.iterdir()) or self._bootstrap_marker.is_file() or self._exists()
+                ):
+                    continue
+            raise Error("invalid_store", f"The Store database is missing with an unexpected entry at {child}.")
+
+    def _check_existing(self):
+        identity = _file_identity(self.path)
+        if identity is None or not stat.S_ISREG(identity[2]):
+            raise Error("invalid_store", "The Store DuckDB database must be a regular file.")
+        return identity[:2]
 
     def wait_for_bootstrap(self):
         """Wait for a first acceptance to publish its database or roll back."""
@@ -243,61 +319,28 @@ class Database:
         with lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
 
-    def _verify_before_recovery(self, *, lock_timeout):
-        # A read-write SQLite connection can checkpoint a WAL on close,
-        # even when the application did not run any writable SQL. Check
-        # versions with a read-only connection before any SQLite recovery.
-        try:
-            with closing(self._connect(self.path, write=False, lock_timeout=lock_timeout)) as db:
-                _read_version(db)
-        except sqlite3.OperationalError as error:
-            if not _needs_rollback(error):
-                raise
-            # An interrupted rollback-journal write needs a writable
-            # connection for recovery. The committed schema version is
-            # part of the main header. Both supported versions use the same
-            # rollback recovery path, including an interrupted activation.
-            with self.path.open("rb") as file:
-                header = file.read(72)
-            if len(header) != 72 or header[:16] != b"SQLite format 3\0":
-                raise Error("invalid_store", "The store SQLite header cannot be read.") from error
-            _validate_version(int.from_bytes(header[68:72], "big"), int.from_bytes(header[60:64], "big"))
-
     @contextmanager
-    def _existing(self, *, write, lock_timeout=_LOCK_TIMEOUT):
-        if self.path.is_symlink() or not self.path.is_file():
-            raise Error("invalid_store", "The store SQLite database must be a regular file.")
-        if write and self._has_journal():
-            self._verify_before_recovery(lock_timeout=lock_timeout)
-        # A rollback-journal commit waits for every reader that saw the old
-        # reference. If the database was put in WAL elsewhere, drain those
-        # connections and switch journals before making any changes.
-        deadline = time.monotonic() + lock_timeout
-        while True:
-            with closing(self._connect(self.path, write=write, lock_timeout=lock_timeout)) as db, db:
-                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                _validate(db)
-                if not write or db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
-                    yield db
-                    return
-                db.rollback()
-                try:
-                    mode = db.execute("PRAGMA journal_mode = DELETE").fetchone()[0]
-                except sqlite3.OperationalError as error:
-                    if lock_timeout == 0 or not _is_busy(error):
-                        raise
-                    mode = "wal"
-                if mode == "delete":
-                    db.execute("BEGIN IMMEDIATE")
-                    _validate(db)
-                    yield db
-                    return
-            if time.monotonic() >= deadline:
-                raise Error("invalid_store", "The SQLite store cannot leave WAL mode while it is in use.")
-            time.sleep(0.02)
+    def _existing(self, *, write, lock_timeout, exclusive_blobs, settle_write, rpc_deadline):
+        identity = self._check_existing()
+        with closing(self._connect(
+            self.path, write=write, lock_timeout=lock_timeout,
+            exclusive_blobs=exclusive_blobs, settle_write=settle_write, rpc_deadline=rpc_deadline,
+        )) as db, db:
+            if db.database_identity != identity:
+                raise Error("invalid_store", "The Store DuckDB file was replaced while opening it.")
+            _validate(db)
+            yield db
 
     def _install(self, staged):
         self.root.mkdir(parents=True, exist_ok=True)
+        # Distinguish our own interrupted publication from a Store that has
+        # lost its database. This intent precedes any published blob names.
+        try:
+            self._bootstrap_marker.touch(exist_ok=False, mode=0o600)
+        except FileExistsError:
+            pass
+        sync_path(self._bootstrap_marker)
+        sync_path(self.root)
         self.blobs.mkdir(exist_ok=True)
         if self.blobs.is_symlink():
             raise Error("invalid_store", "The store blob directory must be a regular directory.")
@@ -312,36 +355,56 @@ class Database:
         # The directory may have survived an earlier failed publication.
         sync_path(self.root.parent)
         os.link(staged / self.path.name, self.path)
+        self._sync_install()
+
+    def _sync_install(self):
+        sync_path(self.root)
+        try:
+            self._bootstrap_marker.unlink()
+        except FileNotFoundError:
+            return
         sync_path(self.root)
 
     @contextmanager
-    def _create(self):
+    def _create(self, *, lock_timeout, exclusive_blobs, settle_write, rpc_deadline):
         self._bootstrap_lock.parent.mkdir(parents=True, exist_ok=True)
         with self._bootstrap_lock.open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if self._exists():
-                with self._existing(write=True) as db:
+                with self._existing(
+                    write=True, lock_timeout=lock_timeout, exclusive_blobs=exclusive_blobs,
+                    settle_write=settle_write, rpc_deadline=rpc_deadline,
+                ) as db:
                     yield db
                 return
-            if self._has_journal():
-                raise Error("invalid_store", "The SQLite database is missing while its journal files remain.")
+            self._check_missing()
             # An existing destination may be a mount, so stage on its own
             # filesystem. A missing destination is created only on success.
             parent = self.root if self.root.is_dir() else self.root.parent
             parent.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(prefix=STORE_STAGING_PREFIX, dir=parent) as directory:
                 staged = Path(directory)
-                with closing(self._connect(staged / self.path.name, write=True, create=True)) as db, db:
-                    db.executescript(_CREATE)
-                    db.schema_version = SCHEMA_VERSION
-                    db.project_id = str(uuid4())
-                    db.execute("INSERT INTO project (singleton, project_id) VALUES (1, ?)", (db.project_id,))
-                    yield db
-                (staged / "blobs").mkdir(exist_ok=True)
-                self._install(staged)
+                path = staged / self.path.name
+                with closing(self._connect(
+                    path, write=True, create=True, lock_timeout=lock_timeout,
+                    exclusive_blobs=exclusive_blobs, rpc_deadline=rpc_deadline,
+                )) as db:
+                    # The owner's staged commit closes the native handle before
+                    # replying. Keep the file guards through local publication.
+                    with db:
+                        _initialize(db)
+                        yield db
+                    if any(_file_identity(wal) is not None for wal in wal_paths(path)):
+                        raise Error("invalid_store", "The staged DuckDB Store still has a WAL.")
+                    sync_path(path)
+                    (staged / "blobs").mkdir(exist_ok=True)
+                    self._install(staged)
 
     @contextmanager
-    def transaction(self, write=False, *, create=False, lock_timeout=_LOCK_TIMEOUT):
+    def transaction(
+        self, write=False, *, create=False, lock_timeout=_LOCK_TIMEOUT, exclusive_blobs=False,
+        settle_write=False, rpc_deadline=None,
+    ):
         """Yield a row-based connection and commit only on a clean exit."""
         if write and self.read_only:
             raise invalid("The store was opened read-only.")
@@ -349,24 +412,28 @@ class Database:
             raise ValueError("Store creation requires a write transaction.")
         publishing = False
         try:
+            options = {
+                "lock_timeout": lock_timeout, "exclusive_blobs": exclusive_blobs,
+                "settle_write": settle_write, "rpc_deadline": rpc_deadline,
+            }
             if self._exists():
-                with self._existing(write=write, lock_timeout=lock_timeout) as db:
-                    yield db
-                    publishing = write
+                transaction = self._existing(write=write, **options)
             elif create:
-                with self._create() as db:
-                    yield db
-                    publishing = True
-            elif self._has_journal():
-                raise Error("invalid_store", "The SQLite database is missing while its journal files remain.")
+                transaction = self._create(**options)
             else:
-                raise Error("not_found", "The store SQLite database does not exist.")
-        except (Error, sqlite3.DatabaseError, OSError) as error:
+                self._check_missing()
+                if not self._exists():
+                    raise Error("not_found", "The store DuckDB database does not exist.")
+                transaction = self._existing(write=write, **options)
+            with transaction as db:
+                yield db
+                publishing = write
+        except (Error, manager.DatabaseError, OSError) as error:
             if isinstance(error, Error):
                 if not publishing:
                     raise
                 code, detail = error.code, error.detail
-            elif isinstance(error, sqlite3.IntegrityError):
+            elif isinstance(error, manager.IntegrityError):
                 code, detail = "invalid_request", f"The record violates a store constraint ({error})."
             else:
                 code, detail = "invalid_store", f"The store transaction could not be completed ({error})."
@@ -376,22 +443,40 @@ class Database:
     def sync_publication(self):
         """Finish synchronization before replaying a recorded write result."""
         sync_path(self.path)
-        sync_path(self.blobs)
-        sync_path(self.root)
-
-    @contextmanager
-    def observe(self, *, recover=False, lock_timeout=_LOCK_TIMEOUT):
-        """Read a snapshot, allowing SQLite rollback recovery for writable callers."""
-        with ExitStack() as stack:
+        for path in self._wals:
             try:
-                db = stack.enter_context(self.transaction(lock_timeout=lock_timeout))
-            except Error as error:
-                if not recover or self.read_only or not _needs_rollback(error.__cause__):
-                    raise
-                db = stack.enter_context(self.transaction(write=True, lock_timeout=lock_timeout))
-                db.execute("PRAGMA query_only = ON")
-                db.writable = False
-            yield db
+                sync_path(path)
+            except FileNotFoundError:
+                pass  # A concurrent owner's checkpoint may already have absorbed it.
+        sync_path(self.blobs)
+        self._sync_install()
+
+    def observe(self, *, recover=False, lock_timeout=_LOCK_TIMEOUT, settle_write=False, rpc_deadline=None):
+        """Read a snapshot. The owner includes committed WAL records in the snapshot."""
+        return self.transaction(lock_timeout=lock_timeout, settle_write=settle_write, rpc_deadline=rpc_deadline)
+
+    def _checkpoint(self, *, require_inactive):
+        if self.read_only:
+            raise invalid("The store was opened read-only.")
+        try:
+            if not self._exists():
+                self._check_missing()
+                if not self._exists():
+                    raise Error("not_found", "The store DuckDB database does not exist.")
+            identity = self._check_existing()
+            manager.checkpoint(self.root, self.path, expected_identity=identity, require_inactive=require_inactive)
+            if self._bootstrap_marker.is_file():
+                self._sync_install()
+        except (manager.DatabaseError, OSError) as error:
+            raise Error("invalid_store", f"The store checkpoint could not be completed ({error}).") from error
+
+    def checkpoint(self):
+        """Checkpoint and release the owner for a controlled Store file copy."""
+        self._checkpoint(require_inactive=False)
+
+    def quiesce(self):
+        """Checkpoint an inactive Store and release its owner."""
+        self._checkpoint(require_inactive=True)
 
     def retry_blob_read(self, read):
         """Read the needed bytes after rolling back any transaction that selected them."""
@@ -537,9 +622,9 @@ class Database:
         return db.execute(_RETAINED, (digest,) * 5).fetchone() is not None
 
     def collect_blob(self, digest):
-        """Recheck retention under SQLite's write lock after committing deletion."""
+        """Recheck retention and drain snapshots before unlinking a released blob."""
         digest_text(digest, "blob digest")
-        with self.transaction(write=True) as db:
+        with self.transaction(write=True, exclusive_blobs=True) as db:
             if not self.retained(db, digest):
                 folder = os.open(self.blobs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:

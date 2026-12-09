@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import pytest
 
 from automl.experiment import Error, source
 from automl.experiment.database import Database
+from automl.experiment.lifecycle import launch_workspace
 
 from .support import component, evaluator, inputs, process_is_live, rejected, training
 
@@ -35,6 +37,45 @@ def gated_capture(directory_fd):
     return capture(directory_fd)
 
 lifecycle.captured_logs = writer.captured_logs = gated_capture
+"""
+
+
+_MANAGER_COMMIT_FAILURE = """
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from automl.experiment import writer
+from automl.experiment.manager import UnavailableError
+
+mode, stamp = sys.argv[1:3]
+stamp = Path(stamp)
+
+def disconnect_on_commit(conn):
+    if stamp.exists():
+        return
+    commit = conn.commit
+
+    def lose_reply():
+        if mode == "commit":
+            commit()
+        os.kill(conn.manager_pid, signal.SIGKILL)
+        status = Path(f"/proc/{conn.manager_pid}/stat")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                state = status.read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                break
+            if state in {"Z", "X"}:
+                break
+            assert time.monotonic() < deadline, "The manager did not exit"
+            time.sleep(.01)
+        stamp.write_text(str(conn.manager_pid))
+        raise UnavailableError("The commit reply was lost")
+
+    conn.commit = lose_reply
 """
 
 
@@ -195,47 +236,45 @@ Database.prepare_blob = fail_preparation
 
 
 def test_writer_recovers_an_unrelated_aborted_store_write(workspace):
-    run_id = workspace.start(components=training({"gate": "before-journal-rollback"}))
-    child = workspace.entered("before-journal-rollback", run_id=run_id)
-    database = workspace.directory / "store.sqlite"
+    run_id = workspace.start(components=training({"gate": "during-manager-loss"}))
+    child = workspace.entered("during-manager-loss", run_id=run_id)
+    database = Database(workspace.directory)
+    with database.transaction() as conn:
+        previous_manager = conn.manager_pid
 
-    # Force cache spilling to leave a hot rollback journal on process exit.
+    # Exit the owner while a request awaits commit from a different process.
     subprocess.run(
         [sys.executable, "-c", """
-import json
 import os
-import sqlite3
+import signal
 import sys
-from pathlib import Path
+from automl.experiment.database import Database
 
-path = Path(sys.argv[1])
-conn = sqlite3.connect(path)
-conn.execute("PRAGMA cache_size = 2")
-conn.execute("BEGIN IMMEDIATE")
-arguments = json.dumps({"body": "x" * 350_000, "corrects_id": None, "evidence": []})
-conn.execute(
-    "INSERT INTO requests (request_id, operation, arguments, result) "
-    "VALUES ('aborted-write', 'judge', ?, '{}')",
-    (arguments,),
-)
-journal = path.with_name("store.sqlite-journal")
-with journal.open("rb") as stream:
-    assert stream.read(8).hex() == "d9d505f920a163d7", "SQLite did not spill dirty pages"
-os._exit(0)
-""", str(database)],
+with Database(sys.argv[1]).transaction(write=True) as conn:
+    assert conn.manager_pid == int(sys.argv[2])
+    conn.execute(
+        "INSERT INTO requests (request_id, operation, arguments, result) "
+        "VALUES ('aborted-write', 'judge', '{}', '{}')",
+    )
+    os.kill(conn.manager_pid, signal.SIGKILL)
+    os._exit(0)
+""", str(workspace.directory), str(previous_manager)],
         check=True, timeout=20,
     )
 
-    # Neither the parent nor the child makes a Store request while parked.
-    # The writer's normal supervision is the only path that can recover it.
-    journal = database.with_name("store.sqlite-journal")
     deadline = time.monotonic() + 15
-    while journal.exists():
-        assert time.monotonic() < deadline, "The writer did not recover the abandoned journal."
+    while process_is_live(previous_manager):
+        assert time.monotonic() < deadline, "The old manager did not exit"
         time.sleep(.02)
+    with database.transaction() as conn:
+        assert conn.manager_pid != previous_manager
+        assert conn.execute(
+            "SELECT request_id FROM requests WHERE request_id='aborted-write'",
+        ).fetchone() is None
     assert process_is_live(child["pid"])
+    assert process_is_live(child["ppid"])
     assert workspace.reader.status(run_id=run_id).payload["state"] == "running"
-    workspace.release("before-journal-rollback")
+    workspace.release("during-manager-loss")
     workspace.wait(run_id)
 
     checkpoint = workspace.reader.read(record="checkpoint", checkpoint_id=workspace.checkpoint(run_id))
@@ -243,6 +282,135 @@ os._exit(0)
     assert workspace.store.judge(request_id="aborted-write", body="Retried after rollback").payload == {
         "judgment_id": 1,
     }
+
+
+@pytest.mark.parametrize("after_commit", [False, True], ids=["before-commit", "after-commit"])
+def test_checkpoint_reply_is_recovered_after_manager_loss(workspace, monkeypatch, after_commit):
+    script = _MANAGER_COMMIT_FAILURE + """
+record = writer._APPEND["record_checkpoint"]
+
+def checkpoint(database, conn, run_id, **arguments):
+    result = record(database, conn, run_id, **arguments)
+    disconnect_on_commit(conn)
+    return result
+
+writer._APPEND["record_checkpoint"] = checkpoint
+"""
+    stamp = workspace.control / "manager-killed"
+    _instrument_writer(monkeypatch, script, "commit" if after_commit else "rollback", stamp)
+    run_id = workspace.start(components=training({"replay_checkpoint": True}))
+    workspace.wait(run_id)
+    assert stamp.is_file()
+    with Database(workspace.directory).transaction() as conn:
+        assert conn.manager_pid != int(stamp.read_text())
+
+    points = workspace.reader.read(record="checkpoints", run_id=run_id).payload["checkpoints"]
+    [point] = points
+    checkpoint_id = point["checkpoint_id"]
+    result = workspace.reader.read(record="checkpoint", checkpoint_id=checkpoint_id)
+    assert result.blobs[result.payload["state_digest"]] == b"checkpoint state"
+    assert result.payload["checkpoint_extents"] == [
+        {"checkpoint_id": checkpoint_id, "process": 0, "end_position": 1},
+        {"checkpoint_id": checkpoint_id, "process": 2, "end_position": 1},
+    ]
+    uses = workspace.reader.read(record="usages", run_id=run_id).payload["usages"]
+    assert [(item["process"], item["position"]) for item in uses] == [(2, 1), (0, 1), (0, 2)]
+
+
+def test_manager_loss_after_spawn_does_not_spawn_a_second_child(workspace, monkeypatch):
+    script = _MANAGER_COMMIT_FAILURE + """
+from subprocess import Popen
+
+read = writer._AcceptedLaunch.read
+spawns = stamp.with_suffix(".spawns")
+
+def at_spawn(launch, conn):
+    run = read(launch, conn)
+    if conn.writable and run is not None and run["state"] == "accepted":
+        disconnect_on_commit(conn)
+    return run
+
+def track_child(command, **kwargs):
+    process = Popen(command, **kwargs)
+    if "automl.experiment.child" in command:
+        with spawns.open("a") as stream:
+            stream.write(str(process.pid) + "\\n")
+    return process
+
+writer._AcceptedLaunch.read = at_spawn
+writer.subprocess.Popen = track_child
+"""
+    stamp = workspace.control / "manager-killed"
+    _instrument_writer(monkeypatch, script, "commit", stamp)
+    run_id = workspace.start()
+    workspace.wait(run_id)
+    assert stamp.is_file()
+    assert len(stamp.with_suffix(".spawns").read_text().splitlines()) == 1
+
+
+def test_terminal_commit_retries_with_the_supervisor_still_live(workspace, monkeypatch):
+    script = _MANAGER_COMMIT_FAILURE + """
+from automl.experiment import lifecycle
+
+finalize = writer.finalize
+
+def finish(database, conn, run_id, launch_id, **arguments):
+    result = finalize(database, conn, run_id, launch_id, **arguments)
+    if result is not None:
+        disconnect_on_commit(conn)
+        commit = conn.commit
+
+        def guarded_commit():
+            assert lifecycle.writer_observation(database.root, run_id, launch_id)["state"] == "locked"
+            commit()
+            (stamp.parent / "terminal.entered").touch()
+            deadline = time.monotonic() + 15
+            while not (stamp.parent / "terminal.release").exists():
+                assert time.monotonic() < deadline, "The terminal cleanup gate did not open"
+                time.sleep(.01)
+
+        conn.commit = guarded_commit
+    return result
+
+writer.finalize = finish
+"""
+    stamp = workspace.control / "manager-killed"
+    _instrument_writer(monkeypatch, script, "rollback", stamp)
+    run_id = workspace.start()
+    try:
+        assert workspace.reader.wait(run_id=run_id, timeout=15).payload["state"] == "succeeded"
+        deadline = time.monotonic() + 10
+        while not (workspace.control / "terminal.entered").exists():
+            assert time.monotonic() < deadline, "The supervisor did not commit terminal state"
+            time.sleep(.01)
+        assert stamp.is_file()
+        target = workspace.reader.read(record="run_control", run_id=run_id).payload["target"]
+        shutil.rmtree(launch_workspace(workspace.directory, run_id, target["launch_id"]))
+    finally:
+        workspace.release("terminal")
+    assert workspace.log(run_id, "stdout") == b"training checkpoint recorded\n"
+    assert workspace.log(run_id, "stderr") == b"trainer diagnostic\n"
+
+
+def test_lost_evaluator_start_reply_keeps_one_unconfirmed_call(workspace, monkeypatch):
+    script = _MANAGER_COMMIT_FAILURE + """
+record = writer._MEASUREMENT["start_evaluation_call"]
+
+def start_call(conn, run_id, **arguments):
+    result = record(conn, run_id, **arguments)
+    disconnect_on_commit(conn)
+    return result
+
+writer._MEASUREMENT["start_evaluation_call"] = start_call
+"""
+    stamp = workspace.control / "manager-killed"
+    _instrument_writer(monkeypatch, script, "commit", stamp)
+    run_id = workspace.start(components=training({"verify": True}))
+    workspace.wait(run_id, state="failed")
+    assert stamp.is_file()
+    [call] = workspace.reader.read(record="evaluation_calls", run_id=run_id).payload["evaluation_calls"]
+    assert call["outcome"] == "unconfirmed"
+    assert call["component_name"] == "trainer"
 
 
 def test_writer_and_child_outlive_the_accepting_process(workspace):

@@ -8,6 +8,7 @@ from uuid import uuid4
 from automl.paths import store_work_directory
 
 from .database import PreparedBlob
+from .db_result import allocate_ids
 from .facts import register_prepared_version
 from .lifecycle import now
 from .measurement import normalize_input, require_checkpoint, validate_input
@@ -239,7 +240,7 @@ class _PreparedStart:
 
 
 def observe_start_inputs(database, arguments, prepared):
-    """Get the current input digests, then verify their bytes outside any SQLite transaction."""
+    """Read the current input digests, then verify their bytes outside the transaction."""
     checkpoints = {item["checkpoint_id"] for item in arguments["initialization_inputs"]}
     if arguments["link_checkpoint_id"] is not None:
         checkpoints.add(arguments["link_checkpoint_id"])
@@ -326,18 +327,19 @@ def accept_start(database, db, *, request_id, arguments, prepared, observed_blob
     source_digest = database.publish_prepared_blob(db, prepared.source, observed_blobs)
     plan = arguments["plan"]
     launch_id = uuid4().hex
-    run_id = db.execute(
-        """INSERT INTO runs (plan, state, accepted_at, origin_run_id, link_kind, link_checkpoint_id,
+    run_id = allocate_ids(db, "runs")
+    db.execute(
+        """INSERT INTO runs (id, plan, state, accepted_at, origin_run_id, link_kind, link_checkpoint_id,
                             source_digest, launch_id, start_request_id)
-           VALUES (?, 'accepted', ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, 'accepted', ?, ?, ?, ?, ?, ?, ?)""",
         (
-            plan, now(), origin, arguments["link_kind"],
+            run_id, plan, now(), origin, arguments["link_kind"],
             arguments["link_checkpoint_id"], source_digest, launch_id, request_id,
         ),
-    ).lastrowid
+    )
     db.executemany(
-        "INSERT INTO stages (run_id, kind, state) VALUES (?, ?, 'pending')",
-        ((run_id, kind) for kind in _STAGES[plan]),
+        "INSERT INTO stages (run_id, kind, state) VALUES (?, ?, ?)",
+        ((run_id, kind, "pending") for kind in _STAGES[plan]),
     )
     db.executemany(
         "INSERT INTO components (run_id, name, role, class_name, settings) VALUES (?, ?, ?, ?, ?)",

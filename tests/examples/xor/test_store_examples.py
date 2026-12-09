@@ -18,7 +18,9 @@ import pytest
 
 from automl.dataset.catalog import json_bytes
 from automl.experiment import Store, load_start_config
+from automl.experiment.manager import shutdown
 from automl.experiment.state import decode_states
+from automl.paths import store_work_directory
 from examples.xor.components.model import ProductLogistic, TinyMLP
 
 
@@ -39,9 +41,12 @@ def store_project():
         shutil.copytree(PROJECT / "src/examples/xor", examples / "xor",
                         ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copyfile(PROJECT / "src/examples/__init__.py", examples / "__init__.py")
+        store_root = root / "original"
         try:
-            yield Store(root / "original"), project
+            yield Store(store_root), project
         finally:
+            shutdown(store_root)
+            shutil.rmtree(store_work_directory(store_root), ignore_errors=True)
             shutil.rmtree(work)
 
 

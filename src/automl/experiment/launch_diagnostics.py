@@ -1,7 +1,6 @@
 """Capture and retain exceptions raised by the writer before it starts a child."""
 
 import os
-import sqlite3
 import stat
 import sys
 import traceback
@@ -10,6 +9,7 @@ from datetime import UTC, datetime
 
 from .database import BlobPreparationNeeded, PreparedBlob, PreparedBlobChanged
 from .facts import record_log
+from .manager import DatabaseError, UnavailableError
 from .values import Error, digest_bytes, json_text, stored_json
 
 
@@ -166,10 +166,14 @@ class PreparedDiagnostic:
                 raise PrepareTraceback(self, stage_blob=True) from error
             except PreparedBlobChanged as error:
                 raise PrepareTraceback(self, stage_blob=False) from error
-            except (Error, OSError, sqlite3.DatabaseError) as error:
-                if not db.in_transaction:
-                    self._storage_failed(error)
-                    raise TracebackTransactionAborted() from error
+            except UnavailableError:
+                raise
+            except DatabaseError as error:
+                # A failed DuckDB statement can abort the transaction. Retry
+                # the diagnostic in a new transaction without its traceback.
+                self._storage_failed(error)
+                raise TracebackTransactionAborted() from error
+            except (Error, OSError) as error:
                 payload.update(traceback_status="storage_failed", traceback_error=_message(error))
             else:
                 payload.update(traceback_status="saved", traceback_digest=digest, traceback_log_id=log_id)

@@ -1,13 +1,12 @@
 import json
-import sqlite3
 import subprocess
 import sys
-from contextlib import closing
 from textwrap import dedent
 
 import pytest
 
 from automl.experiment import Store
+from automl.experiment.database import Database
 
 from .support import component, rejected, training
 
@@ -45,8 +44,8 @@ def _usage_positions(page):
     return [(row["process"], row["position"]) for row in page["usages"]]
 
 
-def _receipt_ids(path):
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+def _receipt_ids(directory):
+    with Database(directory, read_only=True).transaction() as db:
         return {row[0] for row in db.execute("SELECT request_id FROM requests")}
 
 
@@ -58,18 +57,17 @@ def test_usage_page_boundary_and_receipt_during_live_append(paging_project):
     workspace.entered("usages", run_id=run_id)
 
     query = {"record": "usages", "run_id": run_id, "limit": 2, "through": 1000}
-    path = workspace.directory / "store.sqlite"
-    before_reads = _receipt_ids(path)
+    before_reads = _receipt_ids(workspace.directory)
     command = [sys.executable, "-m", "automl", "--store", str(workspace.directory), "read",
                "--record", "usages", "--run-id", str(run_id), "--limit", "2", "--through", "1000"]
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, isolation_level=None)) as lock:
-        lock.execute("BEGIN IMMEDIATE")
+    with Database(workspace.directory).transaction(write=True) as writer:
+        writer.execute("UPDATE runs SET finished_at = finished_at WHERE id = ?", (run_id,))
         observed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=10)
     first = json.loads(observed.stdout)
     assert first == workspace.store.read(**query).payload
     assert _usage_positions(first) == [(2, 1), (0, 1)]
     assert first["page"] == {"through": 3, "next_after": 2}
-    assert _receipt_ids(path) == before_reads
+    assert _receipt_ids(workspace.directory) == before_reads
     assert workspace.store.read(request_id="history-page-1", **query).payload == first
 
     # The other run uses the same sample IDs and creates gaps in this run's order.
@@ -80,11 +78,11 @@ def test_usage_page_boundary_and_receipt_during_live_append(paging_project):
 
     reopened = Store(workspace.directory)
     remaining = {**query, "after": first["page"]["next_after"], "through": first["page"]["through"]}
-    receipts_before = _receipt_ids(path)
+    receipts_before = _receipt_ids(workspace.directory)
     second = reopened.read(request_id="history-page-2", **remaining).payload
     assert _usage_positions(second) == [(0, 2)]
     assert second["page"] == {"through": 3, "next_after": None}
-    assert _receipt_ids(path) == receipts_before | {"history-page-2"}
+    assert _receipt_ids(workspace.directory) == receipts_before | {"history-page-2"}
     replayed = subprocess.run([*command, "--request-id", "history-page-1"],
                               check=True, capture_output=True, text=True, timeout=10)
     assert json.loads(replayed.stdout) == first
@@ -99,7 +97,7 @@ def test_usage_page_boundary_and_receipt_during_live_append(paging_project):
     assert _usage_positions(prefix) == [(0, 1), (0, 2)]
     assert prefix["page"] == {"through": 2, "next_after": None}
 
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+    with Database(workspace.directory, read_only=True).transaction() as db:
         stored_pages = db.execute("SELECT result FROM requests WHERE operation='read' ORDER BY request_id")
         assert [json.loads(row[0]) for row in stored_pages] == [first, second]
 

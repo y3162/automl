@@ -2,7 +2,7 @@
 
 ## 子プロセス
 
-子プロセスは、設定 JSON を単一の引数として `Class(settings)` で全部品を名前の昇順に生成する。子からの記録、`read`、`link`、`evaluation_input`、`stop_requested` は `automl.runtime` に置き、要求行を作らない。`read` は呼び出し元の `read` と同じ対象と結果を、`request_id` 無しで書き手に尋ねる。`evaluation_input()` は評価段階のあいだだけ、段階に確定した評価入力の参照フィールドを返す。学習段階で呼べば `invalid_request` である。`stop_requested()` は、子が書き手から停止通知を受けたあとは `True`、受け取るまでは `False` を返す。停止を確認した手順は、必要な記録を確定してから `automl.runtime.Interrupted` で中断を知らせる。
+子プロセスは、設定 JSON を単一の引数として `Class(settings)` で全部品を名前の昇順に生成する。子からの記録、`read`、`link`、`evaluation_input`、`stop_requested` は `automl.runtime` に置き、要求行を作らない。`read` は呼び出し元の `read` と同じ対象と結果を、`request_id` 無しで書き手に尋ねる。書き手は、Store の管理プロセスを通じて子の読み取りと記録を処理する。`evaluation_input()` は評価段階のあいだだけ、段階に確定した評価入力の参照フィールドを返す。学習段階で呼べば `invalid_request` である。`stop_requested()` は、子が書き手から停止通知を受けたあとは `True`、受け取るまでは `False` を返す。停止を確認した手順は、必要な記録を確定してから `automl.runtime.Interrupted` で中断を知らせる。
 
 同じキーと内容の再送では、保持中のバイト列がある場合に照合した上で同じ結果を返す。保持中の実体が欠損または破損していれば `invalid_store` を返す。状態を正規に削除した保存点は保存時のダイジェストで照合し、状態を再作成せず同じ ID を返す。違う内容は `invalid_request` である。
 
@@ -11,6 +11,8 @@
 外部素材の読み取りに使う `external_corpus(corpus_id)` は、その実行で受理した相対パスを実行領域に結び付けた `Path` を返す。未宣言の ID は `invalid_request` になる。版を再利用する場合も、外部素材を読む部品はこの呼び出しで取得したパスを用いる。呼び出し自体で使用記録は増えない。素材が期待した版と一致するかはデータ部品が検査する。 [外部データと固定ソース](../20_basic_design/06_execution_and_replay.md#パス外部データソース)
 
 ### 事実の記録
+
+記録 API の成功は、その操作に含まれる全行と必要な実体への参照が確定したことを示す。版の登録では、版、入力、サンプルの行を一つのトランザクションで確定する。使用記録の確定後も、保存点に対応する範囲は `record_checkpoint` に渡した包含終端で決まる。[保存点と使用](04_checkpoint_management.md#保存点と使用)
 
 `register_version(component_name, version)` の `version` は、版の一件から `commit_order`、`run_id`、`component_name` を除いた内容である。`component_name` はその実行の `data` 部品であり、書き手が登録元として版の行に記録する。バイト版のサンプルは `digest` の位置に `content` のバイト列を持ち、書き手が SHA-256 を計算して保存する。`record_usage` の `conditions` の省略は `{}` である。
 

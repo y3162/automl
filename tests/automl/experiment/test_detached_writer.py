@@ -13,6 +13,7 @@ import pytest
 from automl.experiment import Error, Store
 from automl.experiment import lifecycle, source
 from automl.experiment.database import Database
+from automl.experiment.manager import shutdown
 from automl.paths import store_work_directory
 
 
@@ -67,6 +68,9 @@ def job(tmp_path):
             yield database, store, {"project_root": project, "plan": "train", "components": components}
         finally:
             work = store_work_directory(directory)
+            for marker in work.glob("runs/*/*/writer.json"):
+                _wait_for_release(marker, timeout=30)
+            shutdown(directory)
             if work.exists():
                 shutil.rmtree(work)
 
@@ -78,8 +82,8 @@ def _log(store, run_id, name):
     return result.blobs[result.payload["digest"]]
 
 
-def _wait_for_release(file):
-    deadline = time.monotonic() + 10
+def _wait_for_release(file, *, timeout=10):
+    deadline = time.monotonic() + timeout
     with file.open("r+b") as handle:
         while True:
             try:
@@ -87,7 +91,7 @@ def _wait_for_release(file):
                 return
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    pytest.fail("The rolled-back writer still owns its liveness lock.")
+                    pytest.fail(f"The writer still owns its liveness lock at {file}.")
                 time.sleep(0.02)
 
 
@@ -113,7 +117,7 @@ def test_rollback_after_writer_readiness_allows_same_request_and_run_id(job, mon
     monkeypatch.setattr(lifecycle, "launch_writer", real_launch)
     run_id = store.start(request_id=request_id, **settings).payload["run_id"]
     assert run_id == 1
-    assert store.wait(run_id=run_id, request_id="wait", timeout=10).payload["state"] == "succeeded"
+    assert store.wait(run_id=run_id, request_id="wait", timeout=30).payload["state"] == "succeeded"
     assert store.start(request_id=request_id, **settings).payload == {"run_id": run_id}
     with database.transaction() as db:
         launch_id = db.execute("SELECT launch_id FROM runs WHERE id = ?", (run_id,)).fetchone()[0]
@@ -237,13 +241,13 @@ def test_writer_startup_failure_respects_acceptance_boundary(job, readiness, mon
 
 _LAUNCH_DIAGNOSTIC_FAULT = r"""
 import os
-import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 import sys
 import time
 from automl.experiment import writer
 from automl.experiment.database import Database
+from automl.experiment.manager import DatabaseError
 
 fault, store, run_id, launch_id, ready = sys.argv[1:]
 run_id = int(run_id)
@@ -280,11 +284,11 @@ def publish_traceback(self, db, prepared, observed):
     if prepared.digest == traceback_digest:
         if fault == "publish":
             raise OSError("traceback publication fault")
-        if fault == "sqlite":
-            raise sqlite3.OperationalError("traceback SQLite fault")
+        if fault == "database":
+            raise DatabaseError("traceback database fault")
         if fault == "rollback":
             db.rollback()
-            raise sqlite3.OperationalError("traceback rollback fault")
+            raise DatabaseError("traceback rollback fault")
     return publish(self, db, prepared, observed)
 
 def broken_capture(*args):
@@ -317,8 +321,8 @@ def _start_fault(job, monkeypatch, fault, request_id="start-fault"):
     monkeypatch.setattr(source, "process_command", command)
     accepted = store.start(request_id=request_id, **settings).payload
     run_id = accepted["run_id"]
-    workspace, = lifecycle.run_directory(database.root, run_id).iterdir()
-    return run_id, workspace
+    target = Store(database.root, read_only=True).read(record="run_control", run_id=run_id).payload["target"]
+    return run_id, lifecycle.launch_workspace(database.root, run_id, target["launch_id"])
 
 
 def _check_diagnosis(reader, run_id, workspace, status):
@@ -352,7 +356,7 @@ def _check_diagnosis(reader, run_id, workspace, status):
     ("capture", "capture_failed"),
     ("stage", "storage_failed"),
     ("publish", "storage_failed"),
-    ("sqlite", "storage_failed"),
+    ("database", "storage_failed"),
     ("rollback", "storage_failed"),
 ])
 def test_diagnostic_error_keeps_original_launch_failure(job, monkeypatch, fault, status):
@@ -362,7 +366,8 @@ def test_diagnostic_error_keeps_original_launch_failure(job, monkeypatch, fault,
     assert reader.wait(run_id=run_id, timeout=15).payload["state"] == "failed"
     diagnostic = _check_diagnosis(reader, run_id, workspace, status)
     error = {
-        "capture": "capture", "stage": "staging", "publish": "publication", "sqlite": "SQLite", "rollback": "rollback",
+        "capture": "capture", "stage": "staging", "publish": "publication",
+        "database": "database", "rollback": "rollback",
     }[fault]
     assert diagnostic["traceback_error"] == f"traceback {error} fault"
     assert [row["name"] for row in reader.read(record="logs", run_id=run_id).payload["logs"]] == ["stdout", "stderr"]

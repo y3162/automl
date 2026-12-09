@@ -15,6 +15,8 @@ import pytest
 import yaml
 
 from automl.experiment import Error, Store, load_start_config
+from automl.experiment.database import Database
+from automl.experiment.manager import shutdown
 from automl.experiment.state import decode_states
 from examples.mnist.gan.model import Discriminator, Generator
 from examples.mnist.prepare import CORPUS_PATH, deployed_files, setup_data
@@ -547,7 +549,7 @@ class ExtremePixels(StoreFlattenImages):
     assert measured["aggregates"] == measured["evaluation_blobs"] == []
 
 
-def test_copy_and_reevaluate_mnist_with_the_recorded_external_version(mnist_store, mnist_project, tmp_path):
+def test_copy_and_reevaluate_mnist_with_the_recorded_external_version(mnist_store, mnist_project, tmp_path, request):
     (mnist_project / ".env").write_text("MNIST_TEST_IMAGES=/machine/private/path\n")
     args = _configuration(mnist_project, "classifier/train.yaml", trainer={"epochs": 1, "limit": 4, "batch_size": 2},
                           validation={"limit": 3}, evaluator={"limit": 5})
@@ -564,8 +566,11 @@ def test_copy_and_reevaluate_mnist_with_the_recorded_external_version(mnist_stor
     original_root = mnist_project / "data/mock/store"
     copied_root = clone / "data/mock/store"
     copied_root.mkdir(parents=True)
-    shutil.copyfile(original_root / "store.sqlite", copied_root / "store.sqlite")
+    original = Database(original_root)
+    original.quiesce()
+    shutil.copyfile(original.path, copied_root / original.path.name)
     shutil.copytree(original_root / "blobs", copied_root / "blobs")
+    request.addfinalizer(lambda: shutdown(copied_root))
     restored = Store(copied_root)
     assert _read(restored, "run", run_id=run) == result.payload
 

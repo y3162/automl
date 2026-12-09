@@ -59,6 +59,12 @@ def _parser() -> _Parser:
         _shared_options(sub)
         return sub
 
+    migrate = subparsers.add_parser("migrate-sqlite", help="Convert a stopped SQLite Store to a new directory.")
+    migrate.add_argument("--source", type=Path, required=True)
+    migrate.add_argument("--destination", type=Path, required=True)
+    quiesce = subparsers.add_parser("quiesce", help="Flush and close a stopped Store for a cold backup.")
+    quiesce.add_argument("--store", metavar="DIR")
+
     start = command("start", "Start training or evaluation.")
     start.add_argument("--config", metavar="YAML", type=Path, help="read start fields from a YAML file")
     for field, convert in _START_OPTIONS.items():
@@ -144,6 +150,23 @@ def _export_blobs(directory: Path, blobs: Mapping[str, bytes | None]) -> None:
 def _run(arguments: argparse.Namespace) -> None:
     fields = vars(arguments).copy()
     operation = fields.pop("operation").replace("-", "_")
+    if operation in {"migrate_sqlite", "quiesce"}:
+        allowed = {"source", "destination"} if operation == "migrate_sqlite" else {"store"}
+        if fields.keys() - allowed:
+            raise Error("invalid_request", "Unexpected options for Store maintenance.")
+        if operation == "migrate_sqlite":
+            from .experiment.migration import migrate_sqlite_store
+            report = migrate_sqlite_store(fields["source"], fields["destination"])
+        else:
+            from .experiment.database import Database
+            database = Database(fields.get("store", "data/store"))
+            database.quiesce()
+            report = {"store": str(database.root), "quiesced": True}
+        try:
+            _print_json(report, sys.stdout)
+        except OSError as error:
+            raise Error("output_error", f"Cannot write maintenance result ({error}).", result=report) from error
+        return
     store_dir = fields.pop("store", "data/store")
     read_only = fields.pop("read_only", False)
     blob_dir = fields.pop("blob_dir", None)

@@ -19,5 +19,7 @@ automl --help
 
 ## 関連資料
 
+- [Store のバックアップと SQLite Store からの移行](docs/90_operations_and_maintenance/01_data_and_backup.md)
+- [Store の容量・書き込み・履歴取得の測定結果](docs/90_operations_and_maintenance/duckdb_benchmark.md)
 - [外部データの準備とテスト](docs/90_operations_and_maintenance/02_make_and_scripts.md)
 - [実験基盤の仕様](docs/10_requirements/00_project_requirements.md)

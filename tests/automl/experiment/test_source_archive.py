@@ -89,7 +89,7 @@ def test_source_excludes_links_environment_history_store_and_non_files(tmp_path)
     project = tmp_path / "project"
     source = _file(project, "src/component.py", b"answer = 42")
     excluded = (
-        ".env", "src/.env", "data/store/store.sqlite",
+        ".env", "src/.env", "data/store/store.duckdb",
         "src/__pycache__/component.pyc", "src/.git/HEAD",
         "src/environment/pyvenv.cfg", "src/environment/executable",
         ".venvs/active/file.py", ".git/history", "recipes/.env",
@@ -98,7 +98,7 @@ def test_source_excludes_links_environment_history_store_and_non_files(tmp_path)
     for name in excluded:
         _file(project, name, b"outside the source snapshot")
     store = project / "src" / "store"
-    _file(store, "store.sqlite", b"store")
+    _file(store, "store.duckdb", b"store")
     _file(store_work_directory(store), "private/project/writer-state", b"work")
     (project / "src" / "link.py").symlink_to(source)
     (project / "src" / "linked_dir").symlink_to(project / "data", target_is_directory=True)

@@ -1,5 +1,4 @@
 import errno
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
 
@@ -7,6 +6,7 @@ import pytest
 
 from automl.experiment import Error, Store
 from automl.experiment import database as storage
+from automl.experiment.manager import DatabaseError
 
 from .support import component, evaluator, training
 
@@ -177,7 +177,8 @@ def test_preparing_prediction_bytes_does_not_block_writes(workspace, monkeypatch
      ("unreadable", "acceptance_unknown", "unknown")],
 )
 def test_first_publication_reports_acceptance_and_replays_once(workspace, monkeypatch, boundary, code, acceptance):
-    path = workspace.directory / "store.sqlite"
+    database = storage.Database(workspace.directory)
+    path = database.path
     real_sync, real_connect = storage.sync_path, storage.Database._connect
     failure_injected = False
 
@@ -195,7 +196,7 @@ def test_first_publication_reports_acceptance_and_replays_once(workspace, monkey
 
     def connect(database, target, *, write, **options):
         if failure_injected and boundary == "unreadable" and target == path and not write:
-            raise sqlite3.OperationalError("injected verification error")
+            raise DatabaseError("injected verification error")
         return real_connect(database, target, write=write, **options)
 
     with monkeypatch.context() as faults:
@@ -232,6 +233,7 @@ def test_first_publication_reports_acceptance_and_replays_once(workspace, monkey
     corrected = {"components": training({"state": "corrected"})} if boundary.startswith("before") else {}
     run_id = workspace.start(request_id="first", **corrected)
     assert run_id == 1
+    assert not database._bootstrap_marker.exists()
     workspace.wait(run_id)
     assert [run["run_id"] for run in independent.read(record="runs").payload["runs"]] == [run_id]
     assert independent.read(record="checkpoints", run_id=run_id).payload["checkpoints"][0]["ordinal"] == 1

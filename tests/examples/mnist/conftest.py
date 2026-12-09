@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from automl.experiment import Experiment, Store
+from automl.experiment.manager import shutdown
 
 
 @pytest.fixture
@@ -20,4 +21,8 @@ def mnist_store(mnist_project):
     shutil.copytree(repo / "src/examples/mnist", mnist_project / "src/examples/mnist")
     shutil.copyfile(repo / "src/examples/__init__.py", mnist_project / "src/examples/__init__.py")
     shutil.copytree(repo / "configs/examples/mnist", mnist_project / "configs/examples/mnist")
-    return Store(mnist_project / "data/mock/store")
+    root = mnist_project / "data/mock/store"
+    try:
+        yield Store(root)
+    finally:
+        shutdown(root)

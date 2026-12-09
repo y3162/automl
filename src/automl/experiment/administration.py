@@ -9,6 +9,7 @@ from automl.paths import store_path_digest
 
 from . import lifecycle
 from .database import RUN_CONTROL_VERSION, enable_run_control
+from .db_result import allocate_ids
 from .measurement import require_checkpoint
 from .operations import status_payload
 from .values import (
@@ -150,10 +151,11 @@ def _execution_protections(db, run_id):
         SELECT input_checkpoint_id, 'evaluation_stage' FROM stages
           WHERE run_id = ? AND input_checkpoint_id IS NOT NULL
         UNION
-        SELECT json_extract(arguments, '$.evaluation_input.input_checkpoint_id'), 'accepted_evaluation'
+        SELECT CAST(json_extract_string(arguments, '$.evaluation_input.input_checkpoint_id') AS BIGINT),
+               'accepted_evaluation'
           FROM runs JOIN requests ON runs.start_request_id = requests.request_id
           WHERE runs.id = ? AND operation = 'start'
-            AND json_extract(arguments, '$.evaluation_input.input_checkpoint_id') IS NOT NULL
+            AND json_extract_string(arguments, '$.evaluation_input.input_checkpoint_id') IS NOT NULL
         ORDER BY checkpoint_id, reason
         """,
         (run_id,) * 5,
@@ -268,7 +270,7 @@ def history(db, run_id, arguments):
             """SELECT id, result FROM run_control_operations
                JOIN requests USING (request_id) WHERE run_id=? AND id>? AND id<=?
                ORDER BY id LIMIT ?""",
-            (run_id, arguments.get("after", 0), head, arguments.get("limit", -1)),
+            (run_id, arguments.get("after", 0), head, arguments.get("limit")),
         ).fetchall()
         results = [stored_json(row["result"], "run control result") for row in rows]
         if rows and rows[-1]["id"] < head:
@@ -361,10 +363,11 @@ def apply(database, db, request_id, operation, arguments, *, reconcile, observed
 
     activation = _check_activation(db, run, operation, arguments)
     enable_run_control(db)
-    operation_id = db.execute(
-        "INSERT INTO run_control_operations (run_id, request_id, operation) VALUES (?, ?, ?)",
-        (run_id, request_id, operation),
-    ).lastrowid
+    operation_id = allocate_ids(db, "run_control_operations")
+    db.execute(
+        "INSERT INTO run_control_operations (id, run_id, request_id, operation) VALUES (?, ?, ?, ?)",
+        (operation_id, run_id, request_id, operation),
+    )
 
     if operation == "recover_run":
         if arguments["retain_input_protections"]:

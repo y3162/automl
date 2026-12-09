@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from automl.experiment import Store, load_start_config
+from automl.experiment.manager import shutdown
 from automl.experiment.state import decode_states
 from automl.paths import store_work_directory
 
@@ -119,6 +120,7 @@ def experiment(dns_fixture, recipe_manifest, tmp_path, monkeypatch, request):
         try:
             yield store, train, evaluate, ids["valid"][:2]
         finally:
+            shutdown(owned)
             shutil.rmtree(store_work_directory(owned), ignore_errors=True)
 
 

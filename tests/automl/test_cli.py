@@ -2,10 +2,8 @@ import hashlib
 import io
 import json
 import shutil
-import sqlite3
 import subprocess
 import sys
-from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
@@ -15,6 +13,8 @@ import yaml
 
 from automl import cli
 from automl.experiment import Error, Result
+from automl.experiment.database import Database
+from automl.experiment.manager import shutdown
 from automl.paths import store_work_directory
 
 
@@ -257,6 +257,7 @@ class Evaluator(Plain):
         try:
             yield project, ["--store", directory]
         finally:
+            shutdown(directory)
             shutil.rmtree(store_work_directory(directory), ignore_errors=True)
 
 
@@ -312,8 +313,8 @@ def test_yaml_and_json_start_share_the_same_receipt_and_failed_runs_keep_state(p
     assert (code, error, record["state_digest"]) == (0, None, digest)
     assert (blob_dir / digest).read_bytes() == b"training state"
 
-    with closing(sqlite3.connect(Path(store[1]) / "store.sqlite")) as connection:
-        rows = connection.execute("SELECT request_id, arguments FROM requests ORDER BY rowid")
+    with Database(store[1], read_only=True).transaction() as connection:
+        rows = connection.execute("SELECT request_id, arguments FROM requests")
         receipts = {request_id: json.loads(arguments) for request_id, arguments in rows}
     assert set(receipts) == {"train", "await", "read-state"}
     assert "config" not in receipts["train"] and "project_root" not in receipts["train"]
@@ -343,7 +344,7 @@ def test_prediction_path_is_relative_to_cwd_and_receipt_has_digest(project, caps
                                  "--sample-id", "001", "--request-id", "read-prediction", "--blob-dir", str(blob_dir))
     assert (code, error, sample["digest"]) == (0, None, digest)
     assert (blob_dir / digest).read_bytes() == data
-    with closing(sqlite3.connect(Path(store[1]) / "store.sqlite")) as connection:
+    with Database(store[1], read_only=True).transaction() as connection:
         arguments, = connection.execute("SELECT arguments FROM requests WHERE request_id='predict'").fetchone()
     assert json.loads(arguments)["prediction"] == {
         "component_name": "data", "version_id": "pred", "sample_id": "001", "split": "test", "digest": digest,

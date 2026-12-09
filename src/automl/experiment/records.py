@@ -134,15 +134,23 @@ def _select(conn, table, selectors, *, columns="*", order=None, key=None,
             after=None, through=None, limit=None):
     # SQL identifiers and order expressions come exclusively from the record definitions.
     id_name = _ID_NAMES.get(table)
+    source = table
+    parameters = []
+    if table in {"samples", "sample_inputs"} and "sample_id" in selectors:
+        # DuckDB's ART scan applies to one indexed predicate. Keep the
+        # version and ordering bounds outside this unbounded sample lookup.
+        selectors = dict(selectors)
+        parameters.append(selectors.pop("sample_id"))
+        source = f"(SELECT * FROM {table} WHERE sample_id = ? OFFSET 0) AS by_sample"
     terms = [f"{'id' if key == id_name else key} = ?" for key in selectors]
-    parameters = list(selectors.values())
+    parameters.extend(selectors.values())
     if after is not None:
         terms.append(f"{key} > ?")
         parameters.append(after)
     if through is not None:
         terms.append(f"{key} <= ?")
         parameters.append(through)
-    query = f"SELECT {columns} FROM {table}"
+    query = f"SELECT {columns} FROM {source}"
     if terms:
         query += " WHERE " + " AND ".join(terms)
     if order is not None:
@@ -224,7 +232,7 @@ def _list_payload(conn, record, selectors, arguments):
     if "limit" not in arguments:
         return {record: _many(conn, record, selectors, key)}
 
-    # The head and the page belong to the same SQLite snapshot. Resolve the
+    # The head and the page belong to the same transaction snapshot. Resolve the
     # greatest selected key below the ceiling, since allocations can have gaps.
     head = _select(conn, record, selectors, columns=key, key=key, order=f"{key} DESC",
                    through=arguments["through"], limit=1).fetchone()

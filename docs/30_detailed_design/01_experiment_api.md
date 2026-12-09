@@ -2,7 +2,9 @@
 
 ## 公開 API
 
-Python の入口は `automl.experiment.Store(store_dir, *, read_only=False)` である。`store_dir` は `store.sqlite` と `blobs/` があるディレクトリである。書き込み可能な `Store` では `start`、`status`、`wait`、`stop`、`read`、`judge`、`delete_checkpoint_state`、`recover_run`、`protect_checkpoints`、`release_protection` を使える。`read` は `request_id` を省略すると SQLite の読み取り接続を使い、指定すると応答を要求 ID に対応付けて保存する。ほかの操作では `request_id` は必須である。`read_only=True` では、SQLite の読み取り接続で `status`、`wait`、`read` を使える。この場合は `request_id` を指定しても受領記録を作らない。`start` だけが `project_root` を受け、ソースの採取と `data/` の解決に使う。`project_root` を省略した Python の呼び出しはカレントディレクトリを使う。CLI のプロジェクトルートはカレントディレクトリ、store は `--store` で、省略時は `data/store` である。正本の SQLite が未公開の Store は `start` または `judge` の初回受理で公開できる。ほかの操作は `not_found` となる。
+Python の入口は `automl.experiment.Store(store_dir, *, read_only=False)` である。`store_dir` は `store.duckdb` と `blobs/` があるディレクトリである。どの操作も、保存場所ごとの管理プロセスを通じて DB にアクセスする。書き込み可能な `Store` では `start`、`status`、`wait`、`stop`、`read`、`judge`、`delete_checkpoint_state`、`recover_run`、`protect_checkpoints`、`release_protection` を使える。`read` は `request_id` を省略すると受領記録を追加せず、指定すると応答を要求 ID に対応付けて保存する。ほかの操作では `request_id` は必須である。`read_only=True` では `status`、`wait`、`read` を使え、`request_id` を指定しても受領記録を作らない。
+
+`start` だけが `project_root` を受け、ソースの採取と `data/` の解決に使う。`project_root` を省略した Python の呼び出しはカレントディレクトリを使う。CLI のプロジェクトルートはカレントディレクトリ、Store は `--store` で、省略時は `data/store` である。DB が未公開の新規 Store は `start` または `judge` の初回受理で公開できる。ほかの操作は `not_found` となる。
 
 各メソッドはフィールドをキーワード引数で受け、CLI の長いオプション名はキーのアンダースコアをハイフンにしたものである。CLI で個別に渡す配列とオブジェクトは JSON とする。保存する引数では、その操作のキーが過不足なく揃うよう、省略された関係を `null`、省略された配列を `[]` で補う。`components` は名前の昇順、`initialization_inputs` は `component_name` の次に `checkpoint_id` の昇順、`external_corpora` は `corpus_id` の昇順、`evidence` は `kind` の次に `target_id` の昇順に並べる。基盤が決めるオブジェクトは、ここに挙げるキーだけを受け付ける。設定、測定値、レシピ、照合基準、再現条件などの渡された JSON は、中のキーを制限しない。
 
@@ -26,7 +28,7 @@ CLI は個別フィールドと同じ構成の YAML を `--config` で受けら�
 
 `status` と `stop` の引数は `run_id` だけである。`status` の結果は `run_id`、`state`、`finished_at`、`stop_request_id`、`stages` である。管理復旧を確定した実行では `recovery_request_id` を返す。段階は `kind`、`state` と、記録されていれば `reason` を持ち、`train`、`evaluate`、それ以外の符号順に並べる。
 
-`wait` の引数は `run_id` と `timeout` である。`timeout` は非負の有限の秒数で、省略または `null` は終端まで待つ。0 は SQLite のロックを待たずに一回の観測を試みる。`wait` は期限までに得た最新の状態と段階を `status` と同じフィールドで返し、UTC の `observed_at` と真偽値の `deadline_reached` を加える。終端を観測した場合は `deadline_reached` が `false` になる。期限に達した場合、および 0 で終端を観測できなかった場合は `true` になる。まったく観測できなかった場合は `run_id` と `deadline_reached` 以外のフィールドを `null` にする。書き込み可能な `wait` は選んだ応答を一件の受領に保存する。 [観測と受領の順序](03_execution_state_and_processes.md#状態)
+`wait` の引数は `run_id` と `timeout` である。`timeout` は非負の有限の秒数で、省略または `null` は終端まで待つ。0 は競合するロックを待たずに一回の観測を試みる。`wait` は期限までに得た最新の状態と段階を `status` と同じフィールドで返し、UTC の `observed_at` と真偽値の `deadline_reached` を加える。終端を観測した場合は `deadline_reached` が `false` になる。期限に達した場合、および 0 で終端を観測できなかった場合は `true` になる。まったく観測できなかった場合は `run_id` と `deadline_reached` 以外のフィールドを `null` にする。書き込み可能な `wait` は選んだ応答を一件の受領に保存する。 [観測と受領の順序](03_execution_state_and_processes.md#状態)
 
 `judge` の引数は `body`、`corrects_id`、`evidence` である。`evidence` の要素は `kind` と `target_id` を持つ。`delete_checkpoint_state` の引数は `checkpoint_id` だけである。`start`、`stop` の結果は `run_id`、`judge` の結果は `judgment_id`、`delete_checkpoint_state` の結果は `checkpoint_id` だけである。削除済みの保存点への新しい要求も受け付け、行は変えない。存在しない保存点は `not_found` である。すでに終端している実行への `stop` も受け付けるが、状態も `stop_request_id` も変えない。二度目以降の `stop` も要求行は残し、実行の列が指すのは最初の停止要求のままである。
 
@@ -36,7 +38,7 @@ CLI は個別フィールドと同じ構成の YAML を `--config` で受けら�
 
 生存記録の喪失で終端を確定できないときは、書き込み権限を持つ運用者が対象の起動を照合し、復旧と保護の要否を決める。次の取得では `request_id` を省略すると、読んだ時点の結果を取得できる。
 
-`read(record="run_control", run_id=実行ID)` は、Store の場所と SQLite ファイル、実行と起動、現在の状態と保護に結び付いた `target` を返す。同じ場所を指すシンボリックリンクから同じ対象を取得できる。移設・複製した先やファイルを交換した後は、操作する先で新たに `target` を読む。ここでの `target` は、そのホストから見えるファイルのデバイス番号と inode に基づく。
+`read(record="run_control", run_id=実行ID)` は、Store の場所と DuckDB ファイル、実行と起動、現在の状態と保護に結び付いた `target` を返す。同じ場所を指すシンボリックリンクから同じ対象を取得できる。移設・複製した先やファイルを交換した後は、操作する先で新たに `target` を読む。ここでの `target` は、そのホストから見えるファイルのデバイス番号と inode に基づく。
 
 結果の `liveness` は、照合したロックの `locked`、`released`、または記録が欠けた場合などの `unavailable` を示す。ロックは通常の回収中にも保持される。PID は記録の値であり、端末からの独立した観測を `evidence` に記録できる。`continuation` は続きの占有を示す。`checkpoint_protections` は、利用中の実行による保護の理由と、管理操作による保護を設定した要求 ID を、保存点ごとに返す。
 
@@ -72,7 +74,7 @@ automl read --record checkpoint --checkpoint-id 1 --blob-dir data/work/export
 automl read --record usages --run-id 1 --process 0 --through 1000 --limit 100
 ```
 
-読み取る記録と識別子の対応は履歴の参照を参照する。 [記録の指定](10_evaluation_history_api.md)
+履歴の種類ごとの識別子は記録の指定を参照する。CLI の `migrate-sqlite` と `quiesce` はオフラインの変換とバックアップの準備に使う。 [記録の指定](10_evaluation_history_api.md)・[SQLite Store からの移行](../90_operations_and_maintenance/01_data_and_backup.md#sqlite-store-からの移行)・[バックアップ](../90_operations_and_maintenance/01_data_and_backup.md#バックアップ)
 
 ### CLI の出力障害
 
@@ -82,7 +84,7 @@ automl read --record usages --run-id 1 --process 0 --through 1000 --limit 100
 
 ## 受理状況と障害
 
-`start` の要求確認と準備に失敗した場合や、受領を保存するトランザクションの確定・初回公開で障害が起きた場合は、別の接続で要求 ID、操作、正準化した引数を照合する。`Error` は `code` と `detail` を持ち、受理状況を報告するときは `acceptance`、`operation`、`request_id` も返す。
+`start` の要求確認と準備に失敗した場合や、受領を保存するトランザクションの確定・初回公開で障害が起きた場合は、別のトランザクションで要求 ID、操作、正準化した引数を照合する。`Error` は `code` と `detail` を持ち、受理状況を報告するときは `acceptance`、`operation`、`request_id` も返す。
 
 | `acceptance` | 確認できたこと |
 |---|---|
@@ -90,7 +92,7 @@ automl read --record usages --run-id 1 --process 0 --through 1000 --limit 100
 | `accepted` | 対応する受領が確定している。`result` に保存済みの応答を添える。確定・同期障害の符号は `durability_error`、開始準備や終端ログ準備の後片付けの障害は `preparation_cleanup_error` となる |
 | `unknown` | 受領の有無を照合できない。符号は `acceptance_unknown` となる |
 
-受理済みまたは確認不能の場合は、同じ要求 ID と同じ引数で再送できる。受領が存在すれば保存済みの応答を使い、`start` はその実行を重複して起動しない。受領の再送は正本の SQLite ファイルとディレクトリを同期してから成功を返す。同期が失敗した場合は、受理済みの応答を添えた `durability_error` を返す。
+受理済みまたは確認不能の場合は、同じ要求 ID と同じ引数で再送できる。受領が存在すれば保存済みの応答を使い、`start` はその実行を重複して起動しない。受領の再送では、最初の公開に必要なファイルとディレクトリの同期も確認してから成功を返す。同期が失敗した場合は、受理済みの応答を添えた `durability_error` を返す。
 
 ### 拒否の符号
 
@@ -108,6 +110,6 @@ automl read --record usages --run-id 1 --process 0 --through 1000 --limit 100
 | `legacy_writer_unconfirmed` | 版の切り替えのため、照合不能な別起動について外部の停止・隔離の確認が必要である |
 | `invalid_config` | 計画と部品の設定が解決できない |
 | `invalid_store` | 有効な blob 参照の実体が欠けているか、内容がダイジェストと一致しないなど、store が不正である |
-| `unsupported_store` | SQLite のスキーマ版が、この読み手の知っている版でない |
+| `unsupported_store` | Store の DB 形式またはスキーマ版に対応していない |
 
 受付前の拒否は実行を作らない。

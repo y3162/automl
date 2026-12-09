@@ -6,7 +6,7 @@
 
 | 担当 | 決めること、維持すること |
 | --- | --- |
-| 共通基盤 | 要求の受理と再送、記録の識別子と参照、観測した状態、復旧の判断と操作履歴、保存点の占有と削除保護、不要になった実体の回収。正規化した保存場所ごとに Store の実行管理を独立させる。 |
+| 共通基盤 | 要求の受理と再送、記録の識別子と参照、観測した状態、復旧の判断と操作履歴、保存点の占有と削除保護、不要になった実体の回収。正規化した保存場所ごとに Store の実行管理を独立させ、構造化記録の読み書きを一つの管理プロセスに集約する。 |
 | 手法 | 選ばれた条件での計算、入力と結果の妥当性、必要な状態の保存・復元、検証や評価の進め方。実効条件と結果を判断に必要な粒度で残す。 |
 | 実行環境 | コーパスと実行に使う依存の配置、準備と再構築、稼働中の生存確認に必要な記録の維持。準備後は、異なる機械でも同じ論理コーパス ID とプロジェクト相対パスで実験を指定できるようにする。 |
 | 呼び出し元 | 実験の目的、比較可能性、評価手順、引き継ぐ状態と変更する条件、どの履歴から何を主張できるかの判断。比較条件と得られた根拠は、必要に応じて判断として追記できる。 |
@@ -20,10 +20,10 @@
 | 外部コーパス、固定ソースと再実行 | [外部データと固定ソース](../20_basic_design/06_execution_and_replay.md) |
 | 開始、状態、待機、停止、読み取り、判断、復旧、保護、状態の削除 | [Store の公開 API](../30_detailed_design/01_experiment_api.md) |
 | 設定と部品の役割 | [部品と開始設定](../30_detailed_design/02_configuration.md) |
-| 実行の書き手、子プロセスと状態遷移 | [起動・状態取得・停止](../30_detailed_design/03_execution_state_and_processes.md) |
+| Store の管理プロセス、実行ごとの書き手、子プロセスと状態遷移 | [起動・状態取得・停止](../30_detailed_design/03_execution_state_and_processes.md) |
 | 続きと初期化、使用範囲と削除保護 | [保存点の関係と使用範囲](../30_detailed_design/04_checkpoint_management.md) |
 | データ版、評価の登録元と再利用、履歴の範囲取得 | [データ版](../30_detailed_design/05_dataset.md)・[評価](../30_detailed_design/09_evaluator.md)・[記録の読み取り](../30_detailed_design/10_evaluation_history_api.md) |
-| スキーマと JSON の規則 | [store.sqlite の表定義](../30_detailed_design/11_store_schema.md) |
+| スキーマと JSON の規則 | [store.duckdb の表定義](../30_detailed_design/11_store_schema.md) |
 | 子が呼ぶ操作、学習手順と評価手順 | [ランタイム API](../30_detailed_design/12_runtime_api.md) |
 | 正本の仕様と保守、作業領域の再生成、外部データの移行 | [正本と作業領域の保守](../90_operations_and_maintenance/01_data_and_backup.md#正本と作業領域の保守)・[バックアップ](../90_operations_and_maintenance/01_data_and_backup.md#バックアップ) |
 

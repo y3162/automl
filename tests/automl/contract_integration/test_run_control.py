@@ -11,6 +11,8 @@ import pytest
 
 from automl.experiment import Error, Store
 from automl.experiment import public
+from automl.experiment.database import Database
+from automl.experiment.manager import shutdown
 
 from .support import process_is_live, rejected, training
 from .test_supervision import _instrument_writer
@@ -240,7 +242,7 @@ launch_diagnostics.prepare = lose_writer_before_commit
         workspace.store.delete_checkpoint_state(checkpoint_id=checkpoint, request_id="delete-input")
 
 
-def test_activation_and_replay_across_alias_and_copy(workspace, tmp_path, monkeypatch):
+def test_activation_and_replay_across_alias_and_copy(workspace, tmp_path, monkeypatch, request):
     store, reader = workspace.store, workspace.reader
     run_id = workspace.start()
     workspace.wait(run_id)
@@ -266,8 +268,11 @@ def test_activation_and_replay_across_alias_and_copy(workspace, tmp_path, monkey
     assert store.protect_checkpoints(**data).payload == pinned
     assert pinned["after"]["checkpoint_protections"][0]["operator_request_id"] == "pin"
 
+    database = Database(workspace.directory)
+    database.quiesce()
     copied_dir = tmp_path / "copied-store"
     shutil.copytree(workspace.directory, copied_dir)
+    request.addfinalizer(lambda: shutdown(copied_dir))
     copied = Store(copied_dir)
     # The logical history and held checkpoint travel with a supported copy.
     copied_state = _inspect(copied, run_id)
@@ -287,10 +292,10 @@ def test_activation_and_replay_across_alias_and_copy(workspace, tmp_path, monkey
         store.delete_checkpoint_state(checkpoint_id=checkpoint_id, request_id="delete-in-origin")
     assert reader.read(record="checkpoint", checkpoint_id=checkpoint_id).blobs
 
-    database_path = workspace.directory / "store.sqlite"
-    replacement = workspace.directory / "replacement.sqlite"
-    shutil.copyfile(database_path, replacement)
-    replacement.replace(database_path)
+    database.quiesce()
+    replacement = workspace.directory / "replacement.duckdb"
+    shutil.copyfile(database.path, replacement)
+    replacement.replace(database.path)
     replaced_state = _inspect(reader, run_id)
     assert replaced_state["target"]["store_id"] != original["target"]["store_id"]
     assert replaced_state["checkpoint_protections"] == pinned["after"]["checkpoint_protections"]

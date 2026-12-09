@@ -7,7 +7,7 @@ name = "automl"
 version = "0.1.0"
 description = "Local, reproducible machine learning experiments"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6,<7", "numpy>=1.26,<3", "duckdb>=1.4,<3", "soundfile>=0.13,<1"]
+dependencies = ["PyYAML>=6,<7", "numpy>=1.26,<3", "duckdb>=2.0.1,<3", "soundfile>=0.13,<1"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
@@ -29,5 +29,5 @@ addopts = "-p pytest_workspace -p no:cacheprovider"
 
 [tool.setuptools.package-data]
 "examples.xor" = ["samples.csv"]
-"automl.experiment" = ["schema.sql", "run_control_schema.sql"]
+"automl.experiment" = ["*.sql"]
 "methods.grad_match.tf_locoformer.v1" = ["LICENSE"]

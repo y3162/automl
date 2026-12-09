@@ -8,6 +8,8 @@ import pytest
 
 from automl.experiment import Error, Store
 from automl.experiment.database import Database
+from automl.experiment.db_result import allocate_ids
+from automl.experiment.manager import shutdown
 from automl.experiment.records import normalize_read
 from automl.experiment.values import digest_bytes, json_text
 from automl.paths import store_work_directory
@@ -26,6 +28,10 @@ def _insert(conn, table, **fields):
     columns = ", ".join(fields)
     marks = ", ".join("?" for _ in fields)
     return conn.execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(fields.values()))
+
+
+def _append(conn, table, **fields):
+    _insert(conn, table, commit_order=allocate_ids(conn, table), **fields)
 
 
 def _seed_run(conn, source):
@@ -58,19 +64,19 @@ def _seed_run(conn, source):
 
 
 def _seed_versions(conn, shared):
-    _insert(conn, "versions", version_id="z-bytes", run_id=1, component_name="data", kind="bytes")
+    _append(conn, "versions", version_id="z-bytes", run_id=1, component_name="data", kind="bytes")
     for sample_id, digest in [("zeta", shared), ("b", shared)]:
-        _insert(conn, "samples", version_id="z-bytes", sample_id=sample_id, split="test", digest=digest)
-    _insert(conn, "versions", version_id="a-recipe", run_id=1, component_name="data", kind="recipe",
+        _append(conn, "samples", version_id="z-bytes", sample_id=sample_id, split="test", digest=digest)
+    _append(conn, "versions", version_id="a-recipe", run_id=1, component_name="data", kind="recipe",
             recipe=json_text({"seed": 3, "rule": "synth"}), criteria="null")
     _insert(conn, "version_inputs", version_id="a-recipe", ordinal=5,
             kind="corpus", corpus_id="source", corpus_digest="0" * 64)
     _insert(conn, "version_inputs", version_id="a-recipe", ordinal=-3,
             kind="version", input_version_id="z-bytes")
     for sample_id in ("β", "z", "a"):
-        _insert(conn, "samples", version_id="a-recipe", sample_id=sample_id, split="test")
+        _append(conn, "samples", version_id="a-recipe", sample_id=sample_id, split="test")
     for ordinal, source_sample in [(5, "β"), (5, "a"), (-3, "b")]:
-        _insert(conn, "sample_inputs", version_id="a-recipe", sample_id="a",
+        _append(conn, "sample_inputs", version_id="a-recipe", sample_id="a",
                 input_ordinal=ordinal, external_sample_id=source_sample)
 
 
@@ -84,7 +90,7 @@ def _seed_checkpoints(conn, state, shared):
     for process in (2, 0):
         _insert(conn, "checkpoint_extents", checkpoint_id=1, process=process, end_position=1)
     for process, position in [(2, 1), (0, 1), (2, 2), (0, 2)]:
-        _insert(conn, "usages", run_id=1, process=process, position=position, version_id="a-recipe",
+        _append(conn, "usages", run_id=1, process=process, position=position, version_id="a-recipe",
                 sample_id="a", conditions=json_text({"position": position}))
 
 
@@ -98,18 +104,18 @@ def _seed_evaluations(conn, waveform):
         ("a-recipe", "z", "null"),
         ("a-recipe", "a", "42"),
     ]:
-        _insert(conn, "measurements", evaluation_id=1, version_id=version_id,
+        _append(conn, "measurements", evaluation_id=1, version_id=version_id,
                 sample_id=sample_id, value=value, evaluation_call_id=1)
     _insert(conn, "evaluations", id=2, run_id=1, ordinal=-2, input_kind="measurement",
             input_measurement_evaluation_id=1, input_measurement_version_id="z-bytes",
             input_measurement_sample_id="b")
     for ordinal in (11, -2):
-        _insert(conn, "aggregates", evaluation_id=1, ordinal=ordinal, value="null", evaluation_call_id=1)
+        _append(conn, "aggregates", evaluation_id=1, ordinal=ordinal, value="null", evaluation_call_id=1)
     for version_id, sample_id in [("z-bytes", "b"), ("a-recipe", "z"), ("a-recipe", "a")]:
-        _insert(conn, "aggregate_inputs", evaluation_id=1, ordinal=11, measurement_evaluation_id=1,
+        _append(conn, "aggregate_inputs", evaluation_id=1, ordinal=11, measurement_evaluation_id=1,
                 version_id=version_id, sample_id=sample_id)
     for name in ("β/audio", "a/audio"):
-        _insert(conn, "evaluation_blobs", evaluation_id=1, name=name, digest=waveform, evaluation_call_id=1)
+        _append(conn, "evaluation_blobs", evaluation_id=1, name=name, digest=waveform, evaluation_call_id=1)
     conn.execute("UPDATE stages SET input_kind='checkpoint', input_checkpoint_id=1 "
                  "WHERE run_id=1 AND kind='evaluate'")
 
@@ -147,6 +153,7 @@ def fact_store():
                 _seed_judgments(conn)
             yield database
         finally:
+            shutdown(database.root)
             rmtree(store_work_directory(database.root), ignore_errors=True)
 
 

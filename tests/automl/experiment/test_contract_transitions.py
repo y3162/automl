@@ -10,6 +10,8 @@ import pytest
 from automl import runtime
 from automl.experiment import transitions
 from automl.experiment.database import Database
+from automl.experiment.db_result import allocate_ids
+from automl.experiment.manager import shutdown
 from automl.experiment.measurement import checkpoint_input
 from automl.experiment.values import Error, Result, json_text
 from automl.paths import store_work_directory
@@ -21,13 +23,14 @@ def _create_run(db, plan, **relations):
         "INSERT INTO requests (request_id, operation, arguments, result) VALUES (?, 'start', ?, '{}')",
         (start_request_id, json_text({"prediction": None, "evaluation_input": None, "external_corpora": []})),
     )
-    run_id = db.execute(
-        """INSERT INTO runs (plan, state, source_digest, accepted_at, origin_run_id,
+    run_id = allocate_ids(db, "runs")
+    db.execute(
+        """INSERT INTO runs (id, plan, state, source_digest, accepted_at, origin_run_id,
                              link_kind, link_checkpoint_id, launch_id, start_request_id)
-           VALUES (?, 'running', ?, ?, ?, ?, ?, ?, ?)""",
-        (plan, "0" * 64, "2026-12-03T00:00:00Z", relations.get("origin_run_id"),
+           VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)""",
+        (run_id, plan, "0" * 64, "2026-12-03T00:00:00Z", relations.get("origin_run_id"),
          relations.get("link_kind"), relations.get("link_checkpoint_id"), uuid4().hex, start_request_id),
-    ).lastrowid
+    )
     db.execute("UPDATE requests SET result = ? WHERE request_id = ?", (json_text({"run_id": run_id}), start_request_id))
     stages = ["train", "evaluate"] if plan == "train_then_evaluate" else [plan]
     db.executemany(
@@ -57,6 +60,7 @@ def database():
                 pass
             yield database
         finally:
+            shutdown(database.root)
             if work.exists():
                 rmtree(work)
 
@@ -68,11 +72,13 @@ def _transition(database, run_id, operation, *, accepted_input=None, **kwargs):
 
 def _checkpoint(database, db, run_id):
     digest = database.put_blob(db, b"model state")
-    return db.execute(
-        """INSERT INTO checkpoints (run_id, ordinal, original_state_digest, state_digest)
-           VALUES (?, 1, ?, ?)""",
-        (run_id, digest, digest),
-    ).lastrowid
+    checkpoint_id = allocate_ids(db, "checkpoints")
+    db.execute(
+        """INSERT INTO checkpoints (id, run_id, ordinal, original_state_digest, state_digest)
+           VALUES (?, ?, 1, ?, ?)""",
+        (checkpoint_id, run_id, digest, digest),
+    )
+    return checkpoint_id
 
 
 def _stages(db, run_id):

@@ -2,9 +2,11 @@
 
 import time
 from contextlib import ExitStack
+from time import monotonic as transport_clock
 
 from . import acceptance, administration, lifecycle, operations, records
 from .database import Database, PublicationError, _is_busy
+from .manager import UnavailableError
 from .values import ACTIVE, TERMINAL, Error, Result, json_text, nonempty, stored_json
 
 
@@ -77,7 +79,7 @@ def _is_terminal(state):
 
 
 class Store:
-    """Operate on the store.sqlite and blobs/ in store_dir."""
+    """Operate on store.duckdb and blobs/ through the Store's local manager."""
 
     def __init__(self, store_dir, *, read_only=False):
         self._database = Database(store_dir, read_only=read_only)
@@ -90,9 +92,11 @@ class Store:
             nonempty(request_id, "request_id")
         return None if self.read_only else request_id
 
-    def _lookup_response(self, operation, request_id, encoded):
+    def _lookup_response(self, operation, request_id, encoded, *, settle_write=False):
         try:
-            with self._database.observe(recover=True) as conn:
+            # A lost COMMIT reply can leave the live owner finishing that commit.
+            # Acquire its writer slot before deciding that the receipt is absent.
+            with self._database.observe(recover=True, settle_write=settle_write) as conn:
                 previous = _replay(_receipt(conn, request_id), operation, encoded)
                 if previous is not None and operation in administration.NORMALIZE:
                     arguments = stored_json(encoded, "run control arguments")
@@ -115,7 +119,8 @@ class Store:
     def _resolve_write_failure(self, operation, request_id, encoded, error, *, allow_replay=False):
         metadata = {"operation": operation, "request_id": request_id}
         try:
-            previous = self._lookup_response(operation, request_id, encoded)
+            previous = self._lookup_response(operation, request_id, encoded,
+                                             settle_write=isinstance(error, PublicationError))
         except Error as observation_error:
             if observation_error.code == "request_conflict":
                 raise Error(
@@ -274,8 +279,16 @@ class Store:
         def expired():
             return timeout is not None and time.monotonic() - started >= timeout
 
+        def observation_deadline():
+            if timeout is None or timeout == 0:
+                return None
+            elapsed = time.monotonic() - started
+            # Avoid converting arbitrarily large integer timeouts to floats.
+            budget = .25 if timeout >= elapsed + .25 else max(0, timeout - elapsed)
+            return transport_clock() + budget
+
         def reconcile_before_deadline(reconcile, _):
-            with database.transaction(write=True, lock_timeout=0) as conn:
+            with database.transaction(write=True, lock_timeout=0, rpc_deadline=observation_deadline()) as conn:
                 return not expired() and reconcile(conn, run_id) in TERMINAL
 
         payload = {
@@ -283,11 +296,14 @@ class Store:
             "stages": None, "observed_at": None, "deadline_reached": True,
         }
         previous = None
-        # Zero allows one observation attempt without waiting for SQLite locks.
+        retry_observation = True
+        # Zero allows one observation attempt without waiting for a transaction lock.
         while timeout == 0 or not expired():
             launch_id = None
             try:
-                with database.observe(recover=not self.read_only, lock_timeout=0) as conn:
+                with database.observe(
+                    recover=not self.read_only, lock_timeout=0, rpc_deadline=observation_deadline(),
+                ) as conn:
                     previous = _replay(_receipt(conn, request_id), "wait", encoded)
                     if previous is not None:
                         break
@@ -299,9 +315,14 @@ class Store:
                     if not self.read_only and not terminal and timeout != 0:
                         launch_id = conn.execute("SELECT launch_id FROM runs WHERE id=?", (run_id,)).fetchone()[0]
             except Error as error:
-                if not _is_busy(error.__cause__):
+                if retry_observation and isinstance(error.__cause__, UnavailableError):
+                    # A replacement manager can open a fresh snapshot. Preserve
+                    # the last observation and the caller's original deadline.
+                    retry_observation = False
+                elif not _is_busy(error.__cause__):
                     raise
             else:
+                retry_observation = True
                 payload = {**snapshot, "observed_at": observed_at, "deadline_reached": not terminal}
                 if terminal:
                     break

@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 import json
 import os
 import py_compile
@@ -96,7 +97,7 @@ def test_start_checks_component_names_in_runtime_import_context(workspace):
 
     with rejected("invalid_config"):
         workspace.start(request_id="component", components=components)
-    assert not (workspace.directory / "store.sqlite").exists()
+    assert not (workspace.directory / "store.duckdb").exists()
 
     # The rejected request ID remains available to the corrected request.
     run_id = workspace.start(request_id="component")
@@ -184,6 +185,12 @@ def test_run_distinguishes_active_common_code_and_same_version_dependency_builds
     )
     packages = environment / ("lib/python%d.%d/site-packages" % sys.version_info[:2])
     packages.mkdir(parents=True)
+    # The synthetic environment provides Store's database dependency while
+    # retaining its deliberately minimal package metadata.
+    duckdb_package = Path(importlib.util.find_spec("duckdb").origin).parent
+    duckdb_extension = Path(importlib.util.find_spec("_duckdb").origin)
+    (packages / duckdb_package.name).symlink_to(duckdb_package, target_is_directory=True)
+    (packages / duckdb_extension.name).symlink_to(duckdb_extension)
     distribution = packages / "build_example-1.0.dist-info"
     distribution.mkdir()
     (distribution / "METADATA").write_text("Name: build-example\nVersion: 1.0\n")

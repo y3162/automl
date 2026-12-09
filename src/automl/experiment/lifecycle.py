@@ -1,4 +1,4 @@
-"""Writer rendezvous, liveness and terminal run state."""
+"""Run supervisor rendezvous, liveness and terminal state."""
 
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
@@ -279,7 +279,7 @@ def writer_exited(store, run_id, launch_id):
 
 
 class _PrepareReconciliation(Exception):
-    """Leave the current SQLite transaction to prepare evidence of an exit."""
+    """Leave the Store transaction to prepare evidence of an exit."""
 
 
 def _reconcile_run(database, db, run_id, captures, prepared, observed_blobs):

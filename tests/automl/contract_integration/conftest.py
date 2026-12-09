@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from automl.experiment import Error, Store
+from automl.experiment.manager import shutdown
 from automl.paths import store_work_directory
 
 from .support import training
@@ -96,6 +97,15 @@ class Workspace:
                 final = self.store.wait(run_id=run["run_id"], timeout=10, request_id=uuid4().hex)
                 assert final.payload["state"] in TERMINAL, f"Fixture process failed to exit: {final.payload}"
 
+    def close(self):
+        try:
+            self.unblock_all()
+        finally:
+            shutdown(self.directory)
+            work = store_work_directory(self.directory)
+            if work.exists():
+                shutil.rmtree(work)
+
 
 @pytest.fixture
 def workspace(tmp_path):
@@ -106,7 +116,4 @@ def workspace(tmp_path):
         try:
             yield case
         finally:
-            case.unblock_all()
-            work = store_work_directory(directory)
-            if work.exists():
-                shutil.rmtree(work)
+            case.close()
